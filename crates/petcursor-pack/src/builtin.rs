@@ -315,7 +315,7 @@ mod tests {
 
             let icon = pack.icon.as_ref().expect("icon present");
             assert_eq!((icon.width, icon.height), (FRAME_SIZE, FRAME_SIZE));
-            for px in icon.premul_rgba.chunks_exact(4) {
+            for px in icon.premul_rgba.as_chunks::<4>().0 {
                 assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
             }
 
@@ -323,7 +323,7 @@ mod tests {
             for (&action, clip) in &pack.clips {
                 for frame in &clip.rows[0] {
                     let mut visible = 0usize;
-                    for px in frame.premul_rgba.chunks_exact(4) {
+                    for px in frame.premul_rgba.as_chunks::<4>().0 {
                         assert!(
                             px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
                             "{id}/{action:?} premul violation: {px:?}"
@@ -343,7 +343,12 @@ mod tests {
             let stretch = &pack.clips[&PetAction::Stretch].rows[0];
             for (idx, frame) in stretch.iter().enumerate() {
                 let top_row = &frame.premul_rgba[..(FRAME_SIZE as usize * 4)];
-                let opaque_top = top_row.chunks_exact(4).filter(|px| px[3] > 180).count();
+                let opaque_top = top_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[3] > 180)
+                    .count();
                 assert_eq!(
                     opaque_top, 0,
                     "{id}/stretch frame {idx} clipped at top edge (opaque_top={opaque_top})"
