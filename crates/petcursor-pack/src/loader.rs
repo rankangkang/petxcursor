@@ -1,6 +1,7 @@
 use crate::atlas::{AnimationClip, LoadedPetPack, PackSummary, SpriteFrame};
 use crate::builtin::{
-    builtin_icon_png, builtin_manifest, builtin_pack, builtin_sheet_png, BUILTIN_BLACK_CAT_ID,
+    builtin_icon_png, builtin_manifest, builtin_pack, builtin_pack_ids, builtin_sheet_png,
+    builtin_summaries, BUILTIN_BLACK_CAT_ID,
 };
 use crate::manifest::{
     validate_manifest, validate_relative_asset_path, validate_sheet_bounds, PackManifest,
@@ -293,6 +294,360 @@ pub fn export_pack_template(pack_id: &str, dest_dir: &Path) -> Result<ExportedTe
         sheet_path,
         icon_path,
     })
+}
+
+/// Lists all built-in pet packs followed by valid custom packs discovered in `packs_dir`.
+pub fn list_all_pack_summaries(packs_dir: Option<&Path>) -> Vec<PackSummary> {
+    let mut list = builtin_summaries();
+    let Some(dir) = packs_dir else {
+        return list;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return list;
+    };
+
+    let mut custom = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let summary = if path.is_dir() && path.join("pack.toml").is_file() {
+            scan_pack_summary(&path).ok()
+        } else if path.is_file() && is_archive_extension(&path) {
+            scan_archive_summary(&path).ok()
+        } else {
+            None
+        };
+
+        if let Some(summary) = summary {
+            if !list.iter().any(|existing| existing.meta.id == summary.meta.id)
+                && !custom
+                    .iter()
+                    .any(|existing: &PackSummary| existing.meta.id == summary.meta.id)
+            {
+                custom.push(summary);
+            }
+        }
+    }
+
+    custom.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
+    list.extend(custom);
+    list
+}
+
+/// Quickly reads only `pack.toml` metadata from a `.petpack`/`.zip` archive without decoding sheets.
+pub fn scan_archive_summary(path: &Path) -> Result<PackSummary, PackError> {
+    let file = fs::File::open(path).map_err(|source| PackError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut archive = ZipArchive::new(file).map_err(|e| PackError::Archive(e.to_string()))?;
+
+    let mut manifest_candidates: Vec<(String, Vec<u8>)> = Vec::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| PackError::Archive(e.to_string()))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let normalized = validate_archive_entry_path(entry.name(), false)?;
+        if normalized == "pack.toml"
+            || (normalized.ends_with("/pack.toml") && normalized.matches('/').count() == 1)
+        {
+            let mut limited = (&mut entry).take(MAX_ENTRY_BYTES + 1);
+            let mut buf = Vec::new();
+            limited
+                .read_to_end(&mut buf)
+                .map_err(|e| PackError::Archive(e.to_string()))?;
+            if (buf.len() as u64) > MAX_ENTRY_BYTES {
+                return Err(PackError::Security(format!(
+                    "archive entry '{normalized}' exceeds single-file uncompressed limit"
+                )));
+            }
+            manifest_candidates.push((normalized, buf));
+        }
+    }
+
+    let manifest_bytes = manifest_candidates
+        .iter()
+        .find(|(name, _)| name == "pack.toml")
+        .map(|(_, b)| b)
+        .or_else(|| {
+            if manifest_candidates.len() == 1 {
+                Some(&manifest_candidates[0].1)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| PackError::MissingAsset("pack.toml".to_string()))?;
+
+    let manifest_str = std::str::from_utf8(manifest_bytes)
+        .map_err(|e| PackError::Archive(format!("pack.toml is not valid UTF-8: {e}")))?;
+    let manifest: PackManifest = toml::from_str(manifest_str)?;
+    let issues = validate_manifest(&manifest);
+    if !issues.is_empty() {
+        return Err(PackError::Validation(issues));
+    }
+
+    Ok(PackSummary {
+        meta: manifest.meta,
+        builtin: false,
+        source_path: Some(path.to_path_buf()),
+        animation_count: manifest.animations.len(),
+    })
+}
+
+/// Strictly validates a user-selected directory or `.petpack`/`.zip` archive and installs it
+/// into `packs_dir/<meta.id>/`, atomically replacing any prior custom pack with the same ID.
+pub fn import_pack_to_dir(source: &Path, packs_dir: &Path) -> Result<PackSummary, PackError> {
+    let loaded = load_pack(source)?;
+    let pack_id = loaded.id().to_string();
+
+    if builtin_pack_ids().contains(&pack_id.as_str()) {
+        return Err(PackError::Validation(vec![ValidationIssue::new(
+            "meta.id",
+            format!(
+                "cannot overwrite built-in pack ID '{pack_id}'; change meta.id in pack.toml before importing"
+            ),
+            format!(
+                "不能覆盖内置宠物包 ID '{pack_id}'，请先在 pack.toml 中修改 meta.id 后再导入"
+            ),
+        )]));
+    }
+
+    fs::create_dir_all(packs_dir).map_err(|err| PackError::Io {
+        path: packs_dir.to_path_buf(),
+        source: err,
+    })?;
+
+    let staging_name = format!(".import-{pack_id}-{}", std::process::id());
+    let staging_dir = packs_dir.join(staging_name);
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir).map_err(|err| PackError::Io {
+        path: staging_dir.clone(),
+        source: err,
+    })?;
+
+    let install_result = if source.is_dir() {
+        copy_validated_pack_dir(source, &loaded.manifest, &staging_dir)
+    } else {
+        extract_validated_pack_archive(source, &staging_dir)
+    };
+
+    if let Err(err) = install_result {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    let final_dir = packs_dir.join(&pack_id);
+    if final_dir.exists() {
+        fs::remove_dir_all(&final_dir).map_err(|err| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            PackError::Io {
+                path: final_dir.clone(),
+                source: err,
+            }
+        })?;
+    }
+
+    fs::rename(&staging_dir, &final_dir).map_err(|err| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        PackError::Io {
+            path: final_dir.clone(),
+            source: err,
+        }
+    })?;
+
+    scan_pack_summary(&final_dir)
+}
+
+/// Formats a `PackError` into user-readable localized diagnostic lines for the settings UI.
+pub fn format_pack_error(err: &PackError, zh: bool) -> Vec<String> {
+    match err {
+        PackError::Validation(issues) => issues
+            .iter()
+            .map(|issue| {
+                let msg = if zh { &issue.message_zh } else { &issue.message };
+                format!("[{}] {}", issue.field, msg)
+            })
+            .collect(),
+        PackError::ManifestParse(e) => {
+            if zh {
+                vec![format!("pack.toml 语法解析失败：{e}")]
+            } else {
+                vec![format!("Failed to parse pack.toml: {e}")]
+            }
+        }
+        PackError::Security(msg) => {
+            if zh {
+                vec![format!("安全校验未通过：{msg}")]
+            } else {
+                vec![format!("Security validation failed: {msg}")]
+            }
+        }
+        PackError::MissingAsset(asset) => {
+            if zh {
+                vec![format!("缺少必要资源文件：{asset}")]
+            } else {
+                vec![format!("Missing required asset: {asset}")]
+            }
+        }
+        PackError::ImageDecode { asset, detail } => {
+            if zh {
+                vec![format!("图片 '{asset}' 解码失败：{detail}")]
+            } else {
+                vec![format!("Failed to decode image '{asset}': {detail}")]
+            }
+        }
+        PackError::Archive(detail) => {
+            if zh {
+                vec![format!("压缩包读取失败：{detail}")]
+            } else {
+                vec![format!("Archive error: {detail}")]
+            }
+        }
+        PackError::Io { path, source } => {
+            if zh {
+                vec![format!("文件读写错误（{}）：{source}", path.display())]
+            } else {
+                vec![format!("File I/O error ({}): {source}", path.display())]
+            }
+        }
+        PackError::UnknownBuiltin(id) => {
+            if zh {
+                vec![format!("未知的内置宠物 ID：{id}")]
+            } else {
+                vec![format!("Unknown built-in pack ID: {id}")]
+            }
+        }
+    }
+}
+
+fn is_archive_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("petpack") || ext.eq_ignore_ascii_case("zip"))
+}
+
+fn copy_validated_pack_dir(
+    source: &Path,
+    manifest: &PackManifest,
+    dest_root: &Path,
+) -> Result<(), PackError> {
+    let canonical_root = fs::canonicalize(source).map_err(|err| PackError::Io {
+        path: source.to_path_buf(),
+        source: err,
+    })?;
+
+    let mut rel_files: Vec<String> = vec!["pack.toml".to_string()];
+    for spec in manifest.sheets.values() {
+        rel_files.push(normalize_rel_path(&spec.file));
+    }
+    for sound in manifest.sounds.values() {
+        rel_files.push(normalize_rel_path(sound));
+    }
+    if resolve_safe_child(&canonical_root, "icon.png").is_ok() {
+        rel_files.push("icon.png".to_string());
+    }
+
+    for rel in rel_files {
+        let src_file = resolve_safe_child(&canonical_root, &rel)?;
+        let bytes = read_bounded_file(&src_file, MAX_ENTRY_BYTES)?;
+        let dst_file = dest_root.join(&rel);
+        if let Some(parent) = dst_file.parent() {
+            fs::create_dir_all(parent).map_err(|err| PackError::Io {
+                path: parent.to_path_buf(),
+                source: err,
+            })?;
+        }
+        fs::write(&dst_file, bytes).map_err(|err| PackError::Io {
+            path: dst_file,
+            source: err,
+        })?;
+    }
+
+    Ok(())
+}
+
+fn extract_validated_pack_archive(source: &Path, dest_root: &Path) -> Result<(), PackError> {
+    let file = fs::File::open(source).map_err(|err| PackError::Io {
+        path: source.to_path_buf(),
+        source: err,
+    })?;
+    let mut archive = ZipArchive::new(file).map_err(|e| PackError::Archive(e.to_string()))?;
+
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_uncompressed: u64 = 0;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| PackError::Archive(e.to_string()))?;
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                return Err(PackError::Security(format!(
+                    "archive entry '{}' is a symbolic link, which is forbidden",
+                    entry.name()
+                )));
+            }
+        }
+        let raw_name = entry.name().to_string();
+        if entry.is_dir() {
+            validate_archive_entry_path(&raw_name, true)?;
+            continue;
+        }
+        let normalized = validate_archive_entry_path(&raw_name, false)?;
+
+        let mut limited = (&mut entry).take(MAX_ENTRY_BYTES + 1);
+        let mut buf = Vec::new();
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| PackError::Archive(format!("failed decompressing '{normalized}': {e}")))?;
+        if (buf.len() as u64) > MAX_ENTRY_BYTES {
+            return Err(PackError::Security(format!(
+                "archive entry '{normalized}' exceeds single-file uncompressed limit of {MAX_ENTRY_BYTES} bytes"
+            )));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);
+        if total_uncompressed > MAX_ARCHIVE_BYTES {
+            return Err(PackError::Security(format!(
+                "archive total uncompressed size exceeds limit of {MAX_ARCHIVE_BYTES} bytes"
+            )));
+        }
+        entries.insert(normalized, buf);
+    }
+
+    let prefix = find_archive_root_prefix(&entries)?;
+    for (key, bytes) in entries {
+        let rel = if prefix.is_empty() {
+            key.as_str()
+        } else {
+            let Some(stripped) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            stripped
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        if let Err(issue) = validate_relative_asset_path(rel) {
+            return Err(PackError::Security(issue.message));
+        }
+        let dst_file = dest_root.join(rel);
+        if let Some(parent) = dst_file.parent() {
+            fs::create_dir_all(parent).map_err(|err| PackError::Io {
+                path: parent.to_path_buf(),
+                source: err,
+            })?;
+        }
+        fs::write(&dst_file, bytes).map_err(|err| PackError::Io {
+            path: dst_file,
+            source: err,
+        })?;
+    }
+
+    Ok(())
 }
 
 fn build_loaded_pack(
@@ -840,5 +1195,56 @@ fps = 6.0
             load_pack_from_dir(pack_dir.path()),
             Err(PackError::Security(_))
         ));
+    }
+
+    #[test]
+    fn import_pack_to_dir_validates_installs_and_lists_custom_packs() {
+        let dir = tempdir().expect("tempdir");
+        let packs_dir = dir.path().join("packs");
+
+        // Built-in ID collision must be rejected with clear bilingual diagnostic.
+        let builtin_export = dir.path().join("exported-black");
+        export_pack_template(BUILTIN_BLACK_CAT_ID, &builtin_export).expect("export");
+        let collision = import_pack_to_dir(&builtin_export, &packs_dir)
+            .expect_err("builtin id overwrite must fail");
+        let zh_lines = format_pack_error(&collision, true);
+        let en_lines = format_pack_error(&collision, false);
+        assert!(zh_lines.iter().any(|l| l.contains("meta.id")));
+        assert!(en_lines.iter().any(|l| l.contains("meta.id")));
+
+        // Rename meta.id -> custom-mochi-cat and import from directory.
+        let toml_path = builtin_export.join("pack.toml");
+        let updated = fs::read_to_string(&toml_path)
+            .expect("read manifest")
+            .replace(BUILTIN_BLACK_CAT_ID, "custom-mochi-cat");
+        fs::write(&toml_path, updated).expect("rewrite manifest");
+
+        let imported = import_pack_to_dir(&builtin_export, &packs_dir).expect("import dir pack");
+        assert_eq!(imported.meta.id, "custom-mochi-cat");
+        assert!(!imported.builtin);
+
+        let all = list_all_pack_summaries(Some(&packs_dir));
+        assert_eq!(all.len(), 5, "4 built-in cats + 1 custom imported pack");
+        assert!(all.iter().any(|s| s.meta.id == "custom-mochi-cat"));
+
+        // Also package into .petpack zip and re-import over existing custom pack cleanly.
+        let archive_path = dir.path().join("mochi.petpack");
+        {
+            let file = fs::File::create(&archive_path).expect("create archive");
+            let mut zw = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("pack.toml", opts).expect("entry");
+            zw.write_all(&fs::read(&toml_path).expect("read"))
+                .expect("write");
+            zw.start_file("sprites/sheet.png", opts).expect("entry");
+            zw.write_all(&fs::read(builtin_export.join("sprites/sheet.png")).expect("read"))
+                .expect("write");
+            zw.start_file("icon.png", opts).expect("entry");
+            zw.write_all(&fs::read(builtin_export.join("icon.png")).expect("read"))
+                .expect("write");
+            zw.finish().expect("finish");
+        }
+        let reimported = import_pack_to_dir(&archive_path, &packs_dir).expect("reimport archive");
+        assert_eq!(reimported.meta.id, "custom-mochi-cat");
     }
 }

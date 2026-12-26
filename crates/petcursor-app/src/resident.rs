@@ -1,8 +1,10 @@
 use crate::companion::CompanionEngine;
 use crate::hotkey::HotkeyController;
+use crate::settings_proc::SettingsProcessManager;
 use crate::tray::{TrayCommand, TrayController};
 use directories::ProjectDirs;
 use petcursor_core::config::{AppConfig, CursorMode};
+use petcursor_core::ipc::SettingsToMain;
 use petcursor_pack::export_pack_template;
 use petcursor_platform::{
     CursorController, InputSampler, PlatformLifecycleEvents, PlatformOverlay, TickControl,
@@ -58,6 +60,7 @@ struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController> {
     engine: CompanionEngine,
     tray: TrayController,
     hotkey: HotkeyController,
+    settings_proc: SettingsProcessManager,
     config_path: Option<PathBuf>,
     packs_dir: Option<PathBuf>,
     logs_dir: PathBuf,
@@ -78,6 +81,7 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
             self.engine
                 .apply_lifecycle_events(&lifecycle, &mut self.overlay, &mut self.cursor_ctrl);
             if lifecycle.terminating {
+                self.settings_proc.shutdown();
                 self.engine.shutdown(&mut self.overlay, &mut self.cursor_ctrl);
                 self.save_config();
                 return TickControl::exit();
@@ -99,12 +103,35 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                     "toggled pet visibility via global hotkey"
                 );
                 self.sync_tray();
+                self.sync_settings_subprocess();
             }
         }
 
-        // 2. Poll tray menu actions.
+        // 2. Poll tray menu actions (and tray double-click).
         for cmd in self.tray.poll_commands() {
             match cmd {
+                TrayCommand::OpenSettings => {
+                    match self.settings_proc.open_or_focus(
+                        self.engine.config(),
+                        self.engine.active_pack_id(),
+                        self.engine.cursor_mode(),
+                        self.engine.is_paused(),
+                    ) {
+                        Ok(pid) => {
+                            append_log_entry(
+                                &self.logs_dir,
+                                &format!("[info] settings window opened/focused (pid={pid})"),
+                            );
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed to open --settings subprocess");
+                            append_log_entry(
+                                &self.logs_dir,
+                                &format!("[warn] failed to launch --settings subprocess: {err}"),
+                            );
+                        }
+                    }
+                }
                 TrayCommand::ToggleCursorMode => {
                     let target = match self.engine.cursor_mode() {
                         CursorMode::Companion => CursorMode::Replace,
@@ -136,6 +163,7 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                         );
                     }
                     self.sync_tray();
+                    self.sync_settings_subprocess();
                     self.save_config();
                 }
                 TrayCommand::TogglePaused => {
@@ -149,6 +177,7 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                     } else {
                         info!(paused = next_paused, "toggled pet visibility via tray menu");
                         self.sync_tray();
+                        self.sync_settings_subprocess();
                     }
                 }
                 TrayCommand::SelectPack(pack_id) => {
@@ -157,6 +186,7 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                         .select_pack(&pack_id, self.packs_dir.as_deref());
                     info!(pack_id = %actual, "switched active pet pack");
                     self.sync_tray();
+                    self.sync_settings_subprocess();
                     self.save_config();
                     append_log_entry(
                         &self.logs_dir,
@@ -177,9 +207,71 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                         pixmap_allocations = self.engine.compositor_reallocations(),
                         "quit requested from tray menu"
                     );
+                    self.settings_proc.shutdown();
                     self.engine.shutdown(&mut self.overlay, &mut self.cursor_ctrl);
                     self.save_config();
                     return TickControl::exit();
+                }
+            }
+        }
+
+        // 2.5. Poll live IPC messages from the on-demand `--settings` subprocess.
+        for msg in self.settings_proc.poll_messages() {
+            match msg {
+                SettingsToMain::ApplyConfig { config } => {
+                    let prev_hotkey = self.engine.config().pause_hotkey.clone();
+                    let next_hotkey = config.pause_hotkey.clone();
+                    let degraded = self.engine.apply_config(
+                        config,
+                        self.packs_dir.as_deref(),
+                        &mut self.cursor_ctrl,
+                    );
+                    if prev_hotkey != next_hotkey {
+                        self.hotkey = HotkeyController::register(&next_hotkey);
+                        let _ = self.tray.refresh_menu(
+                            self.engine.active_pack_id(),
+                            self.engine.cursor_mode(),
+                            self.engine.is_paused(),
+                            self.hotkey.label(),
+                            self.packs_dir.as_deref(),
+                        );
+                    }
+                    if degraded {
+                        let reason = self
+                            .engine
+                            .degraded_reason()
+                            .unwrap_or("cursor hiding unsupported");
+                        warn!(reason = %reason, "settings requested Replace mode but host degraded to Companion");
+                        self.sync_settings_subprocess();
+                    }
+                    self.sync_tray();
+                    self.save_config();
+                }
+                SettingsToMain::ReloadPacks { select } => {
+                    if let Some(pack_id) = select {
+                        let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
+                        info!(pack_id = %actual, "reloaded packs and activated imported pack");
+                    }
+                    if let Err(err) = self.tray.refresh_menu(
+                        self.engine.active_pack_id(),
+                        self.engine.cursor_mode(),
+                        self.engine.is_paused(),
+                        self.hotkey.label(),
+                        self.packs_dir.as_deref(),
+                    ) {
+                        warn!(error = %err, "failed to refresh tray menu after pack reload");
+                    }
+                    self.save_config();
+                }
+                SettingsToMain::PreviewAction { action } => {
+                    self.engine.trigger_preview_action(action);
+                }
+                SettingsToMain::Closing => {
+                    info!("received Closing IPC from --settings subprocess");
+                    append_log_entry(
+                        &self.logs_dir,
+                        "[info] --settings subprocess closed cleanly; UI memory reclaimed",
+                    );
                 }
             }
         }
@@ -221,6 +313,15 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
 
     fn sync_tray(&self) {
         self.tray.sync_state(
+            self.engine.active_pack_id(),
+            self.engine.cursor_mode(),
+            self.engine.is_paused(),
+        );
+    }
+
+    fn sync_settings_subprocess(&mut self) {
+        self.settings_proc.send_sync(
+            self.engine.config(),
             self.engine.active_pack_id(),
             self.engine.cursor_mode(),
             self.engine.is_paused(),
@@ -355,6 +456,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         engine,
         tray,
         hotkey,
+        settings_proc: SettingsProcessManager::new(),
         config_path,
         packs_dir,
         logs_dir,
@@ -427,6 +529,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         engine,
         tray,
         hotkey,
+        settings_proc: SettingsProcessManager::new(),
         config_path,
         packs_dir,
         logs_dir,

@@ -42,6 +42,8 @@ struct PresentedFrameKey {
     pet_local_y2: i32,
     logical_size: (u32, u32),
     dpi_bits: u32,
+    pet_scale_bits: u32,
+    shadow_enabled: bool,
     effect_signature: u64,
     draw_self_cursor: bool,
     cursor_local_x2: i32,
@@ -252,6 +254,49 @@ impl CompanionEngine {
         actual_id
     }
 
+    /// Hot-applies an updated `AppConfig` (e.g. received live from `--settings` IPC).
+    /// Returns `true` if `CursorMode::Replace` degraded back to `Companion` on this host.
+    pub fn apply_config<C: CursorController>(
+        &mut self,
+        mut new_config: AppConfig,
+        packs_dir: Option<&Path>,
+        cursor_ctrl: &mut C,
+    ) -> bool {
+        new_config.sanitize();
+
+        let pack_changed = new_config.active_pack_id != self.active_pack_id();
+        let requested_mode = new_config.cursor_mode;
+        let mode_changed = requested_mode != self.cursor_mode();
+
+        // Preserve non-pack fields before potentially reloading pack.
+        let requested_pack = new_config.active_pack_id.clone();
+        self.config = new_config;
+
+        if pack_changed {
+            let _ = self.select_pack(&requested_pack, packs_dir);
+        } else if let Some(pack) = self.pack_cache.active() {
+            let motion_cfg = motion_config_from(pack, &self.config);
+            let sm_cfg = state_machine_config_from(pack, &self.config);
+            self.motion.set_config(motion_cfg);
+            self.state_machine.set_config(sm_cfg);
+        }
+
+        let mut degraded = false;
+        if mode_changed {
+            let actual = self.set_cursor_mode(requested_mode, cursor_ctrl);
+            degraded = actual != requested_mode;
+        }
+
+        self.last_presented = None;
+        degraded
+    }
+
+    /// Triggers an immediate semantic pet action on the live overlay (e.g. from settings preview).
+    pub fn trigger_preview_action(&mut self, action: PetAction) {
+        self.state_machine.trigger_action(action);
+        self.last_presented = None;
+    }
+
     fn reconcile_cursor_visibility<C: CursorController>(&mut self, cursor_ctrl: &mut C) -> bool {
         let directive = self.recovery.evaluate();
         if directive.needs_restore_call {
@@ -404,6 +449,12 @@ impl CompanionEngine {
             0
         };
 
+        let active_effects = if self.config.effects_enabled {
+            state_out.effects.as_slice()
+        } else {
+            &[]
+        };
+
         let key = PresentedFrameKey {
             pack_id: pack.id().to_string(),
             action: sampled.resolved_action,
@@ -415,7 +466,9 @@ impl CompanionEngine {
             pet_local_y2: (pet_local.y * 2.0).round() as i32,
             logical_size,
             dpi_bits: dpi_scale.to_bits(),
-            effect_signature: effect_signature(&state_out.effects),
+            pet_scale_bits: pet_scale.to_bits(),
+            shadow_enabled: self.config.shadow_enabled,
+            effect_signature: effect_signature(active_effects),
             draw_self_cursor: directive.should_draw_self_cursor,
             cursor_local_x2: if directive.should_draw_self_cursor {
                 (cursor_local.x * 2.0).round() as i32
@@ -446,8 +499,7 @@ impl CompanionEngine {
             });
         }
 
-        let effects: Vec<PositionedEffect> = state_out
-            .effects
+        let effects: Vec<PositionedEffect> = active_effects
             .iter()
             .map(|&effect| PositionedEffect {
                 origin: effect_origin(effect, pet_local, cursor_local, pet_scale),
@@ -581,8 +633,9 @@ fn apply_offset(pos: Vec2, offset: [f32; 2]) -> Vec2 {
 
 fn motion_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> MotionConfig {
     let speed = cfg.follow_speed.clamp(0.25, 3.0);
+    let dist_mult = cfg.follow_distance.clamp(0.3, 3.0);
     MotionConfig {
-        paw_reach: pack.manifest.follow.paw_reach * cfg.scale.clamp(0.5, 2.5),
+        paw_reach: pack.manifest.follow.paw_reach * cfg.scale.clamp(0.5, 2.5) * dist_mult,
         walk_speed_threshold: pack.manifest.follow.walk_speed_threshold,
         run_speed_threshold: pack.manifest.follow.run_speed_threshold,
         follow_stiffness: 11.0 * speed,
@@ -842,5 +895,48 @@ mod tests {
         );
         assert_eq!(engine2.config().cursor_mode, CursorMode::Companion);
         assert!(engine2.degraded_reason().is_some());
+    }
+
+    #[test]
+    fn apply_config_hot_reloads_pack_scale_mode_and_effects_immediately() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let pos = Vec2::new(320.0, 240.0);
+        let input = InputSnapshot {
+            cursor_pos: pos,
+            ..Default::default()
+        };
+
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, pos);
+        let _ = engine
+            .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+            .expect("initial tick");
+        let before_count = engine.frames_presented();
+
+        let next_cfg = AppConfig {
+            active_pack_id: BUILTIN_ORANGE_CAT_ID.to_string(),
+            cursor_mode: CursorMode::Replace,
+            scale: 1.75,
+            offset: [18.0, -12.0],
+            follow_distance: 1.5,
+            follow_speed: 2.0,
+            shadow_enabled: false,
+            effects_enabled: false,
+            ..Default::default()
+        };
+        let degraded = engine.apply_config(next_cfg, None, &mut cursor_ctrl);
+        assert!(!degraded);
+        assert_eq!(engine.active_pack_id(), BUILTIN_ORANGE_CAT_ID);
+        assert_eq!(engine.cursor_mode(), CursorMode::Replace);
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        engine.trigger_preview_action(PetAction::Purr);
+        let out = engine
+            .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+            .expect("post-apply tick");
+        assert!(out.presented);
+        assert_eq!(out.action, PetAction::Purr);
+        assert_eq!(engine.frames_presented(), before_count + 1);
     }
 }

@@ -1,14 +1,14 @@
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use petcursor_core::config::CursorMode;
-use petcursor_pack::{builtin_summaries, scan_pack_summary, PackSummary};
-use std::fs;
+use petcursor_pack::{list_all_pack_summaries, PackSummary};
 use std::path::Path;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Typed actions emitted by clicking items in the system tray / menu bar dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
+    OpenSettings,
     ToggleCursorMode,
     TogglePaused,
     SelectPack(String),
@@ -22,6 +22,19 @@ pub struct TrayController {
     tray_icon: TrayIcon,
     _menu: Menu,
     header_item: MenuItem,
+    settings_id: MenuId,
+    replace_mode_item: CheckMenuItem,
+    toggle_item: CheckMenuItem,
+    pack_items: Vec<(String, String, CheckMenuItem)>,
+    export_id: MenuId,
+    open_logs_id: MenuId,
+    quit_id: MenuId,
+}
+
+struct BuiltTrayMenu {
+    menu: Menu,
+    header_item: MenuItem,
+    settings_id: MenuId,
     replace_mode_item: CheckMenuItem,
     toggle_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
@@ -38,65 +51,25 @@ impl TrayController {
         hotkey_label: &str,
         packs_dir: Option<&Path>,
     ) -> Result<Self, String> {
-        let packs = collect_available_packs(packs_dir);
-        let menu = Menu::new();
-
-        let header_item = MenuItem::new(format_header(cursor_mode), false, None);
-        let replace_mode_item = CheckMenuItem::new(
-            "隐藏系统光标替换模式 / Replace System Cursor",
-            true,
-            cursor_mode == CursorMode::Replace,
-            None,
-        );
-        let toggle_label = format!("显示宠物 / Show Pet ({hotkey_label})");
-        let toggle_item = CheckMenuItem::new(toggle_label, true, !paused, None);
-
-        let pets_header = MenuItem::new("切换宠物 / Switch Pet", false, None);
-        let mut pack_items = Vec::new();
-        for summary in &packs {
-            let display_name = format_pack_label(summary);
-            let checked = summary.meta.id == active_pack_id;
-            let item = CheckMenuItem::new(&display_name, true, checked, None);
-            pack_items.push((summary.meta.id.clone(), display_name, item));
-        }
-
-        let export_item = MenuItem::new("导出示例宠物包 / Export Template...", true, None);
-        let open_logs_item = MenuItem::new("打开日志目录 / Open Logs", true, None);
-        let quit_item = MenuItem::new("退出 PetCursor / Quit", true, None);
-
-        let export_id = export_item.id().clone();
-        let open_logs_id = open_logs_item.id().clone();
-        let quit_id = quit_item.id().clone();
-
-        menu.append(&header_item).map_err(|e| e.to_string())?;
-        menu.append(&replace_mode_item)
-            .map_err(|e| e.to_string())?;
-        menu.append(&toggle_item).map_err(|e| e.to_string())?;
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| e.to_string())?;
-        menu.append(&pets_header).map_err(|e| e.to_string())?;
-        for (_, _, item) in &pack_items {
-            menu.append(item).map_err(|e| e.to_string())?;
-        }
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| e.to_string())?;
-        menu.append(&export_item).map_err(|e| e.to_string())?;
-        menu.append(&open_logs_item).map_err(|e| e.to_string())?;
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| e.to_string())?;
-        menu.append(&quit_item).map_err(|e| e.to_string())?;
+        let built = build_tray_menu(
+            active_pack_id,
+            cursor_mode,
+            paused,
+            hotkey_label,
+            packs_dir,
+        )?;
 
         let (rgba, w, h) = build_cat_tray_icon_rgba();
         let icon = Icon::from_rgba(rgba, w, h)
             .map_err(|e| format!("failed to build tray icon image: {e}"))?;
 
         let mut builder = TrayIconBuilder::new()
-            .with_menu(Box::new(menu.clone()))
+            .with_menu(Box::new(built.menu.clone()))
             .with_tooltip(format_tooltip(
                 active_pack_id,
                 cursor_mode,
                 paused,
-                &pack_items,
+                &built.pack_items,
             ));
 
         #[cfg(target_os = "macos")]
@@ -114,22 +87,67 @@ impl TrayController {
 
         Ok(Self {
             tray_icon,
-            _menu: menu,
-            header_item,
-            replace_mode_item,
-            toggle_item,
-            pack_items,
-            export_id,
-            open_logs_id,
-            quit_id,
+            _menu: built.menu,
+            header_item: built.header_item,
+            settings_id: built.settings_id,
+            replace_mode_item: built.replace_mode_item,
+            toggle_item: built.toggle_item,
+            pack_items: built.pack_items,
+            export_id: built.export_id,
+            open_logs_id: built.open_logs_id,
+            quit_id: built.quit_id,
         })
     }
 
-    /// Drains pending `muda` menu events into typed commands.
+    /// Rebuilds the native tray dropdown menu (e.g. after importing a custom pack or changing hotkey).
+    pub fn refresh_menu(
+        &mut self,
+        active_pack_id: &str,
+        cursor_mode: CursorMode,
+        paused: bool,
+        hotkey_label: &str,
+        packs_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        let built = build_tray_menu(
+            active_pack_id,
+            cursor_mode,
+            paused,
+            hotkey_label,
+            packs_dir,
+        )?;
+        self.tray_icon.set_menu(Some(Box::new(built.menu.clone())));
+        self._menu = built.menu;
+        self.header_item = built.header_item;
+        self.settings_id = built.settings_id;
+        self.replace_mode_item = built.replace_mode_item;
+        self.toggle_item = built.toggle_item;
+        self.pack_items = built.pack_items;
+        self.export_id = built.export_id;
+        self.open_logs_id = built.open_logs_id;
+        self.quit_id = built.quit_id;
+        let tip = format_tooltip(active_pack_id, cursor_mode, paused, &self.pack_items);
+        let _ = self.tray_icon.set_tooltip(Some(tip));
+        Ok(())
+    }
+
+    /// Drains pending `muda` menu events and tray icon double-clicks into typed commands.
     pub fn poll_commands(&self) -> Vec<TrayCommand> {
         let mut commands = Vec::new();
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                event,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                commands.push(TrayCommand::OpenSettings);
+            }
+        }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == *self.replace_mode_item.id() {
+            if event.id == self.settings_id {
+                commands.push(TrayCommand::OpenSettings);
+            } else if event.id == *self.replace_mode_item.id() {
                 commands.push(TrayCommand::ToggleCursorMode);
             } else if event.id == *self.toggle_item.id() {
                 commands.push(TrayCommand::TogglePaused);
@@ -164,32 +182,84 @@ impl TrayController {
     }
 }
 
+fn build_tray_menu(
+    active_pack_id: &str,
+    cursor_mode: CursorMode,
+    paused: bool,
+    hotkey_label: &str,
+    packs_dir: Option<&Path>,
+) -> Result<BuiltTrayMenu, String> {
+    let packs = list_all_pack_summaries(packs_dir);
+    let menu = Menu::new();
+
+    let header_item = MenuItem::new(format_header(cursor_mode), false, None);
+    let settings_item = MenuItem::new("设置与预览 / Settings...", true, None);
+    let replace_mode_item = CheckMenuItem::new(
+        "隐藏系统光标替换模式 / Replace System Cursor",
+        true,
+        cursor_mode == CursorMode::Replace,
+        None,
+    );
+    let toggle_label = format!("显示宠物 / Show Pet ({hotkey_label})");
+    let toggle_item = CheckMenuItem::new(toggle_label, true, !paused, None);
+
+    let pets_header = MenuItem::new("切换宠物 / Switch Pet", false, None);
+    let mut pack_items = Vec::new();
+    for summary in &packs {
+        let display_name = format_pack_label(summary);
+        let checked = summary.meta.id == active_pack_id;
+        let item = CheckMenuItem::new(&display_name, true, checked, None);
+        pack_items.push((summary.meta.id.clone(), display_name, item));
+    }
+
+    let export_item = MenuItem::new("导出示例宠物包 / Export Template...", true, None);
+    let open_logs_item = MenuItem::new("打开日志目录 / Open Logs", true, None);
+    let quit_item = MenuItem::new("退出 PetCursor / Quit", true, None);
+
+    let settings_id = settings_item.id().clone();
+    let export_id = export_item.id().clone();
+    let open_logs_id = open_logs_item.id().clone();
+    let quit_id = quit_item.id().clone();
+
+    menu.append(&header_item).map_err(|e| e.to_string())?;
+    menu.append(&settings_item).map_err(|e| e.to_string())?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+    menu.append(&replace_mode_item)
+        .map_err(|e| e.to_string())?;
+    menu.append(&toggle_item).map_err(|e| e.to_string())?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+    menu.append(&pets_header).map_err(|e| e.to_string())?;
+    for (_, _, item) in &pack_items {
+        menu.append(item).map_err(|e| e.to_string())?;
+    }
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+    menu.append(&export_item).map_err(|e| e.to_string())?;
+    menu.append(&open_logs_item).map_err(|e| e.to_string())?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+    menu.append(&quit_item).map_err(|e| e.to_string())?;
+
+    Ok(BuiltTrayMenu {
+        menu,
+        header_item,
+        settings_id,
+        replace_mode_item,
+        toggle_item,
+        pack_items,
+        export_id,
+        open_logs_id,
+        quit_id,
+    })
+}
+
 fn format_header(mode: CursorMode) -> &'static str {
     match mode {
         CursorMode::Companion => "PetCursor · 伴随模式 (Companion)",
         CursorMode::Replace => "PetCursor · 替换模式 (Replace Cursor)",
     }
-}
-
-fn collect_available_packs(packs_dir: Option<&Path>) -> Vec<PackSummary> {
-    let mut list = builtin_summaries();
-    let Some(dir) = packs_dir else {
-        return list;
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return list;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && path.join("pack.toml").is_file() {
-            if let Ok(summary) = scan_pack_summary(&path) {
-                if !list.iter().any(|existing| existing.meta.id == summary.meta.id) {
-                    list.push(summary);
-                }
-            }
-        }
-    }
-    list
 }
 
 fn format_pack_label(summary: &PackSummary) -> String {

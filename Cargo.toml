@@ -5,6 +5,7 @@ members = [
     "crates/petcursor-pack",
     "crates/petcursor-render",
     "crates/petcursor-platform",
+    "crates/petcursor-settings",
     "crates/petcursor-app",
 ]
 
@@ -19,15 +20,19 @@ petcursor-core = { path = "crates/petcursor-core" }
 petcursor-pack = { path = "crates/petcursor-pack" }
 petcursor-render = { path = "crates/petcursor-render" }
 petcursor-platform = { path = "crates/petcursor-platform" }
+petcursor-settings = { path = "crates/petcursor-settings" }
 
 directories = "5.0.1"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
 global-hotkey = "0.11.0"
-image = { version = "=0.25.5", default-features = false, features = ["png", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 muda = { version = "0.22.3", default-features = false }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.135"
 tempfile = "=3.15.0"
-thiserror = "=2.0.11"
+thiserror = "2.0.18"
 tiny-skia = "=0.11.4"
 toml = "0.8.23"
 tracing = "0.1.41"
@@ -43,7 +48,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGError", "CGImage", "CGWindowLevel"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSData", "NSDate", "NSDictionary", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSRunLoop", "NSString", "NSTimer", "NSThread"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
-windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

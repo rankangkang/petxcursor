@@ -13,8 +13,9 @@ pub use builtin::{
     BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 pub use loader::{
-    export_pack_template, load_pack, load_pack_from_archive, load_pack_from_dir,
-    load_with_fallback, scan_pack_summary, ExportedTemplate, PackError, MAX_ARCHIVE_BYTES,
+    export_pack_template, format_pack_error, import_pack_to_dir, list_all_pack_summaries,
+    load_pack, load_pack_from_archive, load_pack_from_dir, load_with_fallback,
+    scan_archive_summary, scan_pack_summary, ExportedTemplate, PackError, MAX_ARCHIVE_BYTES,
     MAX_ENTRY_BYTES,
 };
 pub use manifest::{

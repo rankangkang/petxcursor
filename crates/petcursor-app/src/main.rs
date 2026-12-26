@@ -3,6 +3,8 @@ mod companion;
 mod hotkey;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod resident;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod settings_proc;
 mod smoke;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
@@ -23,6 +25,7 @@ fn main() -> ExitCode {
     }
 
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -131,8 +134,14 @@ fn main() -> ExitCode {
             }
         }
         "--settings" => {
-            println!("PetCursor --settings GUI subprocess will be implemented in M3 (petcursor-settings).");
-            ExitCode::SUCCESS
+            let opts = petcursor_settings::SettingsLaunchOptions::default();
+            match petcursor_settings::run_settings_window(opts) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("PetCursor settings UI failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         other => {
             eprintln!("Unknown argument: {other}");
@@ -227,7 +236,7 @@ fn print_usage() {
     println!("Commands:");
     println!("  --smoke-check [output_dir]                 Load built-in black & orange cats, run simulation, render showcase PNGs");
     println!("  --export-template <dir> [--pack <id>]      Export editable PetPack v1 template (default: {BUILTIN_BLACK_CAT_ID})");
-    println!("  --settings                                 Launch settings UI subprocess (M3)");
+    println!("  --settings                                 Launch on-demand egui settings & live preview subprocess");
     println!("  --watchdog <pid>                           Launch Windows cursor recovery watchdog");
     println!("  --help, -h                                 Print this help message");
 }

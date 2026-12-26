@@ -146,10 +146,53 @@ pub trait InputSampler {
     }
 }
 
-/// Manages OS login autostart registration (macOS `SMAppService` / Windows `HKCU\...\Run`).
+/// Manages OS login autostart registration (macOS `SMAppService`/LaunchAgent / Windows `HKCU\...\Run`).
 pub trait Autostart {
     fn is_enabled(&self) -> Result<bool, PlatformError>;
     fn set_enabled(&mut self, enabled: bool) -> Result<(), PlatformError>;
+}
+
+/// Platform-dispatched autostart controller usable uniformly across macOS, Windows, and headless stubs.
+pub struct PlatformAutostart {
+    #[cfg(target_os = "macos")]
+    inner: macos::MacAutostart,
+    #[cfg(target_os = "windows")]
+    inner: windows::WindowsAutostart,
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    inner: StubAutostart,
+}
+
+impl PlatformAutostart {
+    pub fn new() -> Result<Self, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                inner: macos::MacAutostart::new()?,
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Self {
+                inner: windows::WindowsAutostart::new()?,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(Self {
+                inner: StubAutostart::default(),
+            })
+        }
+    }
+}
+
+impl Autostart for PlatformAutostart {
+    fn is_enabled(&self) -> Result<bool, PlatformError> {
+        self.inner.is_enabled()
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), PlatformError> {
+        self.inner.set_enabled(enabled)
+    }
 }
 
 pub use stub::{StubAutostart, StubCursorController, StubInputSampler, StubOverlay};

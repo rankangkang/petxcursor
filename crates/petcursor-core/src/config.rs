@@ -36,8 +36,10 @@ pub struct AppConfig {
     pub cursor_mode: CursorMode,
     pub scale: f32,
     pub offset: [f32; 2],
+    pub follow_distance: f32,
     pub follow_speed: f32,
     pub shadow_enabled: bool,
+    pub effects_enabled: bool,
     pub low_power_idle: bool,
     pub sound_enabled: bool,
     pub sound_volume: f32,
@@ -56,8 +58,10 @@ impl Default for AppConfig {
             cursor_mode: CursorMode::Companion,
             scale: 1.0,
             offset: [0.0, 0.0],
+            follow_distance: 1.0,
             follow_speed: 1.0,
             shadow_enabled: true,
+            effects_enabled: true,
             low_power_idle: true,
             sound_enabled: true,
             sound_volume: 0.7,
@@ -102,6 +106,7 @@ impl AppConfig {
         self.scale = sanitize_finite(self.scale, 1.0, 0.4, 3.0);
         self.offset[0] = sanitize_finite(self.offset[0], 0.0, -256.0, 256.0);
         self.offset[1] = sanitize_finite(self.offset[1], 0.0, -256.0, 256.0);
+        self.follow_distance = sanitize_finite(self.follow_distance, 1.0, 0.3, 3.0);
         self.follow_speed = sanitize_finite(self.follow_speed, 1.0, 0.25, 3.0);
         self.sound_volume = sanitize_finite(self.sound_volume, 0.7, 0.0, 1.0);
         if self.pause_hotkey.trim().is_empty() {
@@ -230,5 +235,30 @@ mod tests {
         assert_eq!(loaded.scale, 3.0);
         assert_eq!(loaded.sound_volume, 0.0);
         assert_eq!(loaded.blacklist_apps, vec!["Blender", "Valorant"]);
+    }
+
+    #[test]
+    fn legacy_toml_without_m3_fields_defaults_cleanly_and_sanitizes() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("legacy.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 1\nactive_pack_id = \"builtin-calico-cat\"\nscale = 1.5\n",
+        )
+        .expect("write");
+
+        let loaded = AppConfig::load_from_path(&path).expect("load legacy");
+        assert_eq!(loaded.active_pack_id, "builtin-calico-cat");
+        assert_eq!(loaded.follow_distance, 1.0);
+        assert!(loaded.effects_enabled);
+
+        let mut cfg = AppConfig {
+            follow_distance: 99.0,
+            effects_enabled: false,
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.follow_distance, 3.0);
+        assert!(!cfg.effects_enabled);
     }
 }

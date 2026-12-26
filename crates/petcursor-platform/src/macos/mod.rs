@@ -1,7 +1,9 @@
+pub mod autostart;
 pub mod cursor;
 pub mod input;
 pub mod panel;
 
+pub use autostart::MacAutostart;
 pub use cursor::{emergency_restore_system_cursor, MacCursorController};
 pub use input::MacInputSampler;
 pub use panel::MacOverlay;
