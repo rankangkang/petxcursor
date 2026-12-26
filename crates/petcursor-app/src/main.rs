@@ -6,6 +6,7 @@ mod resident;
 mod smoke;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
+mod watchdog_win;
 
 use petcursor_pack::{
     export_pack_template, load_pack_from_dir, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
@@ -16,6 +17,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Intercept `--watchdog <pid>` BEFORE initializing tracing, UI, or rendering subsystems.
+    if let Some(code) = watchdog_win::maybe_run_watchdog_early() {
+        return code;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -25,7 +31,7 @@ fn main() -> ExitCode {
         .init();
 
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "--pack" | "--scale") {
+    if args.is_empty() || matches!(args[0].as_str(), "--pack" | "--scale" | "--mode") {
         return launch_resident(&args);
     }
 
@@ -128,12 +134,6 @@ fn main() -> ExitCode {
             println!("PetCursor --settings GUI subprocess will be implemented in M3 (petcursor-settings).");
             ExitCode::SUCCESS
         }
-        "--watchdog" => {
-            println!(
-                "PetCursor --watchdog Windows cursor recovery daemon will be implemented in M2."
-            );
-            ExitCode::SUCCESS
-        }
         other => {
             eprintln!("Unknown argument: {other}");
             print_usage();
@@ -144,6 +144,8 @@ fn main() -> ExitCode {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn launch_resident(args: &[String]) -> ExitCode {
+    use petcursor_core::config::CursorMode;
+
     let mut opts = resident::ResidentOptions::default();
     let mut i = 0;
     while i < args.len() {
@@ -156,6 +158,21 @@ fn launch_resident(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 opts.initial_pack_override = Some(id.clone());
+                i += 2;
+            }
+            "--mode" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("error: --mode requires 'companion' or 'replace'");
+                    return ExitCode::FAILURE;
+                };
+                match raw.as_str() {
+                    "companion" => opts.initial_mode_override = Some(CursorMode::Companion),
+                    "replace" => opts.initial_mode_override = Some(CursorMode::Replace),
+                    _ => {
+                        eprintln!("error: invalid --mode value '{raw}' (expected 'companion' or 'replace')");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 i += 2;
             }
             "--scale" => {
@@ -205,14 +222,12 @@ fn print_usage() {
     println!("Usage: petcursor-app [COMMAND]");
     println!();
     println!("Default (no command): launch native desktop companion overlay + system tray");
-    println!("  [--pack <id>] [--scale <f32>]              Optional startup pack/scale overrides");
+    println!("  [--pack <id>] [--mode companion|replace] [--scale <f32>]  Optional startup overrides");
     println!();
     println!("Commands:");
     println!("  --smoke-check [output_dir]                 Load built-in black & orange cats, run simulation, render showcase PNGs");
     println!("  --export-template <dir> [--pack <id>]      Export editable PetPack v1 template (default: {BUILTIN_BLACK_CAT_ID})");
     println!("  --settings                                 Launch settings UI subprocess (M3)");
-    println!(
-        "  --watchdog <pid>                           Launch Windows cursor recovery watchdog (M2)"
-    );
+    println!("  --watchdog <pid>                           Launch Windows cursor recovery watchdog");
     println!("  --help, -h                                 Print this help message");
 }

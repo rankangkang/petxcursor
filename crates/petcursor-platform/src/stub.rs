@@ -106,7 +106,12 @@ impl PlatformOverlay for StubOverlay {
 pub struct StubCursorController {
     supports_hide: bool,
     hidden: bool,
+    native_cursor_showing: bool,
     cursor_kind: CursorKind,
+    custom_shape: Option<CursorShape>,
+    hide_calls: usize,
+    restore_calls: usize,
+    heartbeat_calls: usize,
 }
 
 impl Default for StubCursorController {
@@ -120,12 +125,37 @@ impl StubCursorController {
         Self {
             supports_hide,
             hidden: false,
+            native_cursor_showing: true,
             cursor_kind: CursorKind::Arrow,
+            custom_shape: None,
+            hide_calls: 0,
+            restore_calls: 0,
+            heartbeat_calls: 0,
         }
     }
 
     pub fn set_cursor_kind(&mut self, kind: CursorKind) {
         self.cursor_kind = kind;
+    }
+
+    pub fn set_custom_shape(&mut self, shape: Option<CursorShape>) {
+        self.custom_shape = shape;
+    }
+
+    pub fn set_native_cursor_showing(&mut self, showing: bool) {
+        self.native_cursor_showing = showing;
+    }
+
+    pub fn hide_calls(&self) -> usize {
+        self.hide_calls
+    }
+
+    pub fn restore_calls(&self) -> usize {
+        self.restore_calls
+    }
+
+    pub fn heartbeat_calls(&self) -> usize {
+        self.heartbeat_calls
     }
 }
 
@@ -141,11 +171,13 @@ impl CursorController for StubCursorController {
             ));
         }
         self.hidden = true;
+        self.hide_calls += 1;
         Ok(())
     }
 
     fn restore_system_cursor(&mut self) -> Result<(), PlatformError> {
         self.hidden = false;
+        self.restore_calls += 1;
         Ok(())
     }
 
@@ -153,12 +185,24 @@ impl CursorController for StubCursorController {
         self.hidden
     }
 
+    fn is_native_cursor_showing(&self) -> bool {
+        self.native_cursor_showing
+    }
+
+    fn poll_cursor_state(&mut self) {
+        if self.hidden {
+            self.heartbeat_calls += 1;
+        }
+    }
+
     fn current_cursor_kind(&self) -> CursorKind {
         self.cursor_kind
     }
 
     fn capture_current_cursor_shape(&self) -> Option<CursorShape> {
-        Some(CursorShape::for_kind(self.cursor_kind))
+        self.custom_shape
+            .clone()
+            .or_else(|| Some(CursorShape::for_kind(self.cursor_kind)))
     }
 }
 

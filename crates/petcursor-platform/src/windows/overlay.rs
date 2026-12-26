@@ -1,8 +1,10 @@
 use crate::coords::MonitorLayout;
+use crate::windows::cursor::restore_all_system_cursors;
 use crate::windows::input::query_monitor_layout;
-use crate::{PlatformError, PlatformOverlay};
+use crate::{PlatformError, PlatformLifecycleEvents, PlatformOverlay};
 use petcursor_core::Vec2;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -15,13 +17,31 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("PetCursorOverlayWindowClass");
 static REGISTER_CLASS: Once = Once::new();
+
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+static WILL_SLEEP: AtomicBool = AtomicBool::new(false);
+static DID_WAKE: AtomicBool = AtomicBool::new(false);
+static END_SESSION: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_window_lifecycle_events() -> PlatformLifecycleEvents {
+    PlatformLifecycleEvents {
+        display_changed: DISPLAY_CHANGED.swap(false, Ordering::SeqCst),
+        will_sleep: WILL_SLEEP.swap(false, Ordering::SeqCst),
+        did_wake: DID_WAKE.swap(false, Ordering::SeqCst),
+        session_resigned: false,
+        session_became_active: false,
+        active_space_changed: false,
+        terminating: END_SESSION.swap(false, Ordering::SeqCst),
+    }
+}
 
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
@@ -32,6 +52,28 @@ unsafe extern "system" fn overlay_wnd_proc(
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DISPLAYCHANGE => {
+            DISPLAY_CHANGED.store(true, Ordering::SeqCst);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let evt = wparam.0 as u32;
+            if evt == PBT_APMSUSPEND {
+                let _ = restore_all_system_cursors();
+                WILL_SLEEP.store(true, Ordering::SeqCst);
+            } else if evt == PBT_APMRESUMESUSPEND || evt == PBT_APMRESUMEAUTOMATIC {
+                DID_WAKE.store(true, Ordering::SeqCst);
+            }
+            LRESULT(1)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                let _ = restore_all_system_cursors();
+                END_SESSION.store(true, Ordering::SeqCst);
+            }
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

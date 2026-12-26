@@ -2,6 +2,7 @@ pub mod config;
 pub mod cursor_morph;
 pub mod ipc;
 pub mod motion;
+pub mod recovery;
 pub mod state_machine;
 
 use serde::{Deserialize, Serialize};

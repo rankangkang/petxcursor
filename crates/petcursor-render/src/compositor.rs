@@ -108,12 +108,7 @@ impl Compositor {
             draw_ground_shadow(pixmap, req.pet_pos, scale, dpi, &req.shadow);
         }
 
-        // 2. Hotspot dot / morphed cursor silhouette (drawn beneath pet paws or cleanly around hotspot).
-        if let Some(cursor) = &req.cursor_overlay {
-            draw_cursor(pixmap, cursor, dpi);
-        }
-
-        // 3. Premultiplied sprite frame aligned so `(anchor_x * fw, anchor_y * fh)` lands at `pet_pos`.
+        // 2. Premultiplied sprite frame aligned so `(anchor_x * fw, anchor_y * fh)` lands at `pet_pos`.
         let sprite_ref = PixmapRef::from_bytes(&sprite.premul_rgba, sprite.width, sprite.height)
             .ok_or(RenderError::InvalidSpriteFrame(sprite.width, sprite.height))?;
 
@@ -140,9 +135,14 @@ impl Compositor {
         };
         pixmap.draw_pixmap(0, 0, sprite_ref, &paint, transform, None);
 
-        // 4. Lightweight procedural overlay effects (Zzz, hearts, dizzy stars, paw impact, meow).
+        // 3. Lightweight procedural overlay effects (Zzz, hearts, dizzy stars, paw impact, meow).
         if !req.effects.is_empty() {
             draw_effects(pixmap, &req.effects, dpi);
+        }
+
+        // 4. Hotspot dot / morphed cursor silhouette drawn topmost so the pointer is never occluded.
+        if let Some(cursor) = &req.cursor_overlay {
+            draw_cursor(pixmap, cursor, dpi);
         }
 
         Ok(pixmap.as_ref())

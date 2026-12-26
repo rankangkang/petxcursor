@@ -1,26 +1,211 @@
+pub mod cursor;
 pub mod input;
 pub mod panel;
 
+pub use cursor::{emergency_restore_system_cursor, MacCursorController};
 pub use input::MacInputSampler;
 pub use panel::MacOverlay;
 
-use crate::{PlatformError, TickControl};
+use crate::{PlatformError, PlatformLifecycleEvents, TickControl};
 use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::Message;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
+    NSApplicationWillHideNotification, NSApplicationWillTerminateNotification, NSEvent,
+    NSEventModifierFlags, NSEventType, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
+    NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_foundation::{
+    MainThreadMarker, NSDate, NSNotification, NSNotificationCenter, NSNotificationName, NSPoint,
+    NSRunLoop, NSRunLoopCommonModes, NSTimer,
+};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tracing::info;
 
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     EXIT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Observes macOS sleep, display sleep, user session switches, active Space changes,
+/// screen parameter changes, and app hide/termination notifications to guarantee immediate
+/// system cursor restoration.
+pub struct MacLifecycleMonitor {
+    pending: Arc<Mutex<PlatformLifecycleEvents>>,
+    workspace_observers: Vec<Retained<AnyObject>>,
+    default_observers: Vec<Retained<AnyObject>>,
+}
+
+impl MacLifecycleMonitor {
+    pub fn new() -> Self {
+        let pending = Arc::new(Mutex::new(PlatformLifecycleEvents::default()));
+        let mut workspace_observers = Vec::new();
+        let mut default_observers = Vec::new();
+
+        let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let def_center = NSNotificationCenter::defaultCenter();
+
+        unsafe {
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceWillSleepNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    emergency_restore_system_cursor();
+                    ev.will_sleep = true;
+                    info!("NSWorkspaceWillSleepNotification: restored system cursor immediately");
+                },
+            ));
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceDidWakeNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    ev.did_wake = true;
+                },
+            ));
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceScreensDidSleepNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    emergency_restore_system_cursor();
+                    ev.will_sleep = true;
+                    info!("NSWorkspaceScreensDidSleepNotification: restored system cursor immediately");
+                },
+            ));
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceScreensDidWakeNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    ev.did_wake = true;
+                },
+            ));
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceSessionDidResignActiveNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    emergency_restore_system_cursor();
+                    ev.session_resigned = true;
+                    info!("NSWorkspaceSessionDidResignActiveNotification: restored system cursor");
+                },
+            ));
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceSessionDidBecomeActiveNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    ev.session_became_active = true;
+                },
+            ));
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceActiveSpaceDidChangeNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    ev.active_space_changed = true;
+                },
+            ));
+
+            default_observers.push(register_observer(
+                &def_center,
+                NSApplicationDidChangeScreenParametersNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    ev.display_changed = true;
+                },
+            ));
+            default_observers.push(register_observer(
+                &def_center,
+                NSApplicationWillHideNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    emergency_restore_system_cursor();
+                    ev.session_resigned = true;
+                },
+            ));
+            default_observers.push(register_observer(
+                &def_center,
+                NSApplicationWillTerminateNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    emergency_restore_system_cursor();
+                    ev.terminating = true;
+                },
+            ));
+        }
+
+        Self {
+            pending,
+            workspace_observers,
+            default_observers,
+        }
+    }
+
+    pub fn take_events(&self) -> PlatformLifecycleEvents {
+        if let Ok(mut guard) = self.pending.lock() {
+            let out = *guard;
+            *guard = PlatformLifecycleEvents::default();
+            out
+        } else {
+            PlatformLifecycleEvents::default()
+        }
+    }
+}
+
+impl Default for MacLifecycleMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MacLifecycleMonitor {
+    fn drop(&mut self) {
+        let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        for obs in self.workspace_observers.drain(..) {
+            unsafe { ws_center.removeObserver(&obs) };
+        }
+        let def_center = NSNotificationCenter::defaultCenter();
+        for obs in self.default_observers.drain(..) {
+            unsafe { def_center.removeObserver(&obs) };
+        }
+    }
+}
+
+unsafe fn register_observer<F>(
+    center: &NSNotificationCenter,
+    name: &NSNotificationName,
+    pending: Arc<Mutex<PlatformLifecycleEvents>>,
+    handler: F,
+) -> Retained<AnyObject>
+where
+    F: Fn(&mut PlatformLifecycleEvents) + 'static,
+{
+    let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+        if let Ok(mut guard) = pending.lock() {
+            handler(&mut guard);
+        } else {
+            emergency_restore_system_cursor();
+        }
+    });
+    // `addObserverForName:object:queue:usingBlock:` returns an opaque observer token (`Retained<ProtocolObject<dyn NSObjectProtocol>>`),
+    // which we keep alive as `Retained<AnyObject>` and unregister in `Drop`.
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+    };
+    let raw: *mut AnyObject = Retained::into_raw(token).cast();
+    unsafe { Retained::from_raw(raw).expect("non-null observer token") }
 }
 
 /// Initializes the shared `NSApplication` in `Accessory` activation policy (menu bar resident, no Dock icon).
@@ -64,6 +249,7 @@ where
         let timer = unsafe { timer_ptr.as_ref() };
 
         if EXIT_REQUESTED.load(Ordering::SeqCst) {
+            emergency_restore_system_cursor();
             timer.invalidate();
             stop_ns_app(&app_retained);
             return;
@@ -77,6 +263,7 @@ where
         };
 
         if control.should_exit || EXIT_REQUESTED.load(Ordering::SeqCst) {
+            emergency_restore_system_cursor();
             timer.invalidate();
             stop_ns_app(&app_retained);
             return;
@@ -99,6 +286,7 @@ where
 
     app.run();
     timer.invalidate();
+    emergency_restore_system_cursor();
     Ok(())
 }
 

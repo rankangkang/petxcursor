@@ -84,12 +84,53 @@ pub trait PlatformOverlay {
     ) -> Result<(), PlatformError>;
 }
 
+/// System lifecycle notifications emitted by macOS AppKit/NSWorkspace or Windows Win32 messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlatformLifecycleEvents {
+    pub display_changed: bool,
+    pub will_sleep: bool,
+    pub did_wake: bool,
+    pub session_resigned: bool,
+    pub session_became_active: bool,
+    pub active_space_changed: bool,
+    pub terminating: bool,
+}
+
+impl PlatformLifecycleEvents {
+    pub fn any(self) -> bool {
+        self.display_changed
+            || self.will_sleep
+            || self.did_wake
+            || self.session_resigned
+            || self.session_became_active
+            || self.active_space_changed
+            || self.terminating
+    }
+}
+
 /// Controls hiding/restoring the OS cursor and querying the active system cursor shape (M2).
 pub trait CursorController {
     fn supports_hide(&self) -> bool;
     fn hide_system_cursor(&mut self) -> Result<(), PlatformError>;
     fn restore_system_cursor(&mut self) -> Result<(), PlatformError>;
     fn is_system_cursor_hidden(&self) -> bool;
+
+    /// Returns whether the OS considers the pointer visible (e.g. Windows `GetCursorInfo`
+    /// `CURSOR_SHOWING`). Returns `false` when a fullscreen game explicitly hides the pointer.
+    fn is_native_cursor_showing(&self) -> bool {
+        true
+    }
+
+    /// Periodic per-tick poll: samples `NSCursor.currentSystemCursor` (macOS) or `GetCursorInfo`
+    /// and feeds the Windows recovery watchdog heartbeat.
+    fn poll_cursor_state(&mut self) {}
+
+    /// Verifies that the OS cursor remains hidden when replace mode is active (re-asserting
+    /// `SetsCursorInBackground` on macOS if the system temporarily unhid it).
+    fn ensure_hidden_state(&mut self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn current_cursor_kind(&self) -> CursorKind;
     fn capture_current_cursor_shape(&self) -> Option<CursorShape>;
 }
@@ -98,6 +139,11 @@ pub trait CursorController {
 pub trait InputSampler {
     fn sample(&mut self) -> InputSnapshot;
     fn screen_at(&self, pos: Vec2) -> ScreenInfo;
+
+    /// Returns `true` when `pos` lies within any currently connected display's logical bounds.
+    fn is_point_on_screen(&self, _pos: Vec2) -> bool {
+        true
+    }
 }
 
 /// Manages OS login autostart registration (macOS `SMAppService` / Windows `HKCU\...\Run`).

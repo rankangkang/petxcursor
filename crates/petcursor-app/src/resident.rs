@@ -2,9 +2,11 @@ use crate::companion::CompanionEngine;
 use crate::hotkey::HotkeyController;
 use crate::tray::{TrayCommand, TrayController};
 use directories::ProjectDirs;
-use petcursor_core::config::AppConfig;
+use petcursor_core::config::{AppConfig, CursorMode};
 use petcursor_pack::export_pack_template;
-use petcursor_platform::{InputSampler, PlatformOverlay, TickControl};
+use petcursor_platform::{
+    CursorController, InputSampler, PlatformLifecycleEvents, PlatformOverlay, TickControl,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,10 +14,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
-/// Optional CLI overrides for launching the resident companion runtime.
+/// Optional CLI overrides for launching the resident companion/replace runtime.
 #[derive(Debug, Clone, Default)]
 pub struct ResidentOptions {
     pub initial_pack_override: Option<String>,
+    pub initial_mode_override: Option<CursorMode>,
     pub scale_override: Option<f32>,
 }
 
@@ -30,7 +33,7 @@ pub fn default_logs_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("petcursor-logs"))
 }
 
-fn append_startup_log_entry(logs_dir: &Path, message: &str) {
+fn append_log_entry(logs_dir: &Path, message: &str) {
     if fs::create_dir_all(logs_dir).is_err() {
         return;
     }
@@ -48,9 +51,10 @@ fn open_directory_in_file_manager(dir: &Path) {
     let _ = Command::new("explorer").arg(dir).spawn();
 }
 
-struct ResidentState<O: PlatformOverlay, S: InputSampler> {
+struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController> {
     overlay: O,
     sampler: S,
+    cursor_ctrl: C,
     engine: CompanionEngine,
     tray: TrayController,
     hotkey: HotkeyController,
@@ -60,8 +64,8 @@ struct ResidentState<O: PlatformOverlay, S: InputSampler> {
     last_tick: Instant,
 }
 
-impl<O: PlatformOverlay, S: InputSampler> ResidentState<O, S> {
-    fn step(&mut self) -> TickControl {
+impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, S, C> {
+    fn step(&mut self, lifecycle: PlatformLifecycleEvents) -> TickControl {
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_tick)
@@ -70,29 +74,81 @@ impl<O: PlatformOverlay, S: InputSampler> ResidentState<O, S> {
             .max(1.0 / 240.0);
         self.last_tick = now;
 
-        // 1. Poll global pause/show hotkey.
+        if lifecycle.any() {
+            self.engine
+                .apply_lifecycle_events(&lifecycle, &mut self.overlay, &mut self.cursor_ctrl);
+            if lifecycle.terminating {
+                self.engine.shutdown(&mut self.overlay, &mut self.cursor_ctrl);
+                self.save_config();
+                return TickControl::exit();
+            }
+        }
+
+        // 1. Poll global pause/show hotkey (also immediately restores system cursor when pausing).
         if self.hotkey.poll_triggered() {
             let next_paused = !self.engine.is_paused();
-            if let Err(err) = self.engine.set_paused(next_paused, &mut self.overlay) {
+            if let Err(err) =
+                self.engine
+                    .set_paused(next_paused, &mut self.overlay, &mut self.cursor_ctrl)
+            {
                 warn!(error = %err, "failed to toggle pause state from hotkey");
             } else {
-                info!(paused = next_paused, "toggled pet visibility via global hotkey");
-                self.tray
-                    .sync_state(self.engine.active_pack_id(), self.engine.is_paused());
+                info!(
+                    paused = next_paused,
+                    cursor_mode = ?self.engine.cursor_mode(),
+                    "toggled pet visibility via global hotkey"
+                );
+                self.sync_tray();
             }
         }
 
         // 2. Poll tray menu actions.
         for cmd in self.tray.poll_commands() {
             match cmd {
+                TrayCommand::ToggleCursorMode => {
+                    let target = match self.engine.cursor_mode() {
+                        CursorMode::Companion => CursorMode::Replace,
+                        CursorMode::Replace => CursorMode::Companion,
+                    };
+                    let actual = self.engine.set_cursor_mode(target, &mut self.cursor_ctrl);
+                    if actual != target {
+                        let reason = self
+                            .engine
+                            .degraded_reason()
+                            .unwrap_or("unsupported on this host");
+                        warn!(
+                            requested = ?target,
+                            actual = ?actual,
+                            reason = %reason,
+                            "cursor mode switch degraded safely back to Companion"
+                        );
+                        append_log_entry(
+                            &self.logs_dir,
+                            &format!(
+                                "[warn] cursor mode switch to {target:?} degraded to {actual:?}: {reason}"
+                            ),
+                        );
+                    } else {
+                        info!(cursor_mode = ?actual, "switched cursor mode via tray menu");
+                        append_log_entry(
+                            &self.logs_dir,
+                            &format!("[info] switched cursor mode -> {actual:?}"),
+                        );
+                    }
+                    self.sync_tray();
+                    self.save_config();
+                }
                 TrayCommand::TogglePaused => {
                     let next_paused = !self.engine.is_paused();
-                    if let Err(err) = self.engine.set_paused(next_paused, &mut self.overlay) {
+                    if let Err(err) = self.engine.set_paused(
+                        next_paused,
+                        &mut self.overlay,
+                        &mut self.cursor_ctrl,
+                    ) {
                         warn!(error = %err, "failed to toggle pause state from tray");
                     } else {
                         info!(paused = next_paused, "toggled pet visibility via tray menu");
-                        self.tray
-                            .sync_state(self.engine.active_pack_id(), self.engine.is_paused());
+                        self.sync_tray();
                     }
                 }
                 TrayCommand::SelectPack(pack_id) => {
@@ -100,10 +156,9 @@ impl<O: PlatformOverlay, S: InputSampler> ResidentState<O, S> {
                         .engine
                         .select_pack(&pack_id, self.packs_dir.as_deref());
                     info!(pack_id = %actual, "switched active pet pack");
-                    self.tray
-                        .sync_state(self.engine.active_pack_id(), self.engine.is_paused());
+                    self.sync_tray();
                     self.save_config();
-                    append_startup_log_entry(
+                    append_log_entry(
                         &self.logs_dir,
                         &format!("[info] switched active pet pack -> {actual}"),
                     );
@@ -122,27 +177,54 @@ impl<O: PlatformOverlay, S: InputSampler> ResidentState<O, S> {
                         pixmap_allocations = self.engine.compositor_reallocations(),
                         "quit requested from tray menu"
                     );
-                    let _ = self.overlay.hide();
+                    self.engine.shutdown(&mut self.overlay, &mut self.cursor_ctrl);
                     self.save_config();
                     return TickControl::exit();
                 }
             }
         }
 
-        // 3. Sample global input and drive companion simulation + tight overlay frame.
+        // 3. Sample global input and drive simulation + tight overlay frame.
         let input = self.sampler.sample();
         let screen = self.sampler.screen_at(input.cursor_pos);
+        let cursor_in_bounds = self.sampler.is_point_on_screen(input.cursor_pos);
 
-        match self
-            .engine
-            .tick(input, screen, dt, &mut self.overlay)
-        {
-            Ok(outcome) => TickControl::continue_after(outcome.next_interval_ms),
+        match self.engine.tick(
+            input,
+            screen,
+            cursor_in_bounds,
+            dt,
+            &mut self.overlay,
+            &mut self.cursor_ctrl,
+        ) {
+            Ok(outcome) => {
+                if outcome.mode_degraded {
+                    let reason = self
+                        .engine
+                        .degraded_reason()
+                        .unwrap_or("cursor hiding lost");
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!("[warn] Replace mode degraded to Companion: {reason}"),
+                    );
+                    self.sync_tray();
+                    self.save_config();
+                }
+                TickControl::continue_after(outcome.next_interval_ms)
+            }
             Err(err) => {
                 error!(error = %err, "companion tick error");
                 TickControl::continue_after(50)
             }
         }
+    }
+
+    fn sync_tray(&self) {
+        self.tray.sync_state(
+            self.engine.active_pack_id(),
+            self.engine.cursor_mode(),
+            self.engine.is_paused(),
+        );
     }
 
     fn export_active_template(&self) {
@@ -159,7 +241,7 @@ impl<O: PlatformOverlay, S: InputSampler> ResidentState<O, S> {
                     pack_id = %pack_id,
                     "exported editable PetPack v1 template"
                 );
-                append_startup_log_entry(
+                append_log_entry(
                     &self.logs_dir,
                     &format!(
                         "[info] exported template '{pack_id}' to {}",
@@ -200,6 +282,9 @@ fn load_config(opts: &ResidentOptions) -> (AppConfig, Option<PathBuf>, Option<Pa
     if let Some(pack_id) = &opts.initial_pack_override {
         config.active_pack_id = pack_id.clone();
     }
+    if let Some(mode) = opts.initial_mode_override {
+        config.cursor_mode = mode;
+    }
     if let Some(scale) = opts.scale_override {
         config.scale = scale;
     }
@@ -210,7 +295,8 @@ fn load_config(opts: &ResidentOptions) -> (AppConfig, Option<PathBuf>, Option<Pa
 #[cfg(target_os = "macos")]
 pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     use petcursor_platform::macos::{
-        init_accessory_app, run_event_loop, MacInputSampler, MacOverlay,
+        init_accessory_app, run_event_loop, MacCursorController, MacInputSampler,
+        MacLifecycleMonitor, MacOverlay,
     };
 
     let (mtm, app) = init_accessory_app().map_err(|e| e.to_string())?;
@@ -221,11 +307,23 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     overlay.show().map_err(|e| e.to_string())?;
     let mut sampler = MacInputSampler::new(mtm);
     let initial_input = sampler.sample();
+    let mut cursor_ctrl = MacCursorController::new();
+    let lifecycle = MacLifecycleMonitor::new();
 
     let hotkey = HotkeyController::register(&config.pause_hotkey);
-    let engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    // Apply configured initial mode immediately (e.g. if user persisted Replace mode).
+    let initial_mode = engine.config().cursor_mode;
+    if initial_mode == CursorMode::Replace {
+        let actual = engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl);
+        if actual != CursorMode::Replace {
+            warn!("persisted Replace mode degraded to Companion on startup");
+        }
+    }
+
     let tray = TrayController::new(
         engine.active_pack_id(),
+        engine.cursor_mode(),
         engine.is_paused(),
         hotkey.label(),
         packs_dir.as_deref(),
@@ -233,15 +331,19 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     info!(
         pack = %engine.active_pack_id(),
+        cursor_mode = ?engine.cursor_mode(),
+        supports_hide = cursor_ctrl.supports_hide(),
         hotkey = %hotkey.label(),
         logs = %logs_dir.display(),
-        "PetCursor M1 macOS companion runtime started (Accessory menu bar mode)"
+        "PetCursor M2 macOS runtime started (Accessory menu bar mode)"
     );
-    append_startup_log_entry(
+    append_log_entry(
         &logs_dir,
         &format!(
-            "[info] PetCursor M1 started on macOS (pack={}, hotkey={})",
+            "[info] PetCursor M2 started on macOS (pack={}, mode={:?}, supports_hide={}, hotkey={})",
             engine.active_pack_id(),
+            engine.cursor_mode(),
+            cursor_ctrl.supports_hide(),
             hotkey.label()
         ),
     );
@@ -249,6 +351,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let mut state = ResidentState {
         overlay,
         sampler,
+        cursor_ctrl,
         engine,
         tray,
         hotkey,
@@ -258,13 +361,18 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         last_tick: Instant::now(),
     };
 
-    run_event_loop(&app, 16, move || state.step()).map_err(|e| e.to_string())
+    run_event_loop(&app, 16, move || {
+        let events = lifecycle.take_events();
+        state.step(events)
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "windows")]
 pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     use petcursor_platform::windows::{
-        enable_per_monitor_dpi_v2, run_event_loop, WindowsInputSampler, WindowsOverlay,
+        enable_per_monitor_dpi_v2, run_event_loop, WindowsCursorController, WindowsInputSampler,
+        WindowsOverlay,
     };
 
     enable_per_monitor_dpi_v2();
@@ -275,11 +383,21 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     overlay.show().map_err(|e| e.to_string())?;
     let mut sampler = WindowsInputSampler::new();
     let initial_input = sampler.sample();
+    let mut cursor_ctrl = WindowsCursorController::new();
 
     let hotkey = HotkeyController::register(&config.pause_hotkey);
-    let engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    let initial_mode = engine.config().cursor_mode;
+    if initial_mode == CursorMode::Replace {
+        let actual = engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl);
+        if actual != CursorMode::Replace {
+            warn!("persisted Replace mode degraded to Companion on startup");
+        }
+    }
+
     let tray = TrayController::new(
         engine.active_pack_id(),
+        engine.cursor_mode(),
         engine.is_paused(),
         hotkey.label(),
         packs_dir.as_deref(),
@@ -287,15 +405,17 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     info!(
         pack = %engine.active_pack_id(),
+        cursor_mode = ?engine.cursor_mode(),
         hotkey = %hotkey.label(),
         logs = %logs_dir.display(),
-        "PetCursor M1 Windows companion runtime started (LayeredWindow + Per-Monitor DPI V2)"
+        "PetCursor M2 Windows runtime started (LayeredWindow + Per-Monitor DPI V2 + Watchdog)"
     );
-    append_startup_log_entry(
+    append_log_entry(
         &logs_dir,
         &format!(
-            "[info] PetCursor M1 started on Windows (pack={}, hotkey={})",
+            "[info] PetCursor M2 started on Windows (pack={}, mode={:?}, hotkey={})",
             engine.active_pack_id(),
+            engine.cursor_mode(),
             hotkey.label()
         ),
     );
@@ -303,6 +423,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let mut state = ResidentState {
         overlay,
         sampler,
+        cursor_ctrl,
         engine,
         tray,
         hotkey,
@@ -312,12 +433,12 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         last_tick: Instant::now(),
     };
 
-    run_event_loop(16, move |display_changed| {
-        if display_changed {
+    run_event_loop(16, move |events| {
+        if events.display_changed {
             state.overlay.refresh_monitors();
             state.sampler.refresh_monitors();
         }
-        state.step()
+        state.step(events)
     })
     .map_err(|e| e.to_string())
 }

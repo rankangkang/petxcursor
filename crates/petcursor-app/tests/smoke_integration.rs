@@ -61,3 +61,29 @@ fn cli_export_template_creates_valid_reloadable_pack() {
     assert!(dir.path().join("icon.png").exists());
     assert!(dir.path().join("sprites/sheet.png").exists());
 }
+
+#[test]
+fn cli_watchdog_validates_parent_pid_argument() {
+    let exe = env!("CARGO_BIN_EXE_petcursor-app");
+
+    let missing = Command::new(exe)
+        .arg("--watchdog")
+        .output()
+        .expect("run --watchdog without pid");
+    assert!(!missing.status.success());
+
+    let invalid = Command::new(exe)
+        .args(["--watchdog", "not-a-pid"])
+        .output()
+        .expect("run --watchdog with invalid pid");
+    assert!(!invalid.status.success());
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let ok = Command::new(exe)
+            .args(["--watchdog", "12345"])
+            .output()
+            .expect("run --watchdog on non-windows");
+        assert!(ok.status.success());
+    }
+}

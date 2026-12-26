@@ -168,6 +168,36 @@ impl InputSampler for MacInputSampler {
 
         fallback
     }
+
+    fn is_point_on_screen(&self, pos: Vec2) -> bool {
+        let screens = NSScreen::screens(self.mtm);
+        if screens.is_empty() {
+            return false;
+        }
+        let primary_height = screens.objectAtIndex(0).frame().size.height;
+        const EDGE_TOL: f32 = 4.0;
+        for idx in 0..screens.count() {
+            let screen = screens.objectAtIndex(idx);
+            let frame = screen.frame();
+            let info = cocoa_screen_to_info(
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+                screen.backingScaleFactor() as f32,
+                idx == 0,
+                primary_height,
+            );
+            if pos.x >= info.origin.x - EDGE_TOL
+                && pos.x <= info.origin.x + info.size.x + EDGE_TOL
+                && pos.y >= info.origin.y - EDGE_TOL
+                && pos.y <= info.origin.y + info.size.y + EDGE_TOL
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl Drop for MacInputSampler {

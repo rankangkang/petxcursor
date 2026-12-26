@@ -1,4 +1,5 @@
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use petcursor_core::config::CursorMode;
 use petcursor_pack::{builtin_summaries, scan_pack_summary, PackSummary};
 use std::fs;
 use std::path::Path;
@@ -8,6 +9,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 /// Typed actions emitted by clicking items in the system tray / menu bar dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
+    ToggleCursorMode,
     TogglePaused,
     SelectPack(String),
     ExportTemplate,
@@ -19,6 +21,8 @@ pub enum TrayCommand {
 pub struct TrayController {
     tray_icon: TrayIcon,
     _menu: Menu,
+    header_item: MenuItem,
+    replace_mode_item: CheckMenuItem,
     toggle_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
     export_id: MenuId,
@@ -29,6 +33,7 @@ pub struct TrayController {
 impl TrayController {
     pub fn new(
         active_pack_id: &str,
+        cursor_mode: CursorMode,
         paused: bool,
         hotkey_label: &str,
         packs_dir: Option<&Path>,
@@ -36,7 +41,13 @@ impl TrayController {
         let packs = collect_available_packs(packs_dir);
         let menu = Menu::new();
 
-        let header = MenuItem::new("PetCursor · 伴随模式 (Companion)", false, None);
+        let header_item = MenuItem::new(format_header(cursor_mode), false, None);
+        let replace_mode_item = CheckMenuItem::new(
+            "隐藏系统光标替换模式 / Replace System Cursor",
+            true,
+            cursor_mode == CursorMode::Replace,
+            None,
+        );
         let toggle_label = format!("显示宠物 / Show Pet ({hotkey_label})");
         let toggle_item = CheckMenuItem::new(toggle_label, true, !paused, None);
 
@@ -57,7 +68,9 @@ impl TrayController {
         let open_logs_id = open_logs_item.id().clone();
         let quit_id = quit_item.id().clone();
 
-        menu.append(&header).map_err(|e| e.to_string())?;
+        menu.append(&header_item).map_err(|e| e.to_string())?;
+        menu.append(&replace_mode_item)
+            .map_err(|e| e.to_string())?;
         menu.append(&toggle_item).map_err(|e| e.to_string())?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
@@ -79,7 +92,12 @@ impl TrayController {
 
         let mut builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip(format_tooltip(active_pack_id, paused, &pack_items));
+            .with_tooltip(format_tooltip(
+                active_pack_id,
+                cursor_mode,
+                paused,
+                &pack_items,
+            ));
 
         #[cfg(target_os = "macos")]
         {
@@ -97,6 +115,8 @@ impl TrayController {
         Ok(Self {
             tray_icon,
             _menu: menu,
+            header_item,
+            replace_mode_item,
             toggle_item,
             pack_items,
             export_id,
@@ -109,7 +129,9 @@ impl TrayController {
     pub fn poll_commands(&self) -> Vec<TrayCommand> {
         let mut commands = Vec::new();
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == *self.toggle_item.id() {
+            if event.id == *self.replace_mode_item.id() {
+                commands.push(TrayCommand::ToggleCursorMode);
+            } else if event.id == *self.toggle_item.id() {
                 commands.push(TrayCommand::TogglePaused);
             } else if event.id == self.export_id {
                 commands.push(TrayCommand::ExportTemplate);
@@ -128,14 +150,24 @@ impl TrayController {
         commands
     }
 
-    /// Synchronizes checkmarks and tooltip with the live resident state.
-    pub fn sync_state(&self, active_pack_id: &str, paused: bool) {
+    /// Synchronizes header, checkmarks, and tooltip with the live resident state.
+    pub fn sync_state(&self, active_pack_id: &str, cursor_mode: CursorMode, paused: bool) {
+        self.header_item.set_text(format_header(cursor_mode));
+        self.replace_mode_item
+            .set_checked(cursor_mode == CursorMode::Replace);
         self.toggle_item.set_checked(!paused);
         for (id, _, item) in &self.pack_items {
             item.set_checked(id == active_pack_id);
         }
-        let tip = format_tooltip(active_pack_id, paused, &self.pack_items);
+        let tip = format_tooltip(active_pack_id, cursor_mode, paused, &self.pack_items);
         let _ = self.tray_icon.set_tooltip(Some(tip));
+    }
+}
+
+fn format_header(mode: CursorMode) -> &'static str {
+    match mode {
+        CursorMode::Companion => "PetCursor · 伴随模式 (Companion)",
+        CursorMode::Replace => "PetCursor · 替换模式 (Replace Cursor)",
     }
 }
 
@@ -169,6 +201,7 @@ fn format_pack_label(summary: &PackSummary) -> String {
 
 fn format_tooltip(
     active_pack_id: &str,
+    cursor_mode: CursorMode,
     paused: bool,
     pack_items: &[(String, String, CheckMenuItem)],
 ) -> String {
@@ -180,12 +213,15 @@ fn format_tooltip(
     if paused {
         format!("PetCursor — {name} (已暂停)")
     } else {
-        format!("PetCursor — {name} (伴随模式)")
+        match cursor_mode {
+            CursorMode::Companion => format!("PetCursor — {name} (伴随模式)"),
+            CursorMode::Replace => format!("PetCursor — {name} (替换模式)"),
+        }
     }
 }
 
 /// Renders a crisp 36×36 straight-RGBA cat-head icon for the menu bar / system tray.
-/// On macOS (`with_icon_as_template(true)`), AppKit automatically adapts the black silhouette
+/// On macOS (`with_icon_templated`), AppKit automatically adapts the black silhouette
 /// to light and dark menu bar appearances while leaving eye cutouts transparent.
 fn build_cat_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
     let size = 36u32;

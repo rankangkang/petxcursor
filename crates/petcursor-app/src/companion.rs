@@ -1,15 +1,21 @@
-use petcursor_core::config::AppConfig;
+use petcursor_core::config::{AppConfig, CursorMode};
+use petcursor_core::cursor_morph::CursorMorph;
 use petcursor_core::motion::{MotionConfig, MotionStep, MotionTracker};
+use petcursor_core::recovery::CursorRecoveryGuard;
 use petcursor_core::state_machine::{
     OverlayEffect, PetAction, PetStateMachine, StateMachineConfig, StateOutput,
 };
 use petcursor_core::{InputSnapshot, Vec2};
 use petcursor_pack::{builtin_pack, load_with_fallback, LoadedPetPack, PackCache, PackError};
-use petcursor_platform::{PlatformError, PlatformOverlay, ScreenInfo};
-use petcursor_render::{Compositor, PositionedEffect, RenderRequest, MAX_LOGICAL_CANVAS_SIZE};
+use petcursor_platform::{
+    CursorController, PlatformError, PlatformLifecycleEvents, PlatformOverlay, ScreenInfo,
+};
+use petcursor_render::{
+    Compositor, CursorDrawParams, PositionedEffect, RenderRequest, MAX_LOGICAL_CANVAS_SIZE,
+};
 use std::path::{Path, PathBuf};
 
-/// Result of a single companion-mode simulation tick.
+/// Result of a single simulation tick across Companion and Replace modes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompanionTickOutcome {
     /// Recommended delay until the next tick (e.g. 16 ms active, 50 ms idle, 100 ms paused).
@@ -20,6 +26,8 @@ pub struct CompanionTickOutcome {
     pub action: PetAction,
     /// Whether the engine is currently in low-power resting mode.
     pub is_low_power: bool,
+    /// `true` when Replace mode failed/was unsupported on this tick and gracefully degraded to Companion.
+    pub mode_degraded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,20 +38,29 @@ struct PresentedFrameKey {
     flip_x: bool,
     origin_x: i32,
     origin_y: i32,
+    pet_local_x2: i32,
+    pet_local_y2: i32,
     logical_size: (u32, u32),
     dpi_bits: u32,
     effect_signature: u64,
+    draw_self_cursor: bool,
+    cursor_local_x2: i32,
+    cursor_local_y2: i32,
+    morph_bucket: u16,
+    cursor_shape_hash: u64,
 }
 
-/// Platform-agnostic companion-mode engine combining core physics, behavioral state machine,
-/// single-pack atlas cache, tight local overlay bounding box, and zero-redraw idle culling.
+/// Platform-agnostic pet engine combining core physics, behavioral state machine,
+/// single-pack atlas cache, tight local overlay bounding box, optional cursor replacement
+/// with hotspot morphing & safety recovery, and zero-redraw idle culling.
 pub struct CompanionEngine {
     config: AppConfig,
     pack_cache: PackCache,
     motion: MotionTracker,
     state_machine: PetStateMachine,
+    cursor_morph: CursorMorph,
+    recovery: CursorRecoveryGuard,
     compositor: Compositor,
-    paused: bool,
     last_presented: Option<PresentedFrameKey>,
     frames_presented: u64,
     frames_skipped: u64,
@@ -65,6 +82,8 @@ impl CompanionEngine {
 
         let motion_cfg = motion_config_from(&pack, &config);
         let sm_cfg = state_machine_config_from(&pack, &config);
+        let dot_radius = pack.manifest.cursor.dot_radius;
+        let initial_mode = config.cursor_mode;
 
         let mut pack_cache = PackCache::new();
         pack_cache.set_active(pack);
@@ -78,8 +97,9 @@ impl CompanionEngine {
             pack_cache,
             motion,
             state_machine,
+            cursor_morph: CursorMorph::new(dot_radius),
+            recovery: CursorRecoveryGuard::new(initial_mode),
             compositor: Compositor::new(),
-            paused: false,
             last_presented: None,
             frames_presented: 0,
             frames_skipped: 0,
@@ -97,7 +117,20 @@ impl CompanionEngine {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.recovery.is_paused()
+    }
+
+    pub fn cursor_mode(&self) -> CursorMode {
+        self.recovery.effective_mode()
+    }
+
+    pub fn degraded_reason(&self) -> Option<&str> {
+        self.recovery.degraded_reason()
+    }
+
+    #[cfg(test)]
+    pub fn is_system_cursor_hidden(&self) -> bool {
+        self.recovery.is_system_cursor_hidden()
     }
 
     pub fn frames_presented(&self) -> u64 {
@@ -112,20 +145,85 @@ impl CompanionEngine {
         self.compositor.reallocations()
     }
 
-    /// Toggles paused state, immediately hiding or showing the overlay surface.
-    pub fn set_paused<O: PlatformOverlay>(
+    /// Switches between safe `Companion` mode and opt-in `Replace` mode, immediately reconciling
+    /// the OS cursor state. If the platform cannot hide the cursor, gracefully degrades back to
+    /// `Companion` and returns `CursorMode::Companion`.
+    pub fn set_cursor_mode<C: CursorController>(
+        &mut self,
+        mode: CursorMode,
+        cursor_ctrl: &mut C,
+    ) -> CursorMode {
+        self.recovery.set_desired_mode(mode);
+        self.config.cursor_mode = mode;
+        self.last_presented = None;
+        let _ = self.reconcile_cursor_visibility(cursor_ctrl);
+        self.config.cursor_mode = self.recovery.effective_mode();
+        self.recovery.effective_mode()
+    }
+
+    /// Toggles paused state, immediately hiding/showing the overlay and restoring the system cursor when paused.
+    pub fn set_paused<O: PlatformOverlay, C: CursorController>(
         &mut self,
         paused: bool,
         overlay: &mut O,
+        cursor_ctrl: &mut C,
     ) -> Result<(), PlatformError> {
-        self.paused = paused;
+        self.recovery.set_paused(paused);
         self.last_presented = None;
+        let _ = self.reconcile_cursor_visibility(cursor_ctrl);
         if paused {
             overlay.hide()?;
         } else {
             overlay.show()?;
         }
         Ok(())
+    }
+
+    /// Applies OS sleep/wake, session switch, Space change, and termination lifecycle events.
+    pub fn apply_lifecycle_events<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        events: &PlatformLifecycleEvents,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) {
+        if events.will_sleep {
+            self.recovery.set_system_sleeping(true);
+        }
+        if events.did_wake {
+            self.recovery.set_system_sleeping(false);
+        }
+        if events.session_resigned {
+            self.recovery.set_session_inactive(true);
+        }
+        if events.session_became_active {
+            self.recovery.set_session_inactive(false);
+        }
+        if events.active_space_changed {
+            self.recovery
+                .set_on_active_space(overlay.is_on_active_space());
+        }
+        if events.terminating {
+            self.recovery.mark_terminating();
+        }
+        if events.any() {
+            self.last_presented = None;
+            let _ = self.reconcile_cursor_visibility(cursor_ctrl);
+            if !self.recovery.evaluate().should_show_overlay && overlay.is_visible() {
+                let _ = overlay.hide();
+            }
+        }
+    }
+
+    /// Cleanly tears down the runtime, restoring the OS cursor and hiding the overlay surface.
+    pub fn shutdown<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) {
+        self.recovery.mark_terminating();
+        let _ = cursor_ctrl.restore_system_cursor();
+        self.recovery.on_restored();
+        let _ = overlay.hide();
     }
 
     /// Switches the active pet pack immediately, dropping the previous decoded atlas from RAM.
@@ -144,6 +242,8 @@ impl CompanionEngine {
 
         let motion_cfg = motion_config_from(&pack, &self.config);
         let sm_cfg = state_machine_config_from(&pack, &self.config);
+        self.cursor_morph
+            .set_dot_radius(pack.manifest.cursor.dot_radius);
         self.motion.set_config(motion_cfg);
         self.state_machine.set_config(sm_cfg);
 
@@ -152,15 +252,76 @@ impl CompanionEngine {
         actual_id
     }
 
+    fn reconcile_cursor_visibility<C: CursorController>(&mut self, cursor_ctrl: &mut C) -> bool {
+        let directive = self.recovery.evaluate();
+        if directive.needs_restore_call {
+            if let Err(err) = cursor_ctrl.restore_system_cursor() {
+                tracing::warn!(error = %err, "failed to restore native system cursor");
+            }
+            self.recovery.on_restored();
+            return false;
+        }
+
+        if directive.needs_hide_call {
+            if !cursor_ctrl.supports_hide() {
+                let reason = "system cursor hiding is unsupported on this host".to_string();
+                tracing::warn!("{reason}; degrading to Companion mode");
+                self.recovery.on_hide_failed(reason);
+                self.config.cursor_mode = CursorMode::Companion;
+                return true;
+            }
+            match cursor_ctrl.hide_system_cursor() {
+                Ok(()) => {
+                    self.recovery.on_hide_succeeded();
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    tracing::warn!(error = %reason, "cursor hiding failed; degrading to Companion mode");
+                    let _ = cursor_ctrl.restore_system_cursor();
+                    self.recovery.on_hide_failed(reason);
+                    self.config.cursor_mode = CursorMode::Companion;
+                    return true;
+                }
+            }
+        } else if directive.should_hide_system_cursor {
+            if let Err(err) = cursor_ctrl.ensure_hidden_state() {
+                let reason = err.to_string();
+                tracing::warn!(error = %reason, "cursor hiding lost/refused; degrading to Companion mode");
+                let _ = cursor_ctrl.restore_system_cursor();
+                self.recovery.on_hide_failed(reason);
+                self.config.cursor_mode = CursorMode::Companion;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Advances simulation by `dt` seconds and updates the native overlay only when pixels or position changed.
-    pub fn tick<O: PlatformOverlay>(
+    pub fn tick<O: PlatformOverlay, C: CursorController>(
         &mut self,
         input: InputSnapshot,
         screen: ScreenInfo,
+        cursor_in_bounds: bool,
         dt: f32,
         overlay: &mut O,
+        cursor_ctrl: &mut C,
     ) -> Result<CompanionTickOutcome, PlatformError> {
-        if self.paused {
+        self.recovery
+            .set_on_active_space(overlay.is_on_active_space());
+        self.recovery.set_cursor_in_bounds(cursor_in_bounds);
+
+        if self.recovery.effective_mode() == CursorMode::Replace {
+            cursor_ctrl.poll_cursor_state();
+            self.recovery
+                .set_native_cursor_showing(cursor_ctrl.is_native_cursor_showing());
+        } else {
+            self.recovery.set_native_cursor_showing(true);
+        }
+
+        let mode_degraded = self.reconcile_cursor_visibility(cursor_ctrl);
+        let directive = self.recovery.evaluate();
+
+        if !directive.should_show_overlay {
             if overlay.is_visible() {
                 overlay.hide()?;
             }
@@ -169,6 +330,7 @@ impl CompanionEngine {
                 presented: false,
                 action: self.state_machine.current_action(),
                 is_low_power: true,
+                mode_degraded,
             });
         }
 
@@ -176,7 +338,19 @@ impl CompanionEngine {
         let motion_step: MotionStep = self.motion.update(target_cursor, dt);
         let state_out: StateOutput = self.state_machine.update(&input, &motion_step, dt);
 
-        let next_interval_ms = (1000.0 / state_out.target_fps.max(1.0)).round() as u32;
+        if directive.should_draw_self_cursor {
+            let kind = cursor_ctrl.current_cursor_kind();
+            let shape = cursor_ctrl.capture_current_cursor_shape();
+            self.cursor_morph.set_target(kind, shape);
+            self.cursor_morph.update(input.buttons.left, dt);
+        }
+
+        let morph_animating =
+            directive.should_draw_self_cursor && self.cursor_morph.is_animating(input.buttons.left);
+        let mut next_interval_ms = (1000.0 / state_out.target_fps.max(1.0)).round() as u32;
+        if morph_animating {
+            next_interval_ms = next_interval_ms.min(16);
+        }
 
         let Some(pack) = self.pack_cache.active() else {
             return Ok(CompanionTickOutcome {
@@ -184,6 +358,7 @@ impl CompanionEngine {
                 presented: false,
                 action: state_out.action,
                 is_low_power: state_out.is_low_power,
+                mode_degraded,
             });
         };
 
@@ -195,24 +370,38 @@ impl CompanionEngine {
         );
 
         let pet_scale = (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0);
-        let logical_size = compute_tight_canvas_size(
-            sampled.frame.width,
-            sampled.frame.height,
-            pet_scale,
-        );
-        let pet_center_local = Vec2::new(
-            (logical_size.0 as f32) * 0.5,
-            (logical_size.1 as f32) * 0.72,
-        );
-        let screen_origin = Vec2::new(
-            (motion_step.pet_pos.x - pet_center_local.x).floor(),
-            (motion_step.pet_pos.y - pet_center_local.y).floor(),
-        );
+        let (screen_origin, logical_size) = if directive.should_draw_self_cursor {
+            compute_replace_canvas_rect(
+                motion_step.pet_pos,
+                input.cursor_pos,
+                sampled.frame.width,
+                sampled.frame.height,
+                pet_scale,
+            )
+        } else {
+            let size =
+                compute_tight_canvas_size(sampled.frame.width, sampled.frame.height, pet_scale);
+            let pet_center_local = Vec2::new((size.0 as f32) * 0.5, (size.1 as f32) * 0.72);
+            let origin = Vec2::new(
+                (motion_step.pet_pos.x - pet_center_local.x).floor(),
+                (motion_step.pet_pos.y - pet_center_local.y).floor(),
+            );
+            (origin, size)
+        };
 
         let dpi_scale = if screen.dpi_scale.is_finite() && screen.dpi_scale > 0.25 {
             screen.dpi_scale.clamp(0.5, 4.0)
         } else {
             1.0
+        };
+
+        let pet_local = motion_step.pet_pos - screen_origin;
+        let cursor_local = input.cursor_pos - screen_origin;
+        let morph_progress = self.cursor_morph.progress();
+        let morph_bucket = if directive.should_draw_self_cursor {
+            (morph_progress * 1000.0).round() as u16
+        } else {
+            0
         };
 
         let key = PresentedFrameKey {
@@ -222,9 +411,28 @@ impl CompanionEngine {
             flip_x: sampled.flip_x,
             origin_x: screen_origin.x as i32,
             origin_y: screen_origin.y as i32,
+            pet_local_x2: (pet_local.x * 2.0).round() as i32,
+            pet_local_y2: (pet_local.y * 2.0).round() as i32,
             logical_size,
             dpi_bits: dpi_scale.to_bits(),
             effect_signature: effect_signature(&state_out.effects),
+            draw_self_cursor: directive.should_draw_self_cursor,
+            cursor_local_x2: if directive.should_draw_self_cursor {
+                (cursor_local.x * 2.0).round() as i32
+            } else {
+                0
+            },
+            cursor_local_y2: if directive.should_draw_self_cursor {
+                (cursor_local.y * 2.0).round() as i32
+            } else {
+                0
+            },
+            morph_bucket,
+            cursor_shape_hash: if directive.should_draw_self_cursor {
+                self.cursor_morph.target_shape_hash()
+            } else {
+                0
+            },
         };
 
         if self.last_presented.as_ref() == Some(&key) && overlay.is_visible() {
@@ -234,11 +442,10 @@ impl CompanionEngine {
                 presented: false,
                 action: state_out.action,
                 is_low_power: state_out.is_low_power,
+                mode_degraded,
             });
         }
 
-        let pet_local = motion_step.pet_pos - screen_origin;
-        let cursor_local = input.cursor_pos - screen_origin;
         let effects: Vec<PositionedEffect> = state_out
             .effects
             .iter()
@@ -253,6 +460,14 @@ impl CompanionEngine {
             shadow.enabled = false;
         }
 
+        let cursor_overlay = directive.should_draw_self_cursor.then(|| CursorDrawParams {
+            hotspot_pos: cursor_local,
+            dot_radius: pack.manifest.cursor.dot_radius,
+            dot_rim: pack.manifest.cursor.dot_rim,
+            morph_t: morph_progress,
+            shape_rows: self.cursor_morph.sample_rows(),
+        });
+
         let req = RenderRequest {
             logical_size,
             dpi_scale,
@@ -262,8 +477,7 @@ impl CompanionEngine {
             filter: pack.manifest.display.filter,
             anchor: pack.manifest.display.anchor,
             shadow,
-            // M1 default companion mode keeps the native OS cursor intact.
-            cursor_overlay: None,
+            cursor_overlay,
             effects,
         };
 
@@ -285,6 +499,7 @@ impl CompanionEngine {
             presented: true,
             action: state_out.action,
             is_low_power: state_out.is_low_power,
+            mode_degraded,
         })
     }
 }
@@ -301,9 +516,62 @@ pub fn compute_tight_canvas_size(frame_w: u32, frame_h: u32, pet_scale: f32) -> 
     (w, h)
 }
 
+/// Computes the local overlay origin and quantized size in Replace mode covering the union of
+/// the pet bounding box and the hotspot cursor silhouette (capped at `MAX_LOGICAL_CANVAS_SIZE`,
+/// always prioritizing keeping the cursor hotspot strictly inside the canvas with full margin).
+pub fn compute_replace_canvas_rect(
+    pet_pos: Vec2,
+    cursor_pos: Vec2,
+    frame_w: u32,
+    frame_h: u32,
+    pet_scale: f32,
+) -> (Vec2, (u32, u32)) {
+    let (pet_w, pet_h) = compute_tight_canvas_size(frame_w, frame_h, pet_scale);
+    let pet_min_x = pet_pos.x - (pet_w as f32) * 0.5;
+    let pet_max_x = pet_pos.x + (pet_w as f32) * 0.5;
+    let pet_min_y = pet_pos.y - (pet_h as f32) * 0.72;
+    let pet_max_y = pet_pos.y + (pet_h as f32) * 0.28;
+
+    const CURSOR_MARGIN: f32 = 40.0;
+    let cur_min_x = cursor_pos.x - CURSOR_MARGIN;
+    let cur_max_x = cursor_pos.x + CURSOR_MARGIN;
+    let cur_min_y = cursor_pos.y - CURSOR_MARGIN;
+    let cur_max_y = cursor_pos.y + CURSOR_MARGIN;
+
+    let min_x = pet_min_x.min(cur_min_x);
+    let max_x = pet_max_x.max(cur_max_x);
+    let min_y = pet_min_y.min(cur_min_y);
+    let max_y = pet_max_y.max(cur_max_y);
+
+    // Quantize to 64 px buckets so fast cursor chases rarely reallocate the backing Pixmap/DIB.
+    let needed_w = (max_x - min_x).ceil().max(pet_w as f32) as u32;
+    let needed_h = (max_y - min_y).ceil().max(pet_h as f32) as u32;
+    let w = round_up_64(needed_w).clamp(pet_w.max(256), MAX_LOGICAL_CANVAS_SIZE);
+    let h = round_up_64(needed_h).clamp(pet_h.max(256), MAX_LOGICAL_CANVAS_SIZE);
+
+    let mut origin_x = ((min_x + max_x) * 0.5 - (w as f32) * 0.5).floor();
+    let mut origin_y = ((min_y + max_y) * 0.5 - (h as f32) * 0.5).floor();
+
+    // Guarantee cursor hotspot + full margin stays strictly inside `[origin, origin + size]`.
+    let max_origin_x = (cursor_pos.x - CURSOR_MARGIN).floor();
+    let min_origin_x = (cursor_pos.x + CURSOR_MARGIN - w as f32).ceil();
+    origin_x = origin_x.clamp(min_origin_x, max_origin_x);
+
+    let max_origin_y = (cursor_pos.y - CURSOR_MARGIN).floor();
+    let min_origin_y = (cursor_pos.y + CURSOR_MARGIN - h as f32).ceil();
+    origin_y = origin_y.clamp(min_origin_y, max_origin_y);
+
+    (Vec2::new(origin_x, origin_y), (w, h))
+}
+
 #[inline]
 fn round_up_16(v: u32) -> u32 {
     (v.saturating_add(15)) & !15
+}
+
+#[inline]
+fn round_up_64(v: u32) -> u32 {
+    (v.saturating_add(63)) & !63
 }
 
 #[inline]
@@ -349,7 +617,6 @@ fn effect_origin(
             Vec2::new(pet_pos.x + 16.0 * pet_scale, pet_pos.y - 68.0 * pet_scale)
         }
         OverlayEffect::PawImpact { .. } => {
-            // Keep paw impact near the cursor while clamping within the tight local canvas.
             let delta = cursor_local - pet_pos;
             let max_reach = 56.0 * pet_scale;
             let dist = delta.length();
@@ -399,7 +666,6 @@ fn effect_signature(effects: &[OverlayEffect]) -> u64 {
             OverlayEffect::PawImpact { phase } => (4u64, phase),
             OverlayEffect::MeowBubble { phase } => (5u64, phase),
         };
-        // Quantize effect phase to 20 Hz steps to avoid unnecessary redraws when idle.
         let bucket = (phase.max(0.0) * 20.0).floor() as u64;
         sig = sig.wrapping_mul(31).wrapping_add((tag << 32) ^ bucket);
     }
@@ -409,8 +675,9 @@ fn effect_signature(effects: &[OverlayEffect]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use petcursor_core::cursor_morph::CursorKind;
     use petcursor_pack::{BUILTIN_BLACK_CAT_ID, BUILTIN_ORANGE_CAT_ID};
-    use petcursor_platform::StubOverlay;
+    use petcursor_platform::{CursorController, StubCursorController, StubOverlay};
 
     #[test]
     fn tight_canvas_is_compact_and_not_fullscreen() {
@@ -423,8 +690,21 @@ mod tests {
     }
 
     #[test]
+    fn replace_canvas_always_contains_cursor_hotspot_with_margin() {
+        let pet = Vec2::new(100.0, 200.0);
+        let cursor = Vec2::new(900.0, 200.0); // huge sudden jump across screen
+        let (origin, (w, h)) = compute_replace_canvas_rect(pet, cursor, 128, 128, 1.0);
+        assert!(w <= MAX_LOGICAL_CANVAS_SIZE && h <= MAX_LOGICAL_CANVAS_SIZE);
+        assert!(cursor.x - origin.x >= 39.0);
+        assert!((origin.x + w as f32) - cursor.x >= 39.0);
+        assert!(cursor.y - origin.y >= 39.0);
+        assert!((origin.y + h as f32) - cursor.y >= 39.0);
+    }
+
+    #[test]
     fn companion_engine_follows_skips_redundant_idle_frames_and_switches_packs() {
         let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
         let screen = ScreenInfo {
             origin: Vec2::ZERO,
             size: Vec2::new(1440.0, 900.0),
@@ -434,32 +714,31 @@ mod tests {
         let mut engine =
             CompanionEngine::new(AppConfig::default(), None, Vec2::new(400.0, 400.0));
         assert_eq!(engine.active_pack_id(), BUILTIN_BLACK_CAT_ID);
+        assert_eq!(engine.cursor_mode(), CursorMode::Companion);
 
-        // Move cursor smoothly to the right: pet follows and presents tightly boxed frames.
         for i in 1..=25 {
             let input = InputSnapshot {
                 cursor_pos: Vec2::new(400.0 + i as f32 * 8.0, 400.0),
                 ..Default::default()
             };
             let out = engine
-                .tick(input, screen, 1.0 / 60.0, &mut overlay)
+                .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
                 .expect("tick");
             assert!(out.presented);
             assert!(overlay.is_visible());
             assert_eq!(overlay.last_logical_size(), (192, 192));
             assert_eq!(overlay.last_dpi_scale(), 2.0);
+            assert!(!cursor_ctrl.is_system_cursor_hidden());
         }
-        // Pixmap must only be allocated once despite 25 frames!
         assert_eq!(engine.compositor_reallocations(), 1);
 
-        // Hold cursor still: after settling, repeated ticks at same sprite frame are skipped.
         let rest_input = InputSnapshot {
             cursor_pos: Vec2::new(600.0, 400.0),
             ..Default::default()
         };
         for _ in 0..80 {
             let _ = engine
-                .tick(rest_input, screen, 1.0 / 60.0, &mut overlay)
+                .tick(rest_input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
                 .expect("settle tick");
         }
         assert!(
@@ -468,23 +747,100 @@ mod tests {
             engine.frames_skipped()
         );
 
-        // Switch pack to orange cat -> immediately forces a fresh render.
         let before_present = engine.frames_presented();
         let selected = engine.select_pack(BUILTIN_ORANGE_CAT_ID, None);
         assert_eq!(selected, BUILTIN_ORANGE_CAT_ID);
         let out = engine
-            .tick(rest_input, screen, 1.0 / 60.0, &mut overlay)
+            .tick(rest_input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
             .expect("orange cat tick");
         assert!(out.presented);
         assert_eq!(engine.frames_presented(), before_present + 1);
 
-        // Pause hides overlay and drops tick frequency.
-        engine.set_paused(true, &mut overlay).expect("pause");
+        engine
+            .set_paused(true, &mut overlay, &mut cursor_ctrl)
+            .expect("pause");
         assert!(!overlay.is_visible());
         let paused_out = engine
-            .tick(rest_input, screen, 0.1, &mut overlay)
+            .tick(rest_input, screen, true, 0.1, &mut overlay, &mut cursor_ctrl)
             .expect("paused tick");
         assert!(!paused_out.presented);
         assert_eq!(paused_out.next_interval_ms, 100);
+    }
+
+    #[test]
+    fn replace_mode_toggles_morphs_ibeam_degrades_on_failure_and_restores_on_sleep_or_shutdown() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo {
+            origin: Vec2::ZERO,
+            size: Vec2::new(1440.0, 900.0),
+            dpi_scale: 1.0,
+            is_primary: true,
+        };
+        let pos = Vec2::new(500.0, 400.0);
+        let input = InputSnapshot {
+            cursor_pos: pos,
+            ..Default::default()
+        };
+
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, pos);
+        assert_eq!(
+            engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl),
+            CursorMode::Replace
+        );
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+        assert!(engine.is_system_cursor_hidden());
+
+        // Hover over text -> IBeam triggers morph animation frames.
+        cursor_ctrl.set_cursor_kind(CursorKind::IBeam);
+        let mut morphed_frames = 0;
+        for _ in 0..12 {
+            let out = engine
+                .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+                .expect("replace tick");
+            if out.presented {
+                morphed_frames += 1;
+            }
+        }
+        assert!(morphed_frames >= 5, "expected smooth morph animation frames");
+        assert!(cursor_ctrl.heartbeat_calls() >= 12);
+
+        // Sleep immediately restores native cursor and hides overlay.
+        engine.apply_lifecycle_events(
+            &PlatformLifecycleEvents {
+                will_sleep: true,
+                ..Default::default()
+            },
+            &mut overlay,
+            &mut cursor_ctrl,
+        );
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+        assert!(!overlay.is_visible());
+
+        // Wake resumes replace mode and re-hides cursor.
+        engine.apply_lifecycle_events(
+            &PlatformLifecycleEvents {
+                did_wake: true,
+                ..Default::default()
+            },
+            &mut overlay,
+            &mut cursor_ctrl,
+        );
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        // Shutdown restores cursor cleanly.
+        engine.shutdown(&mut overlay, &mut cursor_ctrl);
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+        assert!(!overlay.is_visible());
+
+        // Unsupported platform degrades gracefully to Companion without crashing.
+        let mut unsupported = StubCursorController::new(false);
+        let mut engine2 = CompanionEngine::new(AppConfig::default(), None, pos);
+        assert_eq!(
+            engine2.set_cursor_mode(CursorMode::Replace, &mut unsupported),
+            CursorMode::Companion
+        );
+        assert_eq!(engine2.config().cursor_mode, CursorMode::Companion);
+        assert!(engine2.degraded_reason().is_some());
     }
 }

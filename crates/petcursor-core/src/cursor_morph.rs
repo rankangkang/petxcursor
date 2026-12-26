@@ -121,6 +121,165 @@ impl CursorShape {
         }
     }
 
+    /// Extracts scanline spans from an alpha mask whose pixel dimensions (`pixel_w x pixel_h`)
+    /// may differ from its logical point size (`logical_w x logical_h`, e.g. Retina 2x cursor images),
+    /// resampling into 1x logical coordinates anchored at `logical_hotspot`.
+    pub fn from_alpha_bitmap_logical(
+        pixel_w: u32,
+        pixel_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        logical_hotspot: Vec2,
+        alpha: &[u8],
+        threshold: u8,
+    ) -> Self {
+        if pixel_w == 0 || pixel_h == 0 || logical_w == 0 || logical_h == 0 {
+            return Self::from_alpha_bitmap(0, 0, logical_hotspot, &[], threshold);
+        }
+        if pixel_w == logical_w && pixel_h == logical_h {
+            return Self::from_alpha_bitmap(pixel_w, pixel_h, logical_hotspot, alpha, threshold);
+        }
+
+        let expected = (pixel_w as usize).saturating_mul(pixel_h as usize);
+        if alpha.len() < expected {
+            return Self::from_alpha_bitmap(0, 0, logical_hotspot, &[], threshold);
+        }
+
+        let mut resampled = vec![0u8; (logical_w as usize).saturating_mul(logical_h as usize)];
+        let sx = pixel_w as f32 / logical_w as f32;
+        let sy = pixel_h as f32 / logical_h as f32;
+
+        for ly in 0..logical_h {
+            let py0 = ((ly as f32) * sy).floor() as u32;
+            let py1 = (((ly + 1) as f32) * sy).ceil().min(pixel_h as f32) as u32;
+            for lx in 0..logical_w {
+                let px0 = ((lx as f32) * sx).floor() as u32;
+                let px1 = (((lx + 1) as f32) * sx).ceil().min(pixel_w as f32) as u32;
+                let mut sum: u32 = 0;
+                let mut count: u32 = 0;
+                for py in py0..py1.max(py0 + 1).min(pixel_h) {
+                    let row_off = (py as usize) * (pixel_w as usize);
+                    for px in px0..px1.max(px0 + 1).min(pixel_w) {
+                        sum += alpha[row_off + px as usize] as u32;
+                        count += 1;
+                    }
+                }
+                resampled[(ly as usize) * (logical_w as usize) + lx as usize] =
+                    sum.checked_div(count).unwrap_or(0) as u8;
+            }
+        }
+
+        Self::from_alpha_bitmap(logical_w, logical_h, logical_hotspot, &resampled, threshold)
+    }
+
+    /// Returns `(min_x, min_y, max_x, max_y)` of opaque spans relative to hotspot `(0, 0)`.
+    pub fn bounding_box(&self) -> Option<(f32, f32, f32, f32)> {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for row in &self.rows {
+            if row.spans.is_empty() {
+                continue;
+            }
+            min_y = min_y.min(row.y);
+            max_y = max_y.max(row.y);
+            for span in &row.spans {
+                min_x = min_x.min(span.x_start);
+                max_x = max_x.max(span.x_end);
+            }
+        }
+        if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
+            Some((min_x, min_y, max_x, max_y))
+        } else {
+            None
+        }
+    }
+
+    /// Geometric fallback classifier for OS cursor bitmaps whose exact system handle/hash is unknown.
+    pub fn classify_kind(&self) -> CursorKind {
+        let Some((min_x, min_y, max_x, max_y)) = self.bounding_box() else {
+            return CursorKind::Arrow;
+        };
+        let w = (max_x - min_x).max(1.0);
+        let h = (max_y - min_y).max(1.0);
+        let cx = 0.5 * (min_x + max_x);
+        let cy = 0.5 * (min_y + max_y);
+
+        // Top-left hotspot with body extending down and right -> classic pointer arrow.
+        if min_x >= -2.5 && min_y >= -2.5 && max_x > 4.0 && max_y > 6.0 {
+            return CursorKind::Arrow;
+        }
+
+        // Hotspot near center of silhouette.
+        let hotspot_centered = cx.abs() <= w * 0.3 && cy.abs() <= h * 0.3;
+        if hotspot_centered {
+            // Compute average opaque width near vertical center (within +/-25% of height).
+            let mut center_w_sum = 0.0f32;
+            let mut center_rows = 0usize;
+            let mut outer_w_max = 0.0f32;
+            for row in &self.rows {
+                let total_span_w: f32 = row.spans.iter().map(|s| s.width()).sum();
+                if (row.y - cy).abs() <= h * 0.25 {
+                    center_w_sum += total_span_w;
+                    center_rows += 1;
+                } else {
+                    outer_w_max = outer_w_max.max(total_span_w);
+                }
+            }
+            let avg_center_w = if center_rows > 0 {
+                center_w_sum / center_rows as f32
+            } else {
+                w
+            };
+
+            // Wide & short centered cursor -> horizontal resize.
+            if w >= h * 1.35 {
+                return CursorKind::ResizeEW;
+            }
+            // Tall & narrow centered cursor -> distinguish I-Beam vs ResizeNS.
+            if h >= w * 1.35 {
+                if avg_center_w <= 4.5 && outer_w_max >= avg_center_w * 1.4 {
+                    // I-Beam has wider serifs at the very top & bottom tips, whereas ResizeNS
+                    // flares inside arrowheads then tapers to a 1-2px tip at top/bottom.
+                    let tip_w = self
+                        .rows
+                        .first()
+                        .map(|r| r.spans.iter().map(|s| s.width()).sum::<f32>())
+                        .unwrap_or(0.0);
+                    let tip_end_w = self
+                        .rows
+                        .last()
+                        .map(|r| r.spans.iter().map(|s| s.width()).sum::<f32>())
+                        .unwrap_or(0.0);
+                    if tip_w >= 4.0 && tip_end_w >= 4.0 {
+                        return CursorKind::IBeam;
+                    }
+                    return CursorKind::ResizeNS;
+                }
+                return CursorKind::IBeam;
+            }
+
+            // Roughly square centered cursor with a wide horizontal bar near y=0 -> Crosshair.
+            let near_zero_w = self
+                .rows
+                .iter()
+                .filter(|r| r.y.abs() <= 1.5)
+                .map(|r| r.spans.iter().map(|s| s.width()).sum::<f32>())
+                .fold(0.0f32, f32::max);
+            if near_zero_w >= w * 0.8 && avg_center_w < w * 0.75 {
+                return CursorKind::Crosshair;
+            }
+        }
+
+        // Hotspot near top edge with body mostly below and spanning both sides of x=0 -> PointingHand.
+        if min_y >= -3.0 && max_y > 8.0 && min_x < -1.0 && max_x > 2.0 {
+            return CursorKind::PointingHand;
+        }
+
+        CursorKind::Custom
+    }
+
     /// Generates a centered circular dot silhouette anchored at `(0, 0)`.
     pub fn dot(radius: f32) -> Self {
         let r = radius.clamp(1.0, 32.0);
@@ -381,6 +540,20 @@ impl CursorMorph {
         self.target_kind
     }
 
+    pub fn target_shape_hash(&self) -> u64 {
+        self.target_shape.content_hash
+    }
+
+    /// Returns `true` while the morph transition is still interpolating toward its goal.
+    pub fn is_animating(&self, is_dragging: bool) -> bool {
+        let goal = if self.target_kind == CursorKind::Arrow && !is_dragging {
+            0.0
+        } else {
+            1.0
+        };
+        (self.progress - goal).abs() > 1e-3
+    }
+
     /// Sets the target cursor kind (and optional OS-captured silhouette).
     /// Ordinary `Arrow` morphs back to the clean dot (`goal = 0.0`); specialized cursors
     /// (I-beam, hand, resize, crosshair, etc.) morph toward their silhouette (`goal = 1.0`).
@@ -575,9 +748,64 @@ mod tests {
 
         // Switching back to Arrow collapses smoothly back to dot.
         morph.set_target(CursorKind::Arrow, None);
+        assert!(morph.is_animating(false));
         for _ in 0..20 {
             morph.update(false, 0.016);
         }
         assert!(morph.progress() < 1e-4);
+        assert!(!morph.is_animating(false));
+    }
+
+    #[test]
+    fn logical_bitmap_resampling_preserves_hotspot_alignment() {
+        // 2x Retina bitmap (10x6 pixels) for a 5x3 logical cursor with a horizontal bar at logical y=1.
+        let mut alpha = vec![0u8; 10 * 6];
+        for py in 2..4 {
+            for px in 2..8 {
+                alpha[py * 10 + px] = 255;
+            }
+        }
+        let shape = CursorShape::from_alpha_bitmap_logical(
+            10,
+            6,
+            5,
+            3,
+            Vec2::new(2.0, 1.0),
+            &alpha,
+            128,
+        );
+        assert_eq!(shape.width, 5);
+        assert_eq!(shape.height, 3);
+        assert_eq!(shape.rows.len(), 1);
+        assert_eq!(shape.rows[0].y, 0.0);
+        assert_eq!(shape.rows[0].spans, vec![ScanSpan::new(-1.0, 2.0)]);
+    }
+
+    #[test]
+    fn geometric_classifier_identifies_standard_cursor_silhouettes() {
+        assert_eq!(
+            CursorShape::for_kind(CursorKind::Arrow).classify_kind(),
+            CursorKind::Arrow
+        );
+        assert_eq!(
+            CursorShape::for_kind(CursorKind::IBeam).classify_kind(),
+            CursorKind::IBeam
+        );
+        assert_eq!(
+            CursorShape::for_kind(CursorKind::PointingHand).classify_kind(),
+            CursorKind::PointingHand
+        );
+        assert_eq!(
+            CursorShape::for_kind(CursorKind::Crosshair).classify_kind(),
+            CursorKind::Crosshair
+        );
+        assert_eq!(
+            CursorShape::for_kind(CursorKind::ResizeEW).classify_kind(),
+            CursorKind::ResizeEW
+        );
+        assert_eq!(
+            CursorShape::for_kind(CursorKind::ResizeNS).classify_kind(),
+            CursorKind::ResizeNS
+        );
     }
 }
