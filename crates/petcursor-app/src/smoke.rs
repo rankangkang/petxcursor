@@ -5,7 +5,8 @@ use petcursor_core::state_machine::{
 };
 use petcursor_core::{Direction8, InputSnapshot, MouseButtons, Vec2};
 use petcursor_pack::{
-    builtin_pack, validate_manifest, LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_ORANGE_CAT_ID,
+    builtin_pack, validate_manifest, LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petcursor_platform::{
     CursorController, InputSampler, PlatformOverlay, ScreenInfo, StubCursorController,
@@ -32,11 +33,12 @@ pub struct SmokeReport {
     pub morph_strip_png: PathBuf,
 }
 
-const SHOWCASE_ACTIONS: [(PetAction, f32, Option<OverlayEffect>); 8] = [
+const SHOWCASE_ACTIONS: [(PetAction, f32, Option<OverlayEffect>); 9] = [
     (PetAction::Idle, 0.1, None),
     (PetAction::Walk, 0.22, None),
     (PetAction::Run, 0.18, None),
     (PetAction::Sit, 0.15, None),
+    (PetAction::Stretch, 0.32, None),
     (
         PetAction::Sleep,
         0.35,
@@ -73,8 +75,13 @@ pub fn run_smoke_check(output_dir: &Path) -> Result<SmokeReport, String> {
         .ok_or_else(|| "missing built-in black cat pack".to_string())?;
     let orange_cat = builtin_pack(BUILTIN_ORANGE_CAT_ID)
         .ok_or_else(|| "missing built-in orange cat pack".to_string())?;
+    let tuxedo_cat = builtin_pack(BUILTIN_TUXEDO_CAT_ID)
+        .ok_or_else(|| "missing built-in tuxedo cat pack".to_string())?;
+    let calico_cat = builtin_pack(BUILTIN_CALICO_CAT_ID)
+        .ok_or_else(|| "missing built-in calico cat pack".to_string())?;
 
-    for pack in [&black_cat, &orange_cat] {
+    let all_cats = [&black_cat, &orange_cat, &tuxedo_cat, &calico_cat];
+    for pack in all_cats {
         let issues = validate_manifest(&pack.manifest);
         if !issues.is_empty() {
             return Err(format!(
@@ -89,7 +96,7 @@ pub fn run_smoke_check(output_dir: &Path) -> Result<SmokeReport, String> {
     let (simulation_steps, overlay_frames_presented, states_observed, compositor_reallocations) =
         run_simulation_verification(&black_cat)?;
 
-    // 2. Render transparent-background composite strips for both cats.
+    // 2. Render transparent-background composite strips for both primary default cats.
     let black_cat_strip_png = output_dir.join("black-cat-frames.png");
     let orange_cat_strip_png = output_dir.join("orange-cat-frames.png");
     render_transparent_strip(&black_cat, &black_cat_strip_png)?;
@@ -99,29 +106,26 @@ pub fn run_smoke_check(output_dir: &Path) -> Result<SmokeReport, String> {
     let morph_strip_png = output_dir.join("cursor-morph-strip.png");
     render_cursor_morph_strip(&morph_strip_png)?;
 
-    // 4. Render unified showcase contact sheet displaying both cats across all 8 states + cursor morph.
+    // 4. Render unified showcase contact sheet displaying all built-in cats across 9 poses + cursor morph.
     let showcase_png = output_dir.join("cat-sprites-showcase.png");
-    render_showcase_sheet(&black_cat, &orange_cat, &showcase_png)?;
+    render_showcase_sheet(&all_cats, &showcase_png)?;
+
+    let packs_loaded = all_cats
+        .iter()
+        .map(|pack| {
+            format!(
+                "{} ({} / {}, {} clips, {} px)",
+                pack.id(),
+                pack.manifest.meta.name,
+                pack.manifest.meta.name_zh.as_deref().unwrap_or(""),
+                pack.clips.len(),
+                pack.total_pixels
+            )
+        })
+        .collect();
 
     Ok(SmokeReport {
-        packs_loaded: vec![
-            format!(
-                "{} ({} / {}, {} clips, {} px)",
-                black_cat.id(),
-                black_cat.manifest.meta.name,
-                black_cat.manifest.meta.name_zh.as_deref().unwrap_or(""),
-                black_cat.clips.len(),
-                black_cat.total_pixels
-            ),
-            format!(
-                "{} ({} / {}, {} clips, {} px)",
-                orange_cat.id(),
-                orange_cat.manifest.meta.name,
-                orange_cat.manifest.meta.name_zh.as_deref().unwrap_or(""),
-                orange_cat.clips.len(),
-                orange_cat.total_pixels
-            ),
-        ],
+        packs_loaded,
         simulation_steps,
         overlay_frames_presented,
         states_observed,
@@ -410,46 +414,42 @@ fn render_cursor_morph_strip(out_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed saving {}: {e}", out_path.display()))
 }
 
-/// Renders a crisp visual showcase contact sheet featuring both built-in cats across 8 animated poses
-/// on alternating light/dark desktop tiles so outlines, ground shadows, faces, and effects are clearly visible.
-fn render_showcase_sheet(
-    black_cat: &LoadedPetPack,
-    orange_cat: &LoadedPetPack,
-    out_path: &Path,
-) -> Result<(), String> {
+/// Renders a crisp visual showcase contact sheet featuring all built-in SDF cats across 9 animated poses
+/// on alternating warm-cream / dark-slate desktop tiles so outlines, ground shadows, faces, and effects pop cleanly.
+fn render_showcase_sheet(cats: &[&LoadedPetPack], out_path: &Path) -> Result<(), String> {
     let cols = SHOWCASE_ACTIONS.len() as u32;
+    let rows = cats.len() as u32;
     let tile_w = 152u32;
-    let tile_h = 152u32;
+    let tile_h = 166u32;
     let gap = 12u32;
     let pad = 24u32;
 
     let total_w = pad * 2 + cols * tile_w + (cols - 1) * gap;
-    let total_h = pad * 2 + 2 * tile_h + gap;
+    let total_h = pad * 2 + rows * tile_h + (rows - 1) * gap;
     let mut canvas = Pixmap::new(total_w, total_h)
         .ok_or_else(|| "failed to allocate showcase pixmap".to_string())?;
 
-    // Clean neutral slate backdrop.
-    canvas.fill(Color::from_rgba8(24, 28, 38, 255));
+    // Clean warm charcoal studio backdrop.
+    canvas.fill(Color::from_rgba8(24, 27, 36, 255));
 
     let mut compositor = Compositor::new();
-    let cats = [black_cat, orange_cat];
 
     for (row_idx, pack) in cats.iter().enumerate() {
         for (col_idx, (action, elapsed, effect_opt)) in SHOWCASE_ACTIONS.iter().enumerate() {
             let tx = pad + (col_idx as u32) * (tile_w + gap);
             let ty = pad + (row_idx as u32) * (tile_h + gap);
 
-            // Alternate subtle light desktop tile vs dark desktop tile to prove outline legibility on both!
+            // Alternate warm studio cream tile vs dark desktop tile to prove outline legibility on both!
             let is_light_tile = (row_idx + col_idx) % 2 == 0;
             let tile_bg = if is_light_tile {
-                Color::from_rgba8(236, 240, 248, 255)
+                Color::from_rgba8(246, 239, 228, 255)
             } else {
-                Color::from_rgba8(42, 48, 64, 255)
+                Color::from_rgba8(42, 47, 62, 255)
             };
             let tile_border = if is_light_tile {
-                Color::from_rgba8(204, 212, 226, 255)
+                Color::from_rgba8(224, 214, 198, 255)
             } else {
-                Color::from_rgba8(68, 76, 98, 255)
+                Color::from_rgba8(68, 75, 96, 255)
             };
 
             draw_rounded_card(
@@ -464,8 +464,8 @@ fn render_showcase_sheet(
             );
 
             let sampled = pack.sample_frame(*action, Direction8::East, false, *elapsed);
-            let pet_pos = Vec2::new((tile_w as f32) * 0.46, (tile_h as f32) * 0.78);
-            let hotspot = Vec2::new((tile_w as f32) * 0.78, (tile_h as f32) * 0.70);
+            let pet_pos = Vec2::new((tile_w as f32) * 0.48, (tile_h as f32) * 0.80);
+            let hotspot = Vec2::new((tile_w as f32) * 0.80, (tile_h as f32) * 0.72);
             let effects = effect_opt
                 .map(|effect| {
                     vec![PositionedEffect {
@@ -475,7 +475,7 @@ fn render_showcase_sheet(
                 })
                 .unwrap_or_default();
 
-            // Show replace-mode hotspot dot on first two columns and morphed IBeam on column 5.
+            // Show replace-mode hotspot dot on first two columns and morphed PointingHand on paw_left (col 6).
             let cursor_overlay = match col_idx {
                 0 | 1 => Some(CursorDrawParams {
                     hotspot_pos: hotspot,
@@ -484,7 +484,7 @@ fn render_showcase_sheet(
                     morph_t: 0.0,
                     shape_rows: Vec::new(),
                 }),
-                5 => {
+                6 => {
                     let mut m = CursorMorph::new(pack.manifest.cursor.dot_radius);
                     m.set_target(CursorKind::PointingHand, None);
                     m.set_progress(1.0);
@@ -534,11 +534,11 @@ fn render_showcase_sheet(
 
 fn effect_origin(effect: OverlayEffect, pet_pos: Vec2, hotspot: Vec2) -> Vec2 {
     match effect {
-        OverlayEffect::SleepZzz { .. } => Vec2::new(pet_pos.x + 28.0, pet_pos.y - 44.0),
-        OverlayEffect::PurrHearts { .. } => Vec2::new(pet_pos.x + 16.0, pet_pos.y - 72.0),
-        OverlayEffect::DizzyStars { .. } => Vec2::new(pet_pos.x + 18.0, pet_pos.y - 68.0),
+        OverlayEffect::SleepZzz { .. } => Vec2::new(pet_pos.x + 28.0, pet_pos.y - 52.0),
+        OverlayEffect::PurrHearts { .. } => Vec2::new(pet_pos.x + 12.0, pet_pos.y - 90.0),
+        OverlayEffect::DizzyStars { .. } => Vec2::new(pet_pos.x + 14.0, pet_pos.y - 84.0),
         OverlayEffect::PawImpact { .. } => hotspot,
-        OverlayEffect::MeowBubble { .. } => Vec2::new(pet_pos.x + 30.0, pet_pos.y - 70.0),
+        OverlayEffect::MeowBubble { .. } => Vec2::new(pet_pos.x + 30.0, pet_pos.y - 82.0),
     }
 }
 

@@ -1,7 +1,8 @@
 mod smoke;
 
 use petcursor_pack::{
-    export_pack_template, load_pack_from_dir, BUILTIN_BLACK_CAT_ID, BUILTIN_ORANGE_CAT_ID,
+    export_pack_template, load_pack_from_dir, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use std::env;
 use std::path::PathBuf;
@@ -82,7 +83,7 @@ fn main() -> ExitCode {
                         i += 2;
                         continue;
                     } else {
-                        eprintln!("error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID})");
+                        eprintln!("error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})");
                         return ExitCode::FAILURE;
                     }
                 }

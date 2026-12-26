@@ -2,13 +2,15 @@ pub mod atlas;
 pub mod builtin;
 pub mod loader;
 pub mod manifest;
+mod sdf_baker;
 
 pub use atlas::{
     premultiply_rgba8, AnimationClip, LoadedPetPack, PackCache, PackSummary, SampledFrame,
     SpriteFrame,
 };
 pub use builtin::{
-    builtin_pack, builtin_pack_ids, builtin_summaries, BUILTIN_BLACK_CAT_ID, BUILTIN_ORANGE_CAT_ID,
+    builtin_pack, builtin_pack_ids, builtin_summaries, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 pub use loader::{
     export_pack_template, load_pack, load_pack_from_archive, load_pack_from_dir,
