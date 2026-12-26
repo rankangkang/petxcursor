@@ -1,8 +1,11 @@
 pub mod blacklist;
+pub mod clips;
 pub mod config;
+pub mod controller;
 pub mod cursor_morph;
 pub mod ipc;
 pub mod motion;
+pub mod pose;
 pub mod recovery;
 pub mod state_machine;
 
@@ -233,6 +236,15 @@ impl MouseButtons {
     }
 }
 
+/// Hardware volume key press event used to trigger loud/soft overlay meows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeEvent {
+    Up,
+    Down,
+    Mute,
+}
+
 /// Platform-agnostic per-frame input snapshot fed into the core simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct InputSnapshot {
@@ -242,6 +254,12 @@ pub struct InputSnapshot {
     pub buttons: MouseButtons,
     /// Button press edges that happened since the previous sample.
     pub just_pressed: MouseButtons,
-    /// Accumulated scroll wheel delta since the previous sample.
+    /// Accumulated vertical scroll wheel delta since the previous sample.
     pub scroll_delta: f32,
+    /// Accumulated horizontal scroll wheel delta since the previous sample.
+    #[serde(default)]
+    pub scroll_delta_x: f32,
+    /// Optional media volume key event since the previous sample.
+    #[serde(default)]
+    pub volume_event: Option<VolumeEvent>,
 }

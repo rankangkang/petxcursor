@@ -1,6 +1,6 @@
 use crate::coords::{MonitorLayout, PhysicalMonitor};
 use crate::{InputSampler, ScreenInfo};
-use petcursor_core::{InputSnapshot, MouseButtons, Vec2};
+use petcursor_core::{InputSnapshot, MouseButtons, Vec2, VolumeEvent};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -11,7 +11,8 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
+    VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, MONITORINFOF_PRIMARY};
 
@@ -70,6 +71,7 @@ pub fn query_monitor_layout() -> MonitorLayout {
 pub struct WindowsInputSampler {
     layout: MonitorLayout,
     prev_buttons: MouseButtons,
+    prev_vol_keys: [bool; 3],
     last_pos: Vec2,
 }
 
@@ -84,6 +86,7 @@ impl WindowsInputSampler {
         Self {
             layout: query_monitor_layout(),
             prev_buttons: MouseButtons::default(),
+            prev_vol_keys: [false; 3],
             last_pos: Vec2::ZERO,
         }
     }
@@ -119,11 +122,31 @@ impl InputSampler for WindowsInputSampler {
         };
         self.prev_buttons = buttons;
 
+        let vol_keys = unsafe {
+            [
+                (GetAsyncKeyState(VK_VOLUME_UP.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_VOLUME_DOWN.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_VOLUME_MUTE.0 as i32) as u16 & 0x8000) != 0,
+            ]
+        };
+        let volume_event = if vol_keys[0] && !self.prev_vol_keys[0] {
+            Some(VolumeEvent::Up)
+        } else if vol_keys[1] && !self.prev_vol_keys[1] {
+            Some(VolumeEvent::Down)
+        } else if vol_keys[2] && !self.prev_vol_keys[2] {
+            Some(VolumeEvent::Mute)
+        } else {
+            None
+        };
+        self.prev_vol_keys = vol_keys;
+
         InputSnapshot {
             cursor_pos,
             buttons,
             just_pressed,
             scroll_delta: 0.0,
+            scroll_delta_x: 0.0,
+            volume_event,
         }
     }
 

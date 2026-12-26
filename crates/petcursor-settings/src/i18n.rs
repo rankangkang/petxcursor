@@ -42,6 +42,8 @@ pub const fn action_label(action: PetAction, lang: Lang) -> &'static str {
         (PetAction::Run, Lang::En) => "Run",
         (PetAction::Sit, Lang::Zh) => "坐下",
         (PetAction::Sit, Lang::En) => "Sit",
+        (PetAction::Loading, Lang::Zh) => "加载中",
+        (PetAction::Loading, Lang::En) => "Loading",
         (PetAction::Stretch, Lang::Zh) => "伸懒腰",
         (PetAction::Stretch, Lang::En) => "Stretch",
         (PetAction::LieDown, Lang::Zh) => "趴下",

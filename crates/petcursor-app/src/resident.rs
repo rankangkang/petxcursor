@@ -367,10 +367,30 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
             &mut self.cursor_ctrl,
         ) {
             Ok(outcome) => {
-                if let Some(sound_action) = outcome.triggered_sound_action {
-                    self.audio
-                        .play_for_action(sound_action, self.engine.active_pack());
+                let pack = self.engine.active_pack();
+                if let Some(loud) = outcome.meow_loud {
+                    self.audio.play_meow(loud, pack);
                 }
+                if outcome.grab_started {
+                    self.audio.play_named_cue(crate::audio::SoundCue::Rub, pack);
+                }
+                if outcome.grab_dropped {
+                    self.audio
+                        .play_named_cue(crate::audio::SoundCue::Drop, pack);
+                }
+                if let Some(sound_action) = outcome.triggered_sound_action {
+                    if sound_action != petcursor_core::state_machine::PetAction::Meow
+                        && sound_action != petcursor_core::state_machine::PetAction::Drag
+                    {
+                        self.audio.play_for_action(sound_action, pack);
+                    }
+                }
+                self.audio.sync_loops(
+                    outcome.purr_loop,
+                    outcome.roll_loop,
+                    outcome.sleep_loop,
+                    pack,
+                );
                 if outcome.mode_degraded {
                     let reason = self
                         .engine

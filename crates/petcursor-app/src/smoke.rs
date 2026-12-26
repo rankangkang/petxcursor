@@ -183,7 +183,7 @@ fn run_simulation_verification(
             left: true,
             ..Default::default()
         },
-        scroll_delta: 0.0,
+        ..Default::default()
     });
     // Settle into idle -> sit -> sleep.
     for _ in 0..60 {

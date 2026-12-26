@@ -5,7 +5,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSScreen};
 use objc2_foundation::MainThreadMarker;
-use petcursor_core::{InputSnapshot, MouseButtons, Vec2};
+use petcursor_core::{InputSnapshot, MouseButtons, Vec2, VolumeEvent};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 struct PendingEvents {
     just_pressed: MouseButtons,
     scroll_delta: f32,
+    scroll_delta_x: f32,
+    volume_event: Option<VolumeEvent>,
 }
 
 /// Global macOS pointer & mouse-event sampler using AppKit polling plus passive global monitors.
@@ -32,7 +34,8 @@ impl MacInputSampler {
         let mask = NSEventMask::LeftMouseDown
             | NSEventMask::RightMouseDown
             | NSEventMask::OtherMouseDown
-            | NSEventMask::ScrollWheel;
+            | NSEventMask::ScrollWheel
+            | NSEventMask::SystemDefined;
 
         let global_pending = Arc::clone(&pending);
         let global_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
@@ -82,6 +85,24 @@ fn record_event(pending: &Arc<Mutex<PendingEvents>>, event: &NSEvent) {
             if dy.is_finite() {
                 state.scroll_delta += dy;
             }
+            let dx = event.scrollingDeltaX() as f32;
+            if dx.is_finite() {
+                state.scroll_delta_x += dx;
+            }
+        }
+        NSEventType::SystemDefined if event.subtype().0 == 8 => {
+            // macOS media key subtype == 8; key code in bits 16..24, state in bits 8..16 (0x0A = key down).
+            let data1 = event.data1();
+            let key_code = (data1 & 0xFFFF_0000) >> 16;
+            let key_state = (data1 & 0xFF00) >> 8;
+            if key_state == 0x0A {
+                match key_code {
+                    0 => state.volume_event = Some(VolumeEvent::Up),
+                    1 => state.volume_event = Some(VolumeEvent::Down),
+                    7 => state.volume_event = Some(VolumeEvent::Mute),
+                    _ => {}
+                }
+            }
         }
         _ => {}
     }
@@ -108,13 +129,18 @@ impl InputSampler for MacInputSampler {
         self.prev_buttons = buttons;
 
         let mut scroll_delta = 0.0;
+        let mut scroll_delta_x = 0.0;
+        let mut volume_event = None;
         if let Ok(mut state) = self.pending.lock() {
             just_pressed.left |= state.just_pressed.left;
             just_pressed.right |= state.just_pressed.right;
             just_pressed.middle |= state.just_pressed.middle;
             scroll_delta = state.scroll_delta;
+            scroll_delta_x = state.scroll_delta_x;
+            volume_event = state.volume_event.take();
             state.just_pressed = MouseButtons::default();
             state.scroll_delta = 0.0;
+            state.scroll_delta_x = 0.0;
         }
 
         InputSnapshot {
@@ -122,6 +148,8 @@ impl InputSampler for MacInputSampler {
             buttons,
             just_pressed,
             scroll_delta,
+            scroll_delta_x,
+            volume_event,
         }
     }
 

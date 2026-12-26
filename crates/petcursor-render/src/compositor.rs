@@ -1,5 +1,11 @@
 use crate::cursor_draw::{draw_cursor, CursorDrawParams};
 use crate::effects::{draw_effects, PositionedEffect};
+use crate::rig3d::{
+    draw_click_ripple, draw_distant_hotspot_dot, ProceduralCoat, Rig3dOptions, Rig3dRenderer,
+};
+use crate::skeleton3d::SkeletonDebug;
+use petcursor_core::controller::ClickRipple;
+use petcursor_core::pose::CatPose;
 use petcursor_core::Vec2;
 use petcursor_pack::{FilterMode, ShadowConfig, SpriteFrame};
 use thiserror::Error;
@@ -40,10 +46,36 @@ pub struct RenderRequest {
     pub effects: Vec<PositionedEffect>,
 }
 
-/// Pure-CPU local canvas compositor backed by a single reusable `tiny_skia::Pixmap`.
+/// Per-frame parameters for live 60 FPS procedural 3D cat vector rendering.
+#[derive(Debug, Clone)]
+pub struct ProceduralRenderRequest {
+    pub logical_size: (u32, u32),
+    pub dpi_scale: f32,
+    /// Root position of the 3D cat inside the local canvas (logical px).
+    pub pet_pos: Vec2,
+    /// Uniform rig-to-logical-px scale (`1.0` = ~85px tall cat).
+    pub pet_scale: f32,
+    pub coat: ProceduralCoat,
+    pub outline: bool,
+    pub rim: bool,
+    pub shadow: bool,
+    pub fx: bool,
+    pub debug_bones: bool,
+    /// Optional hotspot cursor overlay in Replace mode.
+    pub cursor_overlay: Option<CursorDrawParams>,
+    /// Optional distant 3-ring hotspot cue dot `(logical_pos, alpha)` when cat lags cursor.
+    pub distant_hotspot: Option<(Vec2, f32)>,
+    /// Expanding click ripples already translated into local canvas logical coordinates.
+    pub click_ripples: Vec<ClickRipple>,
+}
+
+/// Pure-CPU local canvas compositor backed by a single reusable `tiny_skia::Pixmap`
+/// and a pre-allocated `Rig3dRenderer` for built-in procedural cats.
 pub struct Compositor {
     pixmap: Option<Pixmap>,
     reallocations: usize,
+    rig3d: Rig3dRenderer,
+    last_skeleton: Option<SkeletonDebug>,
 }
 
 impl Default for Compositor {
@@ -57,7 +89,14 @@ impl Compositor {
         Self {
             pixmap: None,
             reallocations: 0,
+            rig3d: Rig3dRenderer::new(),
+            last_skeleton: None,
         }
+    }
+
+    /// Most recently solved 2D projected skeleton from `render_procedural()`.
+    pub fn last_skeleton(&self) -> Option<&SkeletonDebug> {
+        self.last_skeleton.as_ref()
     }
 
     /// Number of times the backing `Pixmap` had to be (re)allocated — useful for zero-alloc tests.
@@ -141,6 +180,86 @@ impl Compositor {
         }
 
         // 4. Hotspot dot / morphed cursor silhouette drawn topmost so the pointer is never occluded.
+        if let Some(cursor) = &req.cursor_overlay {
+            draw_cursor(pixmap, cursor, dpi);
+        }
+
+        Ok(pixmap.as_ref())
+    }
+
+    /// Renders a live procedural 3D cat vector frame into the reusable `Pixmap`.
+    pub fn render_procedural(
+        &mut self,
+        pose: &CatPose,
+        req: &ProceduralRenderRequest,
+    ) -> Result<PixmapRef<'_>, RenderError> {
+        let (lw, lh) = req.logical_size;
+        if lw == 0 || lh == 0 || lw > MAX_LOGICAL_CANVAS_SIZE || lh > MAX_LOGICAL_CANVAS_SIZE {
+            return Err(RenderError::InvalidCanvasSize(lw, lh));
+        }
+        if !req.dpi_scale.is_finite() || req.dpi_scale <= 0.0 || req.dpi_scale > 4.0 {
+            return Err(RenderError::InvalidDpiScale(req.dpi_scale));
+        }
+
+        let phys_w = ((lw as f32) * req.dpi_scale).round().max(1.0) as u32;
+        let phys_h = ((lh as f32) * req.dpi_scale).round().max(1.0) as u32;
+
+        let needs_alloc = self
+            .pixmap
+            .as_ref()
+            .is_none_or(|p| p.width() != phys_w || p.height() != phys_h);
+        if needs_alloc {
+            let pm =
+                Pixmap::new(phys_w, phys_h).ok_or(RenderError::AllocationFailed(phys_w, phys_h))?;
+            self.pixmap = Some(pm);
+            self.reallocations += 1;
+        }
+
+        let pixmap = self.pixmap.as_mut().expect("pixmap ensured");
+        pixmap.fill(Color::TRANSPARENT);
+
+        let dpi = req.dpi_scale;
+        let scale = if req.pet_scale.is_finite() && req.pet_scale > 0.0 {
+            req.pet_scale
+        } else {
+            1.0
+        };
+
+        // 1. Expanding click ripples underneath the cat.
+        for ripple in &req.click_ripples {
+            draw_click_ripple(
+                pixmap,
+                ripple.screen_pos.x,
+                ripple.screen_pos.y,
+                ripple.progress,
+                dpi,
+            );
+        }
+
+        // 2. Real-time procedural 3D vector cat (shadow, back FX, SDF sticker + fur, stripes/coat,
+        //    3D skull decals, depth-tested internal creases, front FX, optional debug bones).
+        let opts = Rig3dOptions {
+            x: req.pet_pos.x,
+            y: req.pet_pos.y,
+            scale,
+            dpi_scale: dpi,
+            coat: req.coat,
+            outline: req.outline,
+            rim: req.rim,
+            shadow: req.shadow,
+            fx: req.fx,
+            debug_bones: req.debug_bones,
+            view_bounds: Some([0.0, 0.0, lw as f32, lh as f32]),
+        };
+        let skel_debug = self.rig3d.draw(pixmap, pose, &opts);
+        self.last_skeleton = Some(skel_debug);
+
+        // 3. Distant 3-ring hotspot cue dot when cat lags behind the pointer.
+        if let Some((pos, alpha)) = req.distant_hotspot {
+            draw_distant_hotspot_dot(pixmap, pos.x, pos.y, alpha, dpi);
+        }
+
+        // 4. Hotspot dot / morphed cursor silhouette drawn topmost in Replace mode.
         if let Some(cursor) = &req.cursor_overlay {
             draw_cursor(pixmap, cursor, dpi);
         }
@@ -282,5 +401,61 @@ mod tests {
         let mut px = [10u8, 20, 30, 255, 1, 2, 3, 128];
         rgba_to_bgra_in_place(&mut px);
         assert_eq!(px, [30, 20, 10, 255, 3, 2, 1, 128]);
+    }
+
+    #[test]
+    fn procedural_3d_renderer_covers_all_coats_and_reuses_buffers() {
+        use petcursor_core::clips::{eval_clip, ClipId, DEFAULT_PAW_YAW};
+
+        let mut compositor = Compositor::new();
+        for coat in [
+            ProceduralCoat::Black,
+            ProceduralCoat::Orange,
+            ProceduralCoat::Tuxedo,
+            ProceduralCoat::Calico,
+        ] {
+            let mut pose = eval_clip(ClipId::Meow, 0.45, DEFAULT_PAW_YAW);
+            pose.root.yaw = DEFAULT_PAW_YAW;
+            let req = ProceduralRenderRequest {
+                logical_size: (240, 240),
+                dpi_scale: 1.0,
+                pet_pos: Vec2::new(120.0, 155.0),
+                pet_scale: 1.0,
+                coat,
+                outline: true,
+                rim: true,
+                shadow: true,
+                fx: true,
+                debug_bones: coat == ProceduralCoat::Black,
+                cursor_overlay: None,
+                distant_hotspot: Some((Vec2::new(190.0, 140.0), 0.8)),
+                click_ripples: vec![ClickRipple {
+                    screen_pos: Vec2::new(165.0, 155.0),
+                    progress: 0.3,
+                }],
+            };
+            let frame = compositor
+                .render_procedural(&pose, &req)
+                .expect("procedural render");
+            let mut opaque = 0usize;
+            for px in frame.data().as_chunks::<4>().0 {
+                assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+                if px[3] > 200 {
+                    opaque += 1;
+                }
+            }
+            assert!(
+                opaque > 1500,
+                "expected substantial 3D procedural cat pixels for {:?}, got {}",
+                coat,
+                opaque
+            );
+            assert!(compositor.last_skeleton().is_some());
+        }
+        assert_eq!(
+            compositor.reallocations(),
+            1,
+            "pixmap must not reallocate across frames"
+        );
     }
 }

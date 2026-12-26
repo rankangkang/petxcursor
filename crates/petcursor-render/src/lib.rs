@@ -1,9 +1,20 @@
 pub mod compositor;
 pub mod cursor_draw;
 pub mod effects;
+pub mod rig3d;
+pub mod rig3d_fx;
+pub mod skeleton3d;
 
 pub use compositor::{
-    rgba_to_bgra_in_place, Compositor, RenderError, RenderRequest, MAX_LOGICAL_CANVAS_SIZE,
+    rgba_to_bgra_in_place, Compositor, ProceduralRenderRequest, RenderError, RenderRequest,
+    MAX_LOGICAL_CANVAS_SIZE,
 };
 pub use cursor_draw::{draw_cursor, CursorDrawParams};
 pub use effects::{draw_effects, PositionedEffect};
+pub use rig3d::{
+    draw_click_ripple, draw_distant_hotspot_dot, CoatPalette, ProceduralCoat, Rig3dOptions,
+    Rig3dRenderer,
+};
+pub use skeleton3d::{
+    project_22, solve_skeleton, ProjectedPt, SkeletonDebug, SolvedSkeleton, Vec3,
+};

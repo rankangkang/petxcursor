@@ -3,12 +3,16 @@ use egui::{
     Color32, ColorImage, CornerRadius, Rect, Sense, Stroke, TextureHandle, TextureOptions,
     Vec2 as EguiVec2,
 };
+use petcursor_core::clips::{eval_clip, ClipId};
 use petcursor_core::config::{AppConfig, CursorMode};
 use petcursor_core::cursor_morph::{CursorKind, CursorMorph};
 use petcursor_core::state_machine::{OverlayEffect, PetAction};
 use petcursor_core::{Direction8, Vec2};
 use petcursor_pack::LoadedPetPack;
-use petcursor_render::{Compositor, CursorDrawParams, PositionedEffect, RenderRequest};
+use petcursor_render::{
+    Compositor, CursorDrawParams, PositionedEffect, ProceduralCoat, ProceduralRenderRequest,
+    RenderRequest,
+};
 use std::time::Instant;
 
 /// The 10 primary interactive actions showcased in the live preview panel.
@@ -223,20 +227,54 @@ impl PetPreviewState {
                 shape_rows: self.cursor_morph.sample_rows(),
             });
 
-        let req = RenderRequest {
-            logical_size: stage_logical,
-            dpi_scale: stage_dpi,
-            pet_pos: pet_anchor,
-            pet_scale: preview_scale,
-            flip_x,
-            filter: pack.manifest.display.filter,
-            anchor: pack.manifest.display.anchor,
-            shadow,
-            cursor_overlay,
-            effects,
+        let rendered = if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
+            let clip_id = ClipId::from_pet_action(self.action);
+            let dur = clip_id.spec().duration.max(0.2);
+            let phase = (self.elapsed as f64 % dur) / dur;
+            let yaw = match self.direction {
+                Direction8::East => 0.0,
+                Direction8::SouthEast => std::f64::consts::FRAC_PI_4,
+                Direction8::South => std::f64::consts::FRAC_PI_2,
+                Direction8::SouthWest => 3.0 * std::f64::consts::FRAC_PI_4,
+                Direction8::West => std::f64::consts::PI,
+                Direction8::NorthWest => -3.0 * std::f64::consts::FRAC_PI_4,
+                Direction8::North => -std::f64::consts::FRAC_PI_2,
+                Direction8::NorthEast => -std::f64::consts::FRAC_PI_4,
+            };
+            let pose = eval_clip(clip_id, phase, yaw);
+            let proc_req = ProceduralRenderRequest {
+                logical_size: stage_logical,
+                dpi_scale: stage_dpi,
+                pet_pos: pet_anchor,
+                pet_scale: preview_scale,
+                coat,
+                outline: true,
+                rim: true,
+                shadow: config.shadow_enabled,
+                fx: config.effects_enabled,
+                debug_bones: false,
+                cursor_overlay,
+                distant_hotspot: None,
+                click_ripples: Vec::new(),
+            };
+            self.compositor.render_procedural(&pose, &proc_req)
+        } else {
+            let req = RenderRequest {
+                logical_size: stage_logical,
+                dpi_scale: stage_dpi,
+                pet_pos: pet_anchor,
+                pet_scale: preview_scale,
+                flip_x,
+                filter: pack.manifest.display.filter,
+                anchor: pack.manifest.display.anchor,
+                shadow,
+                cursor_overlay,
+                effects,
+            };
+            self.compositor.render(sprite_frame, &req)
         };
 
-        if let Ok(pixmap) = self.compositor.render(sprite_frame, &req) {
+        if let Ok(pixmap) = rendered {
             let color_image = ColorImage::from_rgba_premultiplied(
                 [pixmap.width() as usize, pixmap.height() as usize],
                 pixmap.data(),

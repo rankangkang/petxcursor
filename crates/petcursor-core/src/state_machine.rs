@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// Full 16-action behavioral vocabulary for PetCursor.
+/// Full behavioral vocabulary for PetCursor (all 16 procedural clips + drag alias).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -15,6 +15,7 @@ pub enum PetAction {
     Walk,
     Run,
     Sit,
+    Loading,
     Stretch,
     LieDown,
     Sleep,
@@ -30,11 +31,12 @@ pub enum PetAction {
 }
 
 impl PetAction {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Idle,
         Self::Walk,
         Self::Run,
         Self::Sit,
+        Self::Loading,
         Self::Stretch,
         Self::LieDown,
         Self::Sleep,
@@ -55,6 +57,7 @@ impl PetAction {
             Self::Walk => "walk",
             Self::Run => "run",
             Self::Sit => "sit",
+            Self::Loading => "loading",
             Self::Stretch => "stretch",
             Self::LieDown => "lie_down",
             Self::Sleep => "sleep",
@@ -78,6 +81,7 @@ impl PetAction {
             Self::Walk => &[Self::Walk],
             Self::Run => &[Self::Run, Self::Walk],
             Self::Sit => &[Self::Sit, Self::Idle],
+            Self::Loading => &[Self::Loading, Self::Sit, Self::Idle],
             Self::Stretch => &[Self::Stretch, Self::Sit, Self::Idle],
             Self::LieDown => &[Self::LieDown, Self::Sit, Self::Idle],
             Self::Sleep => &[Self::Sleep, Self::Sit, Self::Idle],
@@ -114,6 +118,7 @@ impl FromStr for PetAction {
             "walk" => Ok(Self::Walk),
             "run" => Ok(Self::Run),
             "sit" => Ok(Self::Sit),
+            "loading" => Ok(Self::Loading),
             "stretch" => Ok(Self::Stretch),
             "lie_down" => Ok(Self::LieDown),
             "sleep" => Ok(Self::Sleep),
@@ -481,7 +486,7 @@ mod tests {
 
     #[test]
     fn fallback_chain_covers_all_16_actions_and_boosts_run_to_walk() {
-        assert_eq!(PetAction::ALL.len(), 16);
+        assert_eq!(PetAction::ALL.len(), 17);
         for action in PetAction::ALL {
             let parsed: PetAction = action.as_str().parse().expect("round-trip parse");
             assert_eq!(parsed, action);
