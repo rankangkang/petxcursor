@@ -318,7 +318,9 @@ pub fn list_all_pack_summaries(packs_dir: Option<&Path>) -> Vec<PackSummary> {
         };
 
         if let Some(summary) = summary {
-            if !list.iter().any(|existing| existing.meta.id == summary.meta.id)
+            if !list
+                .iter()
+                .any(|existing| existing.meta.id == summary.meta.id)
                 && !custom
                     .iter()
                     .any(|existing: &PackSummary| existing.meta.id == summary.meta.id)
@@ -468,7 +470,11 @@ pub fn format_pack_error(err: &PackError, zh: bool) -> Vec<String> {
         PackError::Validation(issues) => issues
             .iter()
             .map(|issue| {
-                let msg = if zh { &issue.message_zh } else { &issue.message };
+                let msg = if zh {
+                    &issue.message_zh
+                } else {
+                    &issue.message
+                };
                 format!("[{}] {}", issue.field, msg)
             })
             .collect(),

@@ -1,10 +1,12 @@
 pub mod autostart;
 pub mod cursor;
+pub mod foreground;
 pub mod input;
 pub mod panel;
 
 pub use autostart::MacAutostart;
 pub use cursor::{emergency_restore_system_cursor, MacCursorController};
+pub use foreground::{detect_macos_language_is_zh, MacForegroundMonitor};
 pub use input::MacInputSampler;
 pub use panel::MacOverlay;
 
@@ -14,12 +16,14 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::Message;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSApplicationWillHideNotification, NSApplicationWillTerminateNotification, NSEvent,
-    NSEventModifierFlags, NSEventType, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
-    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
-    NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
-    NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
+    NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDidChangeScreenParametersNotification, NSApplicationWillHideNotification,
+    NSApplicationWillTerminateNotification, NSEvent, NSEventModifierFlags, NSEventType,
+    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSDate, NSNotification, NSNotificationCenter, NSNotificationName, NSPoint,
@@ -117,6 +121,15 @@ impl MacLifecycleMonitor {
                 Arc::clone(&pending),
                 |ev| {
                     ev.active_space_changed = true;
+                    ev.foreground_app_changed = true;
+                },
+            ));
+            workspace_observers.push(register_observer(
+                &ws_center,
+                NSWorkspaceDidActivateApplicationNotification,
+                Arc::clone(&pending),
+                |ev| {
+                    ev.foreground_app_changed = true;
                 },
             ));
 

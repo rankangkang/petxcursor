@@ -27,6 +27,60 @@ pub enum Language {
     EnUs,
 }
 
+/// Concrete resolved UI language after evaluating `Language::Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedLanguage {
+    Zh,
+    En,
+}
+
+impl ResolvedLanguage {
+    #[inline]
+    pub const fn is_zh(self) -> bool {
+        matches!(self, Self::Zh)
+    }
+
+    #[inline]
+    pub const fn t(self, zh: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::Zh => zh,
+            Self::En => en,
+        }
+    }
+}
+
+impl Language {
+    /// Resolves `self` using an optional OS-level locale hint (`system_is_zh`).
+    /// Environment variables (`LC_ALL`, `LC_MESSAGES`, `LANG`) take precedence when set.
+    pub fn resolve_with_system(self, system_is_zh: bool) -> ResolvedLanguage {
+        match self {
+            Self::ZhCn => ResolvedLanguage::Zh,
+            Self::EnUs => ResolvedLanguage::En,
+            Self::Auto => detect_env_language().unwrap_or(if system_is_zh {
+                ResolvedLanguage::Zh
+            } else {
+                ResolvedLanguage::En
+            }),
+        }
+    }
+}
+
+/// Checks POSIX locale environment variables (`LC_ALL`, `LC_MESSAGES`, `LANG`).
+pub fn detect_env_language() -> Option<ResolvedLanguage> {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let lower = val.trim().to_ascii_lowercase();
+            if lower.starts_with("zh") {
+                return Some(ResolvedLanguage::Zh);
+            }
+            if lower.starts_with("en") {
+                return Some(ResolvedLanguage::En);
+            }
+        }
+    }
+    None
+}
+
 /// Persistent user configuration stored in TOML (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,7 +99,8 @@ pub struct AppConfig {
     pub sound_volume: f32,
     pub autostart: bool,
     pub pause_hotkey: String,
-    pub pause_in_fullscreen: bool,
+    #[serde(alias = "pause_in_fullscreen")]
+    pub pause_on_fullscreen: bool,
     pub blacklist_apps: Vec<String>,
     pub language: Language,
 }
@@ -67,7 +122,7 @@ impl Default for AppConfig {
             sound_volume: 0.7,
             autostart: false,
             pause_hotkey: "Ctrl+Alt+Shift+P".to_string(),
-            pause_in_fullscreen: true,
+            pause_on_fullscreen: true,
             blacklist_apps: Vec::new(),
             language: Language::Auto,
         }
@@ -112,6 +167,20 @@ impl AppConfig {
         if self.pause_hotkey.trim().is_empty() {
             self.pause_hotkey = "Ctrl+Alt+Shift+P".to_string();
         }
+        // Trim whitespace, drop empty entries, and deduplicate blacklist entries case-insensitively.
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.blacklist_apps.len());
+        for raw in self.blacklist_apps.drain(..) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen.insert(key) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        self.blacklist_apps = cleaned;
     }
 
     /// Loads `AppConfig` from `path`. Returns defaults if the file does not yet exist.
@@ -255,10 +324,23 @@ mod tests {
         let mut cfg = AppConfig {
             follow_distance: 99.0,
             effects_enabled: false,
+            blacklist_apps: vec![
+                "  TextEdit ".to_string(),
+                "".to_string(),
+                "textedit".to_string(),
+                "Blender".to_string(),
+            ],
             ..Default::default()
         };
         cfg.sanitize();
         assert_eq!(cfg.follow_distance, 3.0);
         assert!(!cfg.effects_enabled);
+        assert_eq!(cfg.blacklist_apps, vec!["TextEdit", "Blender"]);
+
+        // Legacy `pause_in_fullscreen` key deserializes cleanly into `pause_on_fullscreen`.
+        let legacy_path = dir.path().join("legacy_fullscreen.toml");
+        std::fs::write(&legacy_path, "pause_in_fullscreen = false\n").expect("write");
+        let loaded_legacy = AppConfig::load_from_path(&legacy_path).expect("load");
+        assert!(!loaded_legacy.pause_on_fullscreen);
     }
 }

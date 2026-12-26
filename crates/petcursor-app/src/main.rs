@@ -1,3 +1,4 @@
+mod audio;
 mod companion;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod hotkey;
@@ -11,12 +12,14 @@ mod tray;
 mod watchdog_win;
 
 use petcursor_pack::{
-    export_pack_template, load_pack_from_dir, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+    export_pack_template, load_pack_from_dir, render_builtin_app_icon_ico,
+    render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
     BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 fn main() -> ExitCode {
     // Intercept `--watchdog <pid>` BEFORE initializing tracing, UI, or rendering subsystems.
@@ -133,8 +136,99 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "--export-icon" => {
+            let Some(dest) = args.get(1) else {
+                eprintln!("error: --export-icon requires <path.png|path.ico>");
+                print_usage();
+                return ExitCode::FAILURE;
+            };
+            let mut pack_id = BUILTIN_BLACK_CAT_ID;
+            let mut size: u32 = 1024;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pack" => {
+                        if let Some(id) = args.get(i + 1) {
+                            pack_id = id.as_str();
+                            i += 2;
+                            continue;
+                        } else {
+                            eprintln!("error: --pack requires an id");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    "--size" => {
+                        if let Some(raw) = args.get(i + 1) {
+                            match raw.parse::<u32>() {
+                                Ok(v) if (16..=1024).contains(&v) => {
+                                    size = v;
+                                    i += 2;
+                                    continue;
+                                }
+                                _ => {
+                                    eprintln!("error: --size must be an integer in 16..=1024");
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                        } else {
+                            eprintln!("error: --size requires a pixel dimension");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+
+            let dest_path = PathBuf::from(dest);
+            let is_ico = dest_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ico"));
+
+            let rendered = if is_ico {
+                render_builtin_app_icon_ico(pack_id)
+            } else {
+                render_builtin_app_icon_png(pack_id, size)
+            };
+            let Some(bytes) = rendered else {
+                eprintln!("Failed to render app icon for built-in pack '{pack_id}'");
+                return ExitCode::FAILURE;
+            };
+
+            if let Some(parent) = dest_path.parent() {
+                if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                    eprintln!("Failed to create parent directory {}", parent.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            match std::fs::write(&dest_path, &bytes) {
+                Ok(()) => {
+                    println!(
+                        "Exported {} app icon ({} bytes) for '{}' to {}",
+                        if is_ico { "ICO" } else { "PNG" },
+                        bytes.len(),
+                        pack_id,
+                        dest_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Failed to write icon to {}: {err}", dest_path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "--settings" => {
-            let opts = petcursor_settings::SettingsLaunchOptions::default();
+            let local_audio = Arc::new(Mutex::new(audio::AudioController::new(true, 0.7)));
+            let opts = petcursor_settings::SettingsLaunchOptions {
+                on_test_sound: Some(Arc::new(move |action, volume, pack| {
+                    if let Ok(mut ctrl) = local_audio.lock() {
+                        ctrl.update_settings(true, volume);
+                        ctrl.audition_action(action, Some(pack));
+                    }
+                })),
+                ..Default::default()
+            };
             match petcursor_settings::run_settings_window(opts) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -231,12 +325,17 @@ fn print_usage() {
     println!("Usage: petcursor-app [COMMAND]");
     println!();
     println!("Default (no command): launch native desktop companion overlay + system tray");
-    println!("  [--pack <id>] [--mode companion|replace] [--scale <f32>]  Optional startup overrides");
+    println!(
+        "  [--pack <id>] [--mode companion|replace] [--scale <f32>]  Optional startup overrides"
+    );
     println!();
     println!("Commands:");
     println!("  --smoke-check [output_dir]                 Load built-in black & orange cats, run simulation, render showcase PNGs");
     println!("  --export-template <dir> [--pack <id>]      Export editable PetPack v1 template (default: {BUILTIN_BLACK_CAT_ID})");
+    println!("  --export-icon <path> [--pack <id>] [--size <px>]  Export high-res PNG or Windows ICO app icon");
     println!("  --settings                                 Launch on-demand egui settings & live preview subprocess");
-    println!("  --watchdog <pid>                           Launch Windows cursor recovery watchdog");
+    println!(
+        "  --watchdog <pid>                           Launch Windows cursor recovery watchdog"
+    );
     println!("  --help, -h                                 Print this help message");
 }

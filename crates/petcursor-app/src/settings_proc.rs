@@ -42,12 +42,16 @@ impl SettingsProcessManager {
         active_pack_id: &str,
         cursor_mode: CursorMode,
         paused: bool,
+        auto_paused_reason: Option<String>,
     ) -> Result<u32, String> {
         self.reap_if_exited();
 
         if let Some(active) = self.active.as_mut() {
             let pid = active.pid;
-            info!(pid, "settings window already open; sending Focus IPC message");
+            info!(
+                pid,
+                "settings window already open; sending Focus IPC message"
+            );
             Self::send_to(active, &MainToSettings::Focus);
             Self::send_to(
                 active,
@@ -61,6 +65,7 @@ impl SettingsProcessManager {
                     active_pack_id: active_pack_id.to_string(),
                     cursor_mode,
                     paused,
+                    auto_paused_reason,
                 },
             );
             return Ok(pid);
@@ -130,6 +135,7 @@ impl SettingsProcessManager {
                 active_pack_id: active_pack_id.to_string(),
                 cursor_mode,
                 paused,
+                auto_paused_reason,
             },
         );
 
@@ -145,6 +151,7 @@ impl SettingsProcessManager {
         active_pack_id: &str,
         cursor_mode: CursorMode,
         paused: bool,
+        auto_paused_reason: Option<String>,
     ) {
         self.reap_if_exited();
         if let Some(active) = self.active.as_mut() {
@@ -160,6 +167,7 @@ impl SettingsProcessManager {
                     active_pack_id: active_pack_id.to_string(),
                     cursor_mode,
                     paused,
+                    auto_paused_reason,
                 },
             );
         }
@@ -207,7 +215,10 @@ impl SettingsProcessManager {
                     thread::sleep(Duration::from_millis(25));
                 }
                 _ => {
-                    warn!(pid = active.pid, "terminating unresponsive --settings subprocess");
+                    warn!(
+                        pid = active.pid,
+                        "terminating unresponsive --settings subprocess"
+                    );
                     let _ = active.child.kill();
                     let _ = active.child.wait();
                     return;
@@ -299,7 +310,7 @@ mod tests {
             .arg("-c")
             .arg(
                 "read line; \
-                 printf '{\"type\":\"apply_config\",\"config\":{\"schema_version\":1,\"active_pack_id\":\"builtin-orange-cat\",\"cursor_mode\":\"companion\",\"scale\":1.5,\"offset\":[0.0,0.0],\"follow_distance\":1.0,\"follow_speed\":1.0,\"shadow_enabled\":true,\"effects_enabled\":true,\"low_power_idle\":true,\"sound_enabled\":true,\"sound_volume\":0.7,\"autostart\":false,\"pause_hotkey\":\"Ctrl+Alt+Shift+P\",\"pause_in_fullscreen\":true,\"blacklist_apps\":[],\"language\":\"auto\"}}\\n'; \
+                 printf '{\"type\":\"apply_config\",\"config\":{\"schema_version\":1,\"active_pack_id\":\"builtin-orange-cat\",\"cursor_mode\":\"companion\",\"scale\":1.5,\"offset\":[0.0,0.0],\"follow_distance\":1.0,\"follow_speed\":1.0,\"shadow_enabled\":true,\"effects_enabled\":true,\"low_power_idle\":true,\"sound_enabled\":true,\"sound_volume\":0.7,\"autostart\":false,\"pause_hotkey\":\"Ctrl+Alt+Shift+P\",\"pause_on_fullscreen\":true,\"blacklist_apps\":[],\"language\":\"auto\"}}\\n'; \
                  printf '{\"type\":\"closing\"}\\n'; \
                  read line2 || true",
             )
@@ -337,6 +348,7 @@ mod tests {
                 "builtin-black-cat",
                 CursorMode::Companion,
                 false,
+                None,
             )
             .expect("focus existing");
         assert_eq!(focused_pid, pid);

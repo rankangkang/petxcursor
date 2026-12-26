@@ -1,4 +1,5 @@
 /target
+/dist
 /smoke-output
 **/*.rs.bk
 .DS_Store

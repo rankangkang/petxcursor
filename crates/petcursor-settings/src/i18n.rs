@@ -1,6 +1,7 @@
-use petcursor_core::config::Language;
+use petcursor_core::config::{Language, ResolvedLanguage};
 use petcursor_core::state_machine::PetAction;
 use petcursor_core::Direction8;
+use petcursor_platform::detect_system_language_is_zh;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -10,10 +11,9 @@ pub enum Lang {
 
 impl Lang {
     pub fn resolve(pref: Language) -> Self {
-        match pref {
-            Language::ZhCn => Self::Zh,
-            Language::EnUs => Self::En,
-            Language::Auto => detect_system_lang(),
+        match pref.resolve_with_system(detect_system_language_is_zh()) {
+            ResolvedLanguage::Zh => Self::Zh,
+            ResolvedLanguage::En => Self::En,
         }
     }
 
@@ -29,21 +29,6 @@ impl Lang {
             Self::En => en,
         }
     }
-}
-
-fn detect_system_lang() -> Lang {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            let lower = val.to_ascii_lowercase();
-            if lower.starts_with("zh") {
-                return Lang::Zh;
-            }
-            if lower.starts_with("en") {
-                return Lang::En;
-            }
-        }
-    }
-    Lang::Zh
 }
 
 /// Returns a bilingual human-readable label for a `PetAction`.

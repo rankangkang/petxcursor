@@ -39,6 +39,7 @@ pub(crate) fn take_window_lifecycle_events() -> PlatformLifecycleEvents {
         session_resigned: false,
         session_became_active: false,
         active_space_changed: false,
+        foreground_app_changed: false,
         terminating: END_SESSION.swap(false, Ordering::SeqCst),
     }
 }
@@ -198,14 +199,7 @@ impl WindowsOverlay {
 
         let mut bits: *mut c_void = std::ptr::null_mut();
         let hbm = unsafe {
-            CreateDIBSection(
-                Some(self.mem_dc),
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits,
-                None,
-                0,
-            )
+            CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
         }
         .map_err(|e| PlatformError::OsFailure(format!("CreateDIBSection failed: {e}")))?;
 

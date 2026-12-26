@@ -5,15 +5,23 @@ pub mod ipc_client;
 pub mod preview;
 
 use petcursor_core::config::AppConfig;
+use petcursor_core::state_machine::PetAction;
+use petcursor_pack::LoadedPetPack;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Optional local audio audition callback used when `--settings` runs standalone (without IPC).
+pub type SoundAuditionCallback = Arc<dyn Fn(PetAction, f32, &LoadedPetPack) + Send + Sync>;
 
 /// Launch configuration for the on-demand `--settings` `eframe + egui` subprocess.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SettingsLaunchOptions {
     pub config_path: Option<PathBuf>,
     pub packs_dir: Option<PathBuf>,
     /// Explicitly forces JSON-Lines stdin/stdout IPC mode (auto-detected when stdio is piped).
     pub ipc_enabled: Option<bool>,
+    /// Optional local sound audition callback invoked when IPC is inactive.
+    pub on_test_sound: Option<SoundAuditionCallback>,
 }
 
 /// Starts the on-demand settings & live preview GUI subprocess and blocks until its window closes.
@@ -21,12 +29,8 @@ pub struct SettingsLaunchOptions {
 /// This module is only invoked from the `--settings` CLI branch so the resident desktop pet process
 /// never initializes `eframe`, OpenGL/GPU contexts, or system CJK fonts.
 pub fn run_settings_window(opts: SettingsLaunchOptions) -> Result<(), String> {
-    let config_path = opts
-        .config_path
-        .or_else(AppConfig::default_config_path);
-    let packs_dir = opts
-        .packs_dir
-        .or_else(AppConfig::default_packs_dir);
+    let config_path = opts.config_path.or_else(AppConfig::default_config_path);
+    let packs_dir = opts.packs_dir.or_else(AppConfig::default_packs_dir);
 
     let initial_config = config_path
         .as_deref()
@@ -36,11 +40,15 @@ pub fn run_settings_window(opts: SettingsLaunchOptions) -> Result<(), String> {
     let ipc_enabled = opts
         .ipc_enabled
         .unwrap_or_else(ipc_client::detect_piped_ipc_mode);
+    let on_test_sound = opts.on_test_sound;
+
+    let initial_lang = i18n::Lang::resolve(initial_config.language);
+    let initial_title = initial_lang.t("PetCursor — 设置与预览", "PetCursor — Settings & Preview");
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("PetCursor — 设置与预览 / Settings & Preview")
-            .with_inner_size([1060.0, 700.0])
+            .with_title(initial_title)
+            .with_inner_size([1060.0, 720.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
@@ -57,6 +65,7 @@ pub fn run_settings_window(opts: SettingsLaunchOptions) -> Result<(), String> {
                 config_path,
                 packs_dir,
                 ipc,
+                on_test_sound,
             )))
         }),
     )

@@ -2,7 +2,7 @@ use crate::{CursorController, PlatformError};
 use objc2::rc::Retained;
 use objc2::{msg_send, ClassType};
 use objc2_app_kit::NSCursor;
-use objc2_core_foundation::{kCFBooleanTrue, CFBoolean, CGPoint, CGRect, CGSize, CFString};
+use objc2_core_foundation::{kCFBooleanTrue, CFBoolean, CFString, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapInfo, CGColorSpace, CGContext, CGDisplayHideCursor,
     CGDisplayShowCursor, CGError, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
@@ -270,8 +270,9 @@ impl MacCursorController {
         let logical_w = (size.width.round() as usize).clamp(1, MAX_CURSOR_DIM);
         let logical_h = (size.height.round() as usize).clamp(1, MAX_CURSOR_DIM);
 
-        let cg_image =
-            unsafe { image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) }?;
+        let cg_image = unsafe {
+            image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
+        }?;
 
         let byte_len = logical_w * logical_h * 4;
         self.rgba_scratch.clear();
@@ -330,8 +331,7 @@ impl MacCursorController {
             // inner silhouette. Extract the dark core so our renderer draws one clean white halo
             // instead of thickening the cursor by double-outlining it.
             let is_opaque = a >= ALPHA_THRESHOLD;
-            let luma_prem =
-                (px[0] as u32) * 299 + (px[1] as u32) * 587 + (px[2] as u32) * 114;
+            let luma_prem = (px[0] as u32) * 299 + (px[1] as u32) * 587 + (px[2] as u32) * 114;
             let is_dark_core = is_opaque && (luma_prem * 255 < (a as u32) * 145_000);
             if is_dark_core {
                 dark_core_pixels += 1;

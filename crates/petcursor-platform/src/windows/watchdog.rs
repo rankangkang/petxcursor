@@ -78,19 +78,16 @@ impl WatchdogClient {
             })?
         });
         let tick_event = OwnedHandle(unsafe {
-            CreateEventW(None, false, false, PCWSTR(tick_w.as_ptr())).map_err(|e| {
-                PlatformError::OsFailure(format!("CreateEventW(Tick) failed: {e}"))
-            })?
+            CreateEventW(None, false, false, PCWSTR(tick_w.as_ptr()))
+                .map_err(|e| PlatformError::OsFailure(format!("CreateEventW(Tick) failed: {e}")))?
         });
         let ready_event = OwnedHandle(unsafe {
-            CreateEventW(None, true, false, PCWSTR(ready_w.as_ptr())).map_err(|e| {
-                PlatformError::OsFailure(format!("CreateEventW(Ready) failed: {e}"))
-            })?
+            CreateEventW(None, true, false, PCWSTR(ready_w.as_ptr()))
+                .map_err(|e| PlatformError::OsFailure(format!("CreateEventW(Ready) failed: {e}")))?
         });
         let stop_event = OwnedHandle(unsafe {
-            CreateEventW(None, true, false, PCWSTR(stop_w.as_ptr())).map_err(|e| {
-                PlatformError::OsFailure(format!("CreateEventW(Stop) failed: {e}"))
-            })?
+            CreateEventW(None, true, false, PCWSTR(stop_w.as_ptr()))
+                .map_err(|e| PlatformError::OsFailure(format!("CreateEventW(Stop) failed: {e}")))?
         });
 
         let exe = std::env::current_exe().map_err(|e| {
@@ -106,8 +103,7 @@ impl WatchdogClient {
                 PlatformError::OsFailure(format!("failed to spawn --watchdog subprocess: {e}"))
             })?;
 
-        let wait_res =
-            unsafe { WaitForSingleObject(ready_event.raw(), WATCHDOG_READY_TIMEOUT_MS) };
+        let wait_res = unsafe { WaitForSingleObject(ready_event.raw(), WATCHDOG_READY_TIMEOUT_MS) };
         if wait_res != WAIT_OBJECT_0 {
             let _ = child.kill();
             let _ = child.wait();
@@ -271,8 +267,7 @@ pub fn run_watchdog(parent_pid: u32) -> Result<(), PlatformError> {
             )
         };
 
-        let replace_active =
-            unsafe { WaitForSingleObject(active_event.raw(), 0) } == WAIT_OBJECT_0;
+        let replace_active = unsafe { WaitForSingleObject(active_event.raw(), 0) } == WAIT_OBJECT_0;
 
         let event = if wait_res == WAIT_OBJECT_0 {
             Some(WatchdogEvent::ParentExited)

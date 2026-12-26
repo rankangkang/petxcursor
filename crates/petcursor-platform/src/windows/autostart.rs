@@ -107,8 +107,13 @@ impl Autostart for WindowsAutostart {
                     cmd_w.as_ptr().cast::<u8>(),
                     cmd_w.len() * std::mem::size_of::<u16>(),
                 );
-                let set_status =
-                    RegSetValueExW(hkey, PCWSTR(value_w.as_ptr()), Some(0), REG_SZ, Some(byte_slice));
+                let set_status = RegSetValueExW(
+                    hkey,
+                    PCWSTR(value_w.as_ptr()),
+                    Some(0),
+                    REG_SZ,
+                    Some(byte_slice),
+                );
                 let _ = RegCloseKey(hkey);
                 if set_status.is_err() {
                     return Err(PlatformError::OsFailure(format!(
@@ -151,5 +156,8 @@ impl Autostart for WindowsAutostart {
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }

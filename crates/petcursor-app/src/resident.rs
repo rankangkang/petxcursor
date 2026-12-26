@@ -1,13 +1,15 @@
+use crate::audio::AudioController;
 use crate::companion::CompanionEngine;
 use crate::hotkey::HotkeyController;
 use crate::settings_proc::SettingsProcessManager;
-use crate::tray::{TrayCommand, TrayController};
+use crate::tray::{TrayCommand, TrayController, TrayStateSnapshot};
 use directories::ProjectDirs;
 use petcursor_core::config::{AppConfig, CursorMode};
 use petcursor_core::ipc::SettingsToMain;
 use petcursor_pack::export_pack_template;
 use petcursor_platform::{
-    CursorController, InputSampler, PlatformLifecycleEvents, PlatformOverlay, TickControl,
+    detect_system_language_is_zh, CursorController, ForegroundMonitor, InputSampler,
+    PlatformLifecycleEvents, PlatformOverlay, TickControl,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -15,6 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
+
+/// Polling cadence for foreground application & fullscreen checks (immediate on app-switch notifications).
+const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(160);
 
 /// Optional CLI overrides for launching the resident companion/replace runtime.
 #[derive(Debug, Clone, Default)]
@@ -53,11 +58,14 @@ fn open_directory_in_file_manager(dir: &Path) {
     let _ = Command::new("explorer").arg(dir).spawn();
 }
 
-struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController> {
+struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMonitor>
+{
     overlay: O,
     sampler: S,
     cursor_ctrl: C,
+    foreground: F,
     engine: CompanionEngine,
+    audio: AudioController,
     tray: TrayController,
     hotkey: HotkeyController,
     settings_proc: SettingsProcessManager,
@@ -65,9 +73,12 @@ struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController> {
     packs_dir: Option<PathBuf>,
     logs_dir: PathBuf,
     last_tick: Instant,
+    last_foreground_poll: Instant,
 }
 
-impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, S, C> {
+impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMonitor>
+    ResidentState<O, S, C, F>
+{
     fn step(&mut self, lifecycle: PlatformLifecycleEvents) -> TickControl {
         let now = Instant::now();
         let dt = now
@@ -78,11 +89,16 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
         self.last_tick = now;
 
         if lifecycle.any() {
-            self.engine
-                .apply_lifecycle_events(&lifecycle, &mut self.overlay, &mut self.cursor_ctrl);
+            self.engine.apply_lifecycle_events(
+                &lifecycle,
+                &mut self.overlay,
+                &mut self.cursor_ctrl,
+            );
             if lifecycle.terminating {
+                self.audio.release_now();
                 self.settings_proc.shutdown();
-                self.engine.shutdown(&mut self.overlay, &mut self.cursor_ctrl);
+                self.engine
+                    .shutdown(&mut self.overlay, &mut self.cursor_ctrl);
                 self.save_config();
                 return TickControl::exit();
             }
@@ -111,11 +127,13 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
         for cmd in self.tray.poll_commands() {
             match cmd {
                 TrayCommand::OpenSettings => {
+                    let auto_reason = self.localized_auto_pause_reason();
                     match self.settings_proc.open_or_focus(
                         self.engine.config(),
                         self.engine.active_pack_id(),
                         self.engine.cursor_mode(),
                         self.engine.is_paused(),
+                        auto_reason,
                     ) {
                         Ok(pid) => {
                             append_log_entry(
@@ -180,10 +198,21 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                         self.sync_settings_subprocess();
                     }
                 }
+                TrayCommand::ToggleSound => {
+                    let next_sound = !self.engine.config().sound_enabled;
+                    self.engine.set_sound_enabled(next_sound);
+                    self.audio
+                        .update_settings(next_sound, self.engine.config().sound_volume);
+                    info!(
+                        sound_enabled = next_sound,
+                        "toggled interaction audio via tray menu"
+                    );
+                    self.sync_tray();
+                    self.sync_settings_subprocess();
+                    self.save_config();
+                }
                 TrayCommand::SelectPack(pack_id) => {
-                    let actual = self
-                        .engine
-                        .select_pack(&pack_id, self.packs_dir.as_deref());
+                    let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
                     info!(pack_id = %actual, "switched active pet pack");
                     self.sync_tray();
                     self.sync_settings_subprocess();
@@ -207,8 +236,10 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                         pixmap_allocations = self.engine.compositor_reallocations(),
                         "quit requested from tray menu"
                     );
+                    self.audio.release_now();
                     self.settings_proc.shutdown();
-                    self.engine.shutdown(&mut self.overlay, &mut self.cursor_ctrl);
+                    self.engine
+                        .shutdown(&mut self.overlay, &mut self.cursor_ctrl);
                     self.save_config();
                     return TickControl::exit();
                 }
@@ -216,25 +247,32 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
         }
 
         // 2.5. Poll live IPC messages from the on-demand `--settings` subprocess.
+        let mut force_foreground_recheck =
+            lifecycle.foreground_app_changed || lifecycle.active_space_changed;
         for msg in self.settings_proc.poll_messages() {
             match msg {
                 SettingsToMain::ApplyConfig { config } => {
                     let prev_hotkey = self.engine.config().pause_hotkey.clone();
+                    let prev_language = self.engine.config().language;
                     let next_hotkey = config.pause_hotkey.clone();
+                    let next_language = config.language;
+                    let next_sound_enabled = config.sound_enabled;
+                    let next_sound_volume = config.sound_volume;
+
                     let degraded = self.engine.apply_config(
                         config,
                         self.packs_dir.as_deref(),
                         &mut self.cursor_ctrl,
                     );
+                    self.audio
+                        .update_settings(next_sound_enabled, next_sound_volume);
+                    force_foreground_recheck = true;
+
                     if prev_hotkey != next_hotkey {
                         self.hotkey = HotkeyController::register(&next_hotkey);
-                        let _ = self.tray.refresh_menu(
-                            self.engine.active_pack_id(),
-                            self.engine.cursor_mode(),
-                            self.engine.is_paused(),
-                            self.hotkey.label(),
-                            self.packs_dir.as_deref(),
-                        );
+                    }
+                    if prev_hotkey != next_hotkey || prev_language != next_language {
+                        self.refresh_tray_menu();
                     }
                     if degraded {
                         let reason = self
@@ -252,19 +290,15 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                         let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
                         info!(pack_id = %actual, "reloaded packs and activated imported pack");
                     }
-                    if let Err(err) = self.tray.refresh_menu(
-                        self.engine.active_pack_id(),
-                        self.engine.cursor_mode(),
-                        self.engine.is_paused(),
-                        self.hotkey.label(),
-                        self.packs_dir.as_deref(),
-                    ) {
-                        warn!(error = %err, "failed to refresh tray menu after pack reload");
-                    }
+                    self.refresh_tray_menu();
                     self.save_config();
                 }
                 SettingsToMain::PreviewAction { action } => {
                     self.engine.trigger_preview_action(action);
+                }
+                SettingsToMain::TestSound { action } => {
+                    self.audio
+                        .audition_action(action, self.engine.active_pack());
                 }
                 SettingsToMain::Closing => {
                     info!("received Closing IPC from --settings subprocess");
@@ -273,6 +307,49 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
                         "[info] --settings subprocess closed cleanly; UI memory reclaimed",
                     );
                 }
+            }
+        }
+
+        // 2.75. Poll foreground application & fullscreen state for blacklist/fullscreen auto-pause.
+        if force_foreground_recheck
+            || now.saturating_duration_since(self.last_foreground_poll) >= FOREGROUND_POLL_INTERVAL
+        {
+            self.last_foreground_poll = now;
+            let fg = self.foreground.poll_foreground();
+            if self
+                .engine
+                .update_foreground_app(&fg, &mut self.overlay, &mut self.cursor_ctrl)
+            {
+                if let Some(reason) = self.engine.auto_paused_reason() {
+                    info!(
+                        reason = ?reason,
+                        app = %fg.display_label(),
+                        bundle_id = ?fg.bundle_id,
+                        fullscreen = fg.is_fullscreen,
+                        "auto-paused pet overlay and restored native cursor"
+                    );
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!(
+                            "[info] auto-paused: {reason:?} (app={})",
+                            fg.display_label()
+                        ),
+                    );
+                } else {
+                    info!(
+                        app = %fg.display_label(),
+                        "resumed pet overlay after leaving auto-paused app"
+                    );
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!(
+                            "[info] resumed after leaving auto-paused app (focus={})",
+                            fg.display_label()
+                        ),
+                    );
+                }
+                self.sync_tray();
+                self.sync_settings_subprocess();
             }
         }
 
@@ -290,6 +367,10 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
             &mut self.cursor_ctrl,
         ) {
             Ok(outcome) => {
+                if let Some(sound_action) = outcome.triggered_sound_action {
+                    self.audio
+                        .play_for_action(sound_action, self.engine.active_pack());
+                }
                 if outcome.mode_degraded {
                     let reason = self
                         .engine
@@ -311,20 +392,57 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController> ResidentState<O, 
         }
     }
 
+    fn tray_snapshot(&self) -> TrayStateSnapshot<'_> {
+        TrayStateSnapshot {
+            active_pack_id: self.engine.active_pack_id(),
+            cursor_mode: self.engine.cursor_mode(),
+            paused: self.engine.is_paused(),
+            auto_paused_reason: self.engine.auto_paused_reason(),
+            sound_enabled: self.engine.config().sound_enabled,
+            hotkey_label: self.hotkey.label(),
+            language: self.engine.config().language,
+        }
+    }
+
+    fn localized_auto_pause_reason(&self) -> Option<String> {
+        let lang = self
+            .engine
+            .config()
+            .language
+            .resolve_with_system(detect_system_language_is_zh());
+        self.engine
+            .auto_paused_reason()
+            .map(|r| r.format_localized(lang.is_zh()))
+    }
+
     fn sync_tray(&self) {
-        self.tray.sync_state(
-            self.engine.active_pack_id(),
-            self.engine.cursor_mode(),
-            self.engine.is_paused(),
-        );
+        let snap = self.tray_snapshot();
+        self.tray.sync_state(&snap);
+    }
+
+    fn refresh_tray_menu(&mut self) {
+        let snap = TrayStateSnapshot {
+            active_pack_id: self.engine.active_pack_id(),
+            cursor_mode: self.engine.cursor_mode(),
+            paused: self.engine.is_paused(),
+            auto_paused_reason: self.engine.auto_paused_reason(),
+            sound_enabled: self.engine.config().sound_enabled,
+            hotkey_label: self.hotkey.label(),
+            language: self.engine.config().language,
+        };
+        if let Err(err) = self.tray.refresh_menu(&snap, self.packs_dir.as_deref()) {
+            warn!(error = %err, "failed to refresh tray menu");
+        }
     }
 
     fn sync_settings_subprocess(&mut self) {
+        let auto_reason = self.localized_auto_pause_reason();
         self.settings_proc.send_sync(
             self.engine.config(),
             self.engine.active_pack_id(),
             self.engine.cursor_mode(),
             self.engine.is_paused(),
+            auto_reason,
         );
     }
 
@@ -396,8 +514,8 @@ fn load_config(opts: &ResidentOptions) -> (AppConfig, Option<PathBuf>, Option<Pa
 #[cfg(target_os = "macos")]
 pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     use petcursor_platform::macos::{
-        init_accessory_app, run_event_loop, MacCursorController, MacInputSampler,
-        MacLifecycleMonitor, MacOverlay,
+        init_accessory_app, run_event_loop, MacCursorController, MacForegroundMonitor,
+        MacInputSampler, MacLifecycleMonitor, MacOverlay,
     };
 
     let (mtm, app) = init_accessory_app().map_err(|e| e.to_string())?;
@@ -409,11 +527,12 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let mut sampler = MacInputSampler::new(mtm);
     let initial_input = sampler.sample();
     let mut cursor_ctrl = MacCursorController::new();
+    let mut foreground = MacForegroundMonitor::new(mtm);
     let lifecycle = MacLifecycleMonitor::new();
 
     let hotkey = HotkeyController::register(&config.pause_hotkey);
+    let audio = AudioController::new(config.sound_enabled, config.sound_volume);
     let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
-    // Apply configured initial mode immediately (e.g. if user persisted Replace mode).
     let initial_mode = engine.config().cursor_mode;
     if initial_mode == CursorMode::Replace {
         let actual = engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl);
@@ -422,45 +541,60 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         }
     }
 
-    let tray = TrayController::new(
-        engine.active_pack_id(),
-        engine.cursor_mode(),
-        engine.is_paused(),
-        hotkey.label(),
-        packs_dir.as_deref(),
-    )?;
+    // Evaluate initial foreground app immediately on startup.
+    let initial_fg = foreground.poll_foreground();
+    engine.update_foreground_app(&initial_fg, &mut overlay, &mut cursor_ctrl);
+
+    let initial_tray_state = TrayStateSnapshot {
+        active_pack_id: engine.active_pack_id(),
+        cursor_mode: engine.cursor_mode(),
+        paused: engine.is_paused(),
+        auto_paused_reason: engine.auto_paused_reason(),
+        sound_enabled: engine.config().sound_enabled,
+        hotkey_label: hotkey.label(),
+        language: engine.config().language,
+    };
+    let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
 
     info!(
         pack = %engine.active_pack_id(),
         cursor_mode = ?engine.cursor_mode(),
         supports_hide = cursor_ctrl.supports_hide(),
+        sound_enabled = engine.config().sound_enabled,
+        blacklist_count = engine.config().blacklist_apps.len(),
+        pause_on_fullscreen = engine.config().pause_on_fullscreen,
         hotkey = %hotkey.label(),
         logs = %logs_dir.display(),
-        "PetCursor M2 macOS runtime started (Accessory menu bar mode)"
+        "PetCursor macOS runtime started (Accessory menu bar mode)"
     );
     append_log_entry(
         &logs_dir,
         &format!(
-            "[info] PetCursor M2 started on macOS (pack={}, mode={:?}, supports_hide={}, hotkey={})",
+            "[info] PetCursor started on macOS (pack={}, mode={:?}, sound={}, blacklist={}, hotkey={})",
             engine.active_pack_id(),
             engine.cursor_mode(),
-            cursor_ctrl.supports_hide(),
+            engine.config().sound_enabled,
+            engine.config().blacklist_apps.len(),
             hotkey.label()
         ),
     );
 
+    let now = Instant::now();
     let mut state = ResidentState {
         overlay,
         sampler,
         cursor_ctrl,
+        foreground,
         engine,
+        audio,
         tray,
         hotkey,
         settings_proc: SettingsProcessManager::new(),
         config_path,
         packs_dir,
         logs_dir,
-        last_tick: Instant::now(),
+        last_tick: now,
+        last_foreground_poll: now,
     };
 
     run_event_loop(&app, 16, move || {
@@ -473,8 +607,8 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     use petcursor_platform::windows::{
-        enable_per_monitor_dpi_v2, run_event_loop, WindowsCursorController, WindowsInputSampler,
-        WindowsOverlay,
+        enable_per_monitor_dpi_v2, run_event_loop, WindowsCursorController,
+        WindowsForegroundMonitor, WindowsInputSampler, WindowsOverlay,
     };
 
     enable_per_monitor_dpi_v2();
@@ -486,8 +620,10 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let mut sampler = WindowsInputSampler::new();
     let initial_input = sampler.sample();
     let mut cursor_ctrl = WindowsCursorController::new();
+    let mut foreground = WindowsForegroundMonitor::new();
 
     let hotkey = HotkeyController::register(&config.pause_hotkey);
+    let audio = AudioController::new(config.sound_enabled, config.sound_volume);
     let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
     let initial_mode = engine.config().cursor_mode;
     if initial_mode == CursorMode::Replace {
@@ -497,43 +633,58 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         }
     }
 
-    let tray = TrayController::new(
-        engine.active_pack_id(),
-        engine.cursor_mode(),
-        engine.is_paused(),
-        hotkey.label(),
-        packs_dir.as_deref(),
-    )?;
+    let initial_fg = foreground.poll_foreground();
+    engine.update_foreground_app(&initial_fg, &mut overlay, &mut cursor_ctrl);
+
+    let initial_tray_state = TrayStateSnapshot {
+        active_pack_id: engine.active_pack_id(),
+        cursor_mode: engine.cursor_mode(),
+        paused: engine.is_paused(),
+        auto_paused_reason: engine.auto_paused_reason(),
+        sound_enabled: engine.config().sound_enabled,
+        hotkey_label: hotkey.label(),
+        language: engine.config().language,
+    };
+    let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
 
     info!(
         pack = %engine.active_pack_id(),
         cursor_mode = ?engine.cursor_mode(),
+        sound_enabled = engine.config().sound_enabled,
+        blacklist_count = engine.config().blacklist_apps.len(),
+        pause_on_fullscreen = engine.config().pause_on_fullscreen,
         hotkey = %hotkey.label(),
         logs = %logs_dir.display(),
-        "PetCursor M2 Windows runtime started (LayeredWindow + Per-Monitor DPI V2 + Watchdog)"
+        "PetCursor Windows runtime started (LayeredWindow + Per-Monitor DPI V2 + Watchdog)"
     );
     append_log_entry(
         &logs_dir,
         &format!(
-            "[info] PetCursor M2 started on Windows (pack={}, mode={:?}, hotkey={})",
+            "[info] PetCursor started on Windows (pack={}, mode={:?}, sound={}, blacklist={}, hotkey={})",
             engine.active_pack_id(),
             engine.cursor_mode(),
+            engine.config().sound_enabled,
+            engine.config().blacklist_apps.len(),
             hotkey.label()
         ),
     );
 
+    let now = Instant::now();
     let mut state = ResidentState {
         overlay,
         sampler,
         cursor_ctrl,
+        foreground,
         engine,
+        audio,
         tray,
         hotkey,
         settings_proc: SettingsProcessManager::new(),
         config_path,
         packs_dir,
         logs_dir,
-        last_tick: Instant::now(),
+        last_tick: now,
+        last_foreground_poll: now,
     };
 
     run_event_loop(16, move |events| {

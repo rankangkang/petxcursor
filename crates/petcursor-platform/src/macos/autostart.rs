@@ -66,7 +66,9 @@ impl MacAutostart {
             })?;
         }
         let xml = render_launch_agent_plist(&self.exe_path);
-        let tmp_path = self.plist_path.with_extension(format!("plist.tmp.{}", std::process::id()));
+        let tmp_path = self
+            .plist_path
+            .with_extension(format!("plist.tmp.{}", std::process::id()));
         fs::write(&tmp_path, xml.as_bytes()).map_err(|e| {
             PlatformError::OsFailure(format!(
                 "failed to write LaunchAgent temp file {}: {e}",
@@ -245,13 +247,18 @@ mod tests {
 
     #[test]
     fn launch_agent_plist_round_trip_and_xml_escaping() {
-        let dir = std::env::temp_dir().join(format!("petcursor-autostart-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("petcursor-autostart-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let plist = dir.join("LaunchAgents").join("io.petcursor.PetCursor.plist");
+        let plist = dir
+            .join("LaunchAgents")
+            .join("io.petcursor.PetCursor.plist");
         let exe = PathBuf::from("/Applications/Pet & Cursor.app/Contents/MacOS/petcursor-app");
 
         assert!(is_inside_app_bundle(&exe));
-        assert!(!is_inside_app_bundle(Path::new("/usr/local/bin/petcursor-app")));
+        assert!(!is_inside_app_bundle(Path::new(
+            "/usr/local/bin/petcursor-app"
+        )));
 
         let mut auto = MacAutostart::with_paths(plist.clone(), exe);
         assert!(!auto.is_enabled().expect("initial disabled"));

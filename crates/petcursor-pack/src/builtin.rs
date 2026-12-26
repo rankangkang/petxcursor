@@ -288,6 +288,150 @@ pub(crate) fn builtin_icon_png(id: &str) -> Option<Vec<u8>> {
     pm.encode_png().ok()
 }
 
+/// Renders a high-resolution rounded app icon PNG (with soft squircle badge + SDF cat portrait)
+/// for macOS `.icns` and Windows `.ico` desktop packaging.
+pub fn render_builtin_app_icon_png(id: &str, size: u32) -> Option<Vec<u8>> {
+    use tiny_skia::{
+        Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Point, SpreadMode,
+    };
+
+    let size = size.clamp(16, 1024);
+    let style = style_for_id(id)?;
+    let mut pm = Pixmap::new(size, size)?;
+    let s = size as f32;
+
+    // macOS/Windows modern rounded-square app icon badge with warm studio gradient.
+    let pad = s * 0.08;
+    let inner = s - pad * 2.0;
+    let radius = inner * 0.225;
+    if let Some(badge) = rounded_rect_path(pad, pad, inner, inner, radius) {
+        let bg_paint = Paint {
+            anti_alias: true,
+            shader: LinearGradient::new(
+                Point::from_xy(0.0, pad),
+                Point::from_xy(s, s - pad),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(250, 245, 255, 255)),
+                    GradientStop::new(0.55, Color::from_rgba8(232, 241, 255, 255)),
+                    GradientStop::new(1.0, Color::from_rgba8(219, 234, 254, 255)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            )?,
+            ..Paint::default()
+        };
+        pm.fill_path(
+            &badge,
+            &bg_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+
+        // Subtle crisp border ring.
+        let mut stroke_paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        stroke_paint.set_color(Color::from_rgba8(148, 163, 184, 96));
+        let stroke = tiny_skia::Stroke {
+            width: (s * 0.012).max(1.0),
+            ..tiny_skia::Stroke::default()
+        };
+        pm.stroke_path(&badge, &stroke_paint, &stroke, Transform::identity(), None);
+    }
+
+    // Soft ground shadow oval under the cat.
+    if let Some(oval_rect) = tiny_skia::Rect::from_xywh(s * 0.26, s * 0.75, s * 0.48, s * 0.095) {
+        if let Some(oval) = PathBuilder::from_oval(oval_rect) {
+            let mut sh_paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            sh_paint.set_color(Color::from_rgba8(30, 41, 59, 42));
+            pm.fill_path(
+                &oval,
+                &sh_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Bake crisp SDF cat portrait at target resolution and center it inside the badge.
+    let cat_size = ((s * 0.80).round() as u32).clamp(16, size);
+    let cat_bytes = bake_cat_icon(style, cat_size);
+    let cat_ref = PixmapRef::from_bytes(&cat_bytes, cat_size, cat_size)?;
+    let offset_x = ((size - cat_size) / 2) as i32;
+    let offset_y = (((size - cat_size) as f32) * 0.54).round() as i32;
+    pm.draw_pixmap(
+        offset_x,
+        offset_y,
+        cat_ref,
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+
+    pm.encode_png().ok()
+}
+
+/// Renders a standard multi-size Windows `.ico` file (16, 32, 48, 256 px PNG entries)
+/// directly from the built-in SDF cat artwork with zero external tooling dependencies.
+pub fn render_builtin_app_icon_ico(id: &str) -> Option<Vec<u8>> {
+    const SIZES: [u32; 4] = [16, 32, 48, 256];
+    let mut pngs = Vec::with_capacity(SIZES.len());
+    for &sz in &SIZES {
+        pngs.push((sz, render_builtin_app_icon_png(id, sz)?));
+    }
+
+    let count = pngs.len() as u16;
+    let header_len = 6usize + (pngs.len() * 16);
+    let total_payload: usize = pngs.iter().map(|(_, b)| b.len()).sum();
+    let mut out = Vec::with_capacity(header_len + total_payload);
+
+    // ICONDIR header: reserved(0), type(1=ICO), count.
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = header_len as u32;
+    for &(sz, ref bytes) in &pngs {
+        let dim_byte = if sz >= 256 { 0u8 } else { sz as u8 };
+        out.push(dim_byte); // width
+        out.push(dim_byte); // height
+        out.push(0); // color count
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes()); // image byte length
+        out.extend_from_slice(&offset.to_le_bytes()); // offset from start of file
+        offset = offset.checked_add(bytes.len() as u32)?;
+    }
+    for (_, bytes) in pngs {
+        out.extend_from_slice(&bytes);
+    }
+    Some(out)
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let k = r * 0.552_284_8;
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
 fn style_for_id(id: &str) -> Option<CatStyle> {
     match id {
         BUILTIN_BLACK_CAT_ID => Some(CatStyle::midnight_black()),

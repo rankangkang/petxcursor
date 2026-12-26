@@ -1,5 +1,8 @@
 use crate::i18n::{action_label, direction_short_label, Lang};
-use egui::{Color32, ColorImage, CornerRadius, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2 as EguiVec2};
+use egui::{
+    Color32, ColorImage, CornerRadius, Rect, Sense, Stroke, TextureHandle, TextureOptions,
+    Vec2 as EguiVec2,
+};
 use petcursor_core::config::{AppConfig, CursorMode};
 use petcursor_core::cursor_morph::{CursorKind, CursorMorph};
 use petcursor_core::state_machine::{OverlayEffect, PetAction};
@@ -144,15 +147,18 @@ impl PetPreviewState {
                     self.elapsed = 0.0;
                 }
             }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
         }
 
         // Keep cursor morph live when previewing Replace mode.
         self.cursor_morph
             .set_dot_radius(pack.manifest.cursor.dot_radius);
         self.cursor_morph.set_target(self.cursor_kind, None);
-        self.cursor_morph
-            .update(matches!(self.action, PetAction::PawLeft | PetAction::PawRight), dt);
+        self.cursor_morph.update(
+            matches!(self.action, PetAction::PawLeft | PetAction::PawRight),
+            dt,
+        );
 
         // Header row: title + backdrop pills.
         ui.horizontal(|ui| {
@@ -167,10 +173,7 @@ impl PetPreviewState {
                     (StageBackdrop::Light, lang.t("浅色", "Light")),
                     (StageBackdrop::Checker, lang.t("网格", "Grid")),
                 ] {
-                    if ui
-                        .selectable_label(self.backdrop == mode, label)
-                        .clicked()
-                    {
+                    if ui.selectable_label(self.backdrop == mode, label).clicked() {
                         self.backdrop = mode;
                     }
                 }
@@ -200,18 +203,25 @@ impl PetPreviewState {
         }
 
         let effects = if config.effects_enabled {
-            preview_effects_for(self.action, self.elapsed, pet_anchor, self.sim_cursor_local, preview_scale)
+            preview_effects_for(
+                self.action,
+                self.elapsed,
+                pet_anchor,
+                self.sim_cursor_local,
+                preview_scale,
+            )
         } else {
             Vec::new()
         };
 
-        let cursor_overlay = (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
-            hotspot_pos: self.sim_cursor_local,
-            dot_radius: pack.manifest.cursor.dot_radius,
-            dot_rim: pack.manifest.cursor.dot_rim,
-            morph_t: self.cursor_morph.progress(),
-            shape_rows: self.cursor_morph.sample_rows(),
-        });
+        let cursor_overlay =
+            (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
+                hotspot_pos: self.sim_cursor_local,
+                dot_radius: pack.manifest.cursor.dot_radius,
+                dot_rim: pack.manifest.cursor.dot_rim,
+                morph_t: self.cursor_morph.progress(),
+                shape_rows: self.cursor_morph.sample_rows(),
+            });
 
         let req = RenderRequest {
             logical_size: stage_logical,
@@ -244,7 +254,8 @@ impl PetPreviewState {
         }
 
         let avail_w = ui.available_width().max(240.0);
-        let stage_h = (avail_w * (stage_logical.1 as f32 / stage_logical.0 as f32)).clamp(155.0, 195.0);
+        let stage_h =
+            (avail_w * (stage_logical.1 as f32 / stage_logical.0 as f32)).clamp(155.0, 195.0);
         let (rect, response) =
             ui.allocate_exact_size(EguiVec2::new(avail_w, stage_h), Sense::click_and_drag());
 
@@ -263,7 +274,8 @@ impl PetPreviewState {
         if let Some(pos) = response.interact_pointer_pos() {
             let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
             let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-            self.sim_cursor_local = Vec2::new(nx * stage_logical.0 as f32, ny * stage_logical.1 as f32);
+            self.sim_cursor_local =
+                Vec2::new(nx * stage_logical.0 as f32, ny * stage_logical.1 as f32);
             let delta = self.sim_cursor_local - pet_anchor;
             if delta.length() > 14.0 {
                 self.direction = Direction8::from_angle(delta.y.atan2(delta.x));
@@ -309,10 +321,18 @@ impl PetPreviewState {
                             self.manual_frame = None;
                         }
                     }
-                    if ui.button("|<").on_hover_text(lang.t("上一帧", "Previous frame")).clicked() {
+                    if ui
+                        .button("|<")
+                        .on_hover_text(lang.t("上一帧", "Previous frame"))
+                        .clicked()
+                    {
                         self.step_frame(pack, -1);
                     }
-                    if ui.button(">|").on_hover_text(lang.t("下一帧", "Next frame")).clicked() {
+                    if ui
+                        .button(">|")
+                        .on_hover_text(lang.t("下一帧", "Next frame"))
+                        .clicked()
+                    {
                         self.step_frame(pack, 1);
                     }
 
@@ -349,9 +369,11 @@ impl PetPreviewState {
 
         // 10 Action Switcher Pills.
         ui.label(
-            egui::RichText::new(lang.t("动作预览（10 种核心动作）", "Actions (10 Core Animations)"))
-                .strong()
-                .size(12.5),
+            egui::RichText::new(
+                lang.t("动作预览（10 种核心动作）", "Actions (10 Core Animations)"),
+            )
+            .strong()
+            .size(12.5),
         );
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
@@ -386,9 +408,17 @@ impl PetPreviewState {
             );
             cols[0].add_space(4.0);
             let grid_dirs: [[Option<Direction8>; 3]; 3] = [
-                [Some(Direction8::NorthWest), Some(Direction8::North), Some(Direction8::NorthEast)],
+                [
+                    Some(Direction8::NorthWest),
+                    Some(Direction8::North),
+                    Some(Direction8::NorthEast),
+                ],
                 [Some(Direction8::West), None, Some(Direction8::East)],
-                [Some(Direction8::SouthWest), Some(Direction8::South), Some(Direction8::SouthEast)],
+                [
+                    Some(Direction8::SouthWest),
+                    Some(Direction8::South),
+                    Some(Direction8::SouthEast),
+                ],
             ];
             egui::Grid::new("preview_compass_grid")
                 .spacing([3.0, 3.0])
@@ -403,7 +433,8 @@ impl PetPreviewState {
                                         [46.0, 24.0],
                                         egui::Button::selectable(
                                             selected,
-                                            egui::RichText::new(direction_short_label(dir, lang)).size(11.0),
+                                            egui::RichText::new(direction_short_label(dir, lang))
+                                                .size(11.0),
                                         ),
                                     )
                                     .clicked()
@@ -465,7 +496,10 @@ impl PetPreviewState {
                         (CursorKind::IBeam, "I-Beam"),
                         (CursorKind::PointingHand, lang.t("手形", "Hand")),
                     ] {
-                        if ui.selectable_label(self.cursor_kind == kind, name).clicked() {
+                        if ui
+                            .selectable_label(self.cursor_kind == kind, name)
+                            .clicked()
+                        {
                             self.cursor_kind = kind;
                         }
                     }
@@ -496,7 +530,8 @@ fn draw_stage_backdrop(painter: &egui::Painter, rect: Rect, backdrop: StageBackd
             for r in 0..rows {
                 for c in 0..cols {
                     if (r + c) % 2 == 1 {
-                        let min = egui::pos2(rect.min.x + c as f32 * cell, rect.min.y + r as f32 * cell);
+                        let min =
+                            egui::pos2(rect.min.x + c as f32 * cell, rect.min.y + r as f32 * cell);
                         let tile = Rect::from_min_size(min, EguiVec2::splat(cell));
                         clipped.rect_filled(tile, CornerRadius::ZERO, alt);
                     }

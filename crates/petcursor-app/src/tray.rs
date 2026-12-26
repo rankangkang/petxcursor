@@ -1,6 +1,8 @@
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use petcursor_core::config::CursorMode;
+use petcursor_core::blacklist::AutoPauseReason;
+use petcursor_core::config::{CursorMode, Language, ResolvedLanguage};
 use petcursor_pack::{list_all_pack_summaries, PackSummary};
+use petcursor_platform::detect_system_language_is_zh;
 use std::path::Path;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -11,20 +13,35 @@ pub enum TrayCommand {
     OpenSettings,
     ToggleCursorMode,
     TogglePaused,
+    ToggleSound,
     SelectPack(String),
     ExportTemplate,
     OpenLogsDir,
     Quit,
 }
 
+/// Snapshot of resident state reflected in the native tray menu and tooltip.
+#[derive(Debug, Clone)]
+pub struct TrayStateSnapshot<'a> {
+    pub active_pack_id: &'a str,
+    pub cursor_mode: CursorMode,
+    pub paused: bool,
+    pub auto_paused_reason: Option<&'a AutoPauseReason>,
+    pub sound_enabled: bool,
+    pub hotkey_label: &'a str,
+    pub language: Language,
+}
+
 /// Manages the native macOS menu bar / Windows system tray icon and its `muda` menu.
 pub struct TrayController {
     tray_icon: TrayIcon,
     _menu: Menu,
+    lang: ResolvedLanguage,
     header_item: MenuItem,
     settings_id: MenuId,
     replace_mode_item: CheckMenuItem,
     toggle_item: CheckMenuItem,
+    sound_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
     export_id: MenuId,
     open_logs_id: MenuId,
@@ -33,10 +50,12 @@ pub struct TrayController {
 
 struct BuiltTrayMenu {
     menu: Menu,
+    lang: ResolvedLanguage,
     header_item: MenuItem,
     settings_id: MenuId,
     replace_mode_item: CheckMenuItem,
     toggle_item: CheckMenuItem,
+    sound_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
     export_id: MenuId,
     open_logs_id: MenuId,
@@ -44,20 +63,8 @@ struct BuiltTrayMenu {
 }
 
 impl TrayController {
-    pub fn new(
-        active_pack_id: &str,
-        cursor_mode: CursorMode,
-        paused: bool,
-        hotkey_label: &str,
-        packs_dir: Option<&Path>,
-    ) -> Result<Self, String> {
-        let built = build_tray_menu(
-            active_pack_id,
-            cursor_mode,
-            paused,
-            hotkey_label,
-            packs_dir,
-        )?;
+    pub fn new(state: &TrayStateSnapshot<'_>, packs_dir: Option<&Path>) -> Result<Self, String> {
+        let built = build_tray_menu(state, packs_dir)?;
 
         let (rgba, w, h) = build_cat_tray_icon_rgba();
         let icon = Icon::from_rgba(rgba, w, h)
@@ -65,12 +72,7 @@ impl TrayController {
 
         let mut builder = TrayIconBuilder::new()
             .with_menu(Box::new(built.menu.clone()))
-            .with_tooltip(format_tooltip(
-                active_pack_id,
-                cursor_mode,
-                paused,
-                &built.pack_items,
-            ));
+            .with_tooltip(format_tooltip(state, built.lang, &built.pack_items));
 
         #[cfg(target_os = "macos")]
         {
@@ -88,10 +90,12 @@ impl TrayController {
         Ok(Self {
             tray_icon,
             _menu: built.menu,
+            lang: built.lang,
             header_item: built.header_item,
             settings_id: built.settings_id,
             replace_mode_item: built.replace_mode_item,
             toggle_item: built.toggle_item,
+            sound_item: built.sound_item,
             pack_items: built.pack_items,
             export_id: built.export_id,
             open_logs_id: built.open_logs_id,
@@ -99,33 +103,26 @@ impl TrayController {
         })
     }
 
-    /// Rebuilds the native tray dropdown menu (e.g. after importing a custom pack or changing hotkey).
+    /// Rebuilds the native tray dropdown menu (e.g. after importing a custom pack, changing hotkey, or switching language).
     pub fn refresh_menu(
         &mut self,
-        active_pack_id: &str,
-        cursor_mode: CursorMode,
-        paused: bool,
-        hotkey_label: &str,
+        state: &TrayStateSnapshot<'_>,
         packs_dir: Option<&Path>,
     ) -> Result<(), String> {
-        let built = build_tray_menu(
-            active_pack_id,
-            cursor_mode,
-            paused,
-            hotkey_label,
-            packs_dir,
-        )?;
+        let built = build_tray_menu(state, packs_dir)?;
         self.tray_icon.set_menu(Some(Box::new(built.menu.clone())));
         self._menu = built.menu;
+        self.lang = built.lang;
         self.header_item = built.header_item;
         self.settings_id = built.settings_id;
         self.replace_mode_item = built.replace_mode_item;
         self.toggle_item = built.toggle_item;
+        self.sound_item = built.sound_item;
         self.pack_items = built.pack_items;
         self.export_id = built.export_id;
         self.open_logs_id = built.open_logs_id;
         self.quit_id = built.quit_id;
-        let tip = format_tooltip(active_pack_id, cursor_mode, paused, &self.pack_items);
+        let tip = format_tooltip(state, self.lang, &self.pack_items);
         let _ = self.tray_icon.set_tooltip(Some(tip));
         Ok(())
     }
@@ -151,6 +148,8 @@ impl TrayController {
                 commands.push(TrayCommand::ToggleCursorMode);
             } else if event.id == *self.toggle_item.id() {
                 commands.push(TrayCommand::TogglePaused);
+            } else if event.id == *self.sound_item.id() {
+                commands.push(TrayCommand::ToggleSound);
             } else if event.id == self.export_id {
                 commands.push(TrayCommand::ExportTemplate);
             } else if event.id == self.open_logs_id {
@@ -169,52 +168,83 @@ impl TrayController {
     }
 
     /// Synchronizes header, checkmarks, and tooltip with the live resident state.
-    pub fn sync_state(&self, active_pack_id: &str, cursor_mode: CursorMode, paused: bool) {
-        self.header_item.set_text(format_header(cursor_mode));
+    pub fn sync_state(&self, state: &TrayStateSnapshot<'_>) {
+        self.header_item.set_text(format_header(
+            state.cursor_mode,
+            state.paused,
+            state.auto_paused_reason,
+            self.lang,
+        ));
         self.replace_mode_item
-            .set_checked(cursor_mode == CursorMode::Replace);
-        self.toggle_item.set_checked(!paused);
+            .set_checked(state.cursor_mode == CursorMode::Replace);
+        self.toggle_item.set_checked(!state.paused);
+        self.sound_item.set_checked(state.sound_enabled);
         for (id, _, item) in &self.pack_items {
-            item.set_checked(id == active_pack_id);
+            item.set_checked(id == state.active_pack_id);
         }
-        let tip = format_tooltip(active_pack_id, cursor_mode, paused, &self.pack_items);
+        let tip = format_tooltip(state, self.lang, &self.pack_items);
         let _ = self.tray_icon.set_tooltip(Some(tip));
     }
 }
 
+fn resolve_lang(pref: Language) -> ResolvedLanguage {
+    pref.resolve_with_system(detect_system_language_is_zh())
+}
+
 fn build_tray_menu(
-    active_pack_id: &str,
-    cursor_mode: CursorMode,
-    paused: bool,
-    hotkey_label: &str,
+    state: &TrayStateSnapshot<'_>,
     packs_dir: Option<&Path>,
 ) -> Result<BuiltTrayMenu, String> {
+    let lang = resolve_lang(state.language);
     let packs = list_all_pack_summaries(packs_dir);
     let menu = Menu::new();
 
-    let header_item = MenuItem::new(format_header(cursor_mode), false, None);
-    let settings_item = MenuItem::new("设置与预览 / Settings...", true, None);
-    let replace_mode_item = CheckMenuItem::new(
-        "隐藏系统光标替换模式 / Replace System Cursor",
-        true,
-        cursor_mode == CursorMode::Replace,
+    let header_item = MenuItem::new(
+        format_header(
+            state.cursor_mode,
+            state.paused,
+            state.auto_paused_reason,
+            lang,
+        ),
+        false,
         None,
     );
-    let toggle_label = format!("显示宠物 / Show Pet ({hotkey_label})");
-    let toggle_item = CheckMenuItem::new(toggle_label, true, !paused, None);
+    let settings_item = MenuItem::new(lang.t("设置与预览...", "Settings & Preview..."), true, None);
+    let replace_mode_item = CheckMenuItem::new(
+        lang.t("隐藏系统光标替换模式", "Replace System Cursor Mode"),
+        true,
+        state.cursor_mode == CursorMode::Replace,
+        None,
+    );
+    let toggle_label = if lang.is_zh() {
+        format!("显示宠物 ({})", state.hotkey_label)
+    } else {
+        format!("Show Pet ({})", state.hotkey_label)
+    };
+    let toggle_item = CheckMenuItem::new(toggle_label, true, !state.paused, None);
+    let sound_item = CheckMenuItem::new(
+        lang.t("启用交互音效", "Interaction Sounds"),
+        true,
+        state.sound_enabled,
+        None,
+    );
 
-    let pets_header = MenuItem::new("切换宠物 / Switch Pet", false, None);
+    let pets_header = MenuItem::new(lang.t("切换宠物", "Switch Pet"), false, None);
     let mut pack_items = Vec::new();
     for summary in &packs {
-        let display_name = format_pack_label(summary);
-        let checked = summary.meta.id == active_pack_id;
+        let display_name = format_pack_label(summary, lang);
+        let checked = summary.meta.id == state.active_pack_id;
         let item = CheckMenuItem::new(&display_name, true, checked, None);
         pack_items.push((summary.meta.id.clone(), display_name, item));
     }
 
-    let export_item = MenuItem::new("导出示例宠物包 / Export Template...", true, None);
-    let open_logs_item = MenuItem::new("打开日志目录 / Open Logs", true, None);
-    let quit_item = MenuItem::new("退出 PetCursor / Quit", true, None);
+    let export_item = MenuItem::new(
+        lang.t("导出创作者模板...", "Export Creator Template..."),
+        true,
+        None,
+    );
+    let open_logs_item = MenuItem::new(lang.t("打开日志目录", "Open Logs Folder"), true, None);
+    let quit_item = MenuItem::new(lang.t("退出 PetCursor", "Quit PetCursor"), true, None);
 
     let settings_id = settings_item.id().clone();
     let export_id = export_item.id().clone();
@@ -225,9 +255,9 @@ fn build_tray_menu(
     menu.append(&settings_item).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
-    menu.append(&replace_mode_item)
-        .map_err(|e| e.to_string())?;
+    menu.append(&replace_mode_item).map_err(|e| e.to_string())?;
     menu.append(&toggle_item).map_err(|e| e.to_string())?;
+    menu.append(&sound_item).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
     menu.append(&pets_header).map_err(|e| e.to_string())?;
@@ -244,10 +274,12 @@ fn build_tray_menu(
 
     Ok(BuiltTrayMenu {
         menu,
+        lang,
         header_item,
         settings_id,
         replace_mode_item,
         toggle_item,
+        sound_item,
         pack_items,
         export_id,
         open_logs_id,
@@ -255,37 +287,85 @@ fn build_tray_menu(
     })
 }
 
-fn format_header(mode: CursorMode) -> &'static str {
+fn format_header(
+    mode: CursorMode,
+    paused: bool,
+    auto_paused: Option<&AutoPauseReason>,
+    lang: ResolvedLanguage,
+) -> String {
+    if paused {
+        return lang
+            .t("PetCursor · 已暂停", "PetCursor · Paused")
+            .to_string();
+    }
+    if let Some(reason) = auto_paused {
+        let detail = reason.format_localized(lang.is_zh());
+        return if lang.is_zh() {
+            format!("PetCursor · 自动暂停（{detail}）")
+        } else {
+            format!("PetCursor · Auto-Paused ({detail})")
+        };
+    }
     match mode {
-        CursorMode::Companion => "PetCursor · 伴随模式 (Companion)",
-        CursorMode::Replace => "PetCursor · 替换模式 (Replace Cursor)",
+        CursorMode::Companion => lang
+            .t("PetCursor · 伴随模式", "PetCursor · Companion Mode")
+            .to_string(),
+        CursorMode::Replace => lang
+            .t("PetCursor · 替换模式", "PetCursor · Replace Cursor")
+            .to_string(),
     }
 }
 
-fn format_pack_label(summary: &PackSummary) -> String {
-    match &summary.meta.name_zh {
-        Some(zh) if !zh.trim().is_empty() => format!("{zh} ({})", summary.meta.name),
-        _ => summary.meta.name.clone(),
+fn format_pack_label(summary: &PackSummary, lang: ResolvedLanguage) -> String {
+    if lang.is_zh() {
+        if let Some(zh) = &summary.meta.name_zh {
+            if !zh.trim().is_empty() {
+                return format!("{zh} ({})", summary.meta.name);
+            }
+        }
     }
+    summary.meta.name.clone()
 }
 
 fn format_tooltip(
-    active_pack_id: &str,
-    cursor_mode: CursorMode,
-    paused: bool,
+    state: &TrayStateSnapshot<'_>,
+    lang: ResolvedLanguage,
     pack_items: &[(String, String, CheckMenuItem)],
 ) -> String {
     let name = pack_items
         .iter()
-        .find(|(id, _, _)| id == active_pack_id)
+        .find(|(id, _, _)| id == state.active_pack_id)
         .map(|(_, label, _)| label.as_str())
-        .unwrap_or(active_pack_id);
-    if paused {
-        format!("PetCursor — {name} (已暂停)")
-    } else {
-        match cursor_mode {
-            CursorMode::Companion => format!("PetCursor — {name} (伴随模式)"),
-            CursorMode::Replace => format!("PetCursor — {name} (替换模式)"),
+        .unwrap_or(state.active_pack_id);
+    if state.paused {
+        return if lang.is_zh() {
+            format!("PetCursor — {name}（已暂停）")
+        } else {
+            format!("PetCursor — {name} (Paused)")
+        };
+    }
+    if let Some(reason) = state.auto_paused_reason {
+        let detail = reason.format_localized(lang.is_zh());
+        return if lang.is_zh() {
+            format!("PetCursor — {name}（自动暂停：{detail}）")
+        } else {
+            format!("PetCursor — {name} (Auto-Paused: {detail})")
+        };
+    }
+    match state.cursor_mode {
+        CursorMode::Companion => {
+            if lang.is_zh() {
+                format!("PetCursor — {name}（伴随模式）")
+            } else {
+                format!("PetCursor — {name} (Companion)")
+            }
+        }
+        CursorMode::Replace => {
+            if lang.is_zh() {
+                format!("PetCursor — {name}（替换模式）")
+            } else {
+                format!("PetCursor — {name} (Replace Cursor)")
+            }
         }
     }
 }

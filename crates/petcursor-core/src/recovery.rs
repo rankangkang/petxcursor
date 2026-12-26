@@ -115,6 +115,7 @@ pub struct CursorRecoveryGuard {
     effective_mode: CursorMode,
     system_cursor_hidden: bool,
     paused: bool,
+    auto_paused: bool,
     system_sleeping: bool,
     session_inactive: bool,
     on_active_space: bool,
@@ -131,6 +132,7 @@ impl CursorRecoveryGuard {
             effective_mode: desired_mode,
             system_cursor_hidden: false,
             paused: false,
+            auto_paused: false,
             system_sleeping: false,
             session_inactive: false,
             on_active_space: true,
@@ -161,6 +163,10 @@ impl CursorRecoveryGuard {
         self.paused
     }
 
+    pub fn is_auto_paused(&self) -> bool {
+        self.auto_paused
+    }
+
     pub fn set_desired_mode(&mut self, mode: CursorMode) {
         self.desired_mode = mode;
         self.effective_mode = mode;
@@ -169,6 +175,10 @@ impl CursorRecoveryGuard {
 
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+    }
+
+    pub fn set_auto_paused(&mut self, auto_paused: bool) {
+        self.auto_paused = auto_paused;
     }
 
     pub fn set_system_sleeping(&mut self, sleeping: bool) {
@@ -216,6 +226,7 @@ impl CursorRecoveryGuard {
     /// Computes what the runtime should do on this tick.
     pub fn evaluate(&self) -> RecoveryDirective {
         let environment_safe = !self.paused
+            && !self.auto_paused
             && !self.system_sleeping
             && !self.session_inactive
             && self.on_active_space
@@ -311,6 +322,21 @@ mod tests {
         assert!(guard.evaluate().needs_restore_call);
         guard.on_restored();
         guard.set_paused(false);
+        guard.on_hide_succeeded();
+
+        // Auto-pause (blacklist/fullscreen) -> immediately restores system cursor & hides overlay,
+        // without clobbering manual pause state, and smoothly resumes when focus leaves.
+        guard.set_auto_paused(true);
+        let d = guard.evaluate();
+        assert!(d.needs_restore_call);
+        assert!(!d.should_show_overlay);
+        assert!(!guard.is_paused());
+        assert!(guard.is_auto_paused());
+        guard.on_restored();
+        guard.set_auto_paused(false);
+        let d = guard.evaluate();
+        assert!(d.needs_hide_call);
+        assert!(d.should_show_overlay);
         guard.on_hide_succeeded();
 
         // Termination -> restores system cursor and never re-hides.

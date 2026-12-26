@@ -93,6 +93,7 @@ pub struct PlatformLifecycleEvents {
     pub session_resigned: bool,
     pub session_became_active: bool,
     pub active_space_changed: bool,
+    pub foreground_app_changed: bool,
     pub terminating: bool,
 }
 
@@ -104,8 +105,14 @@ impl PlatformLifecycleEvents {
             || self.session_resigned
             || self.session_became_active
             || self.active_space_changed
+            || self.foreground_app_changed
             || self.terminating
     }
+}
+
+/// Samples the currently active foreground application and its fullscreen status.
+pub trait ForegroundMonitor {
+    fn poll_foreground(&mut self) -> ForegroundApp;
 }
 
 /// Controls hiding/restoring the OS cursor and querying the active system cursor shape (M2).
@@ -195,4 +202,26 @@ impl Autostart for PlatformAutostart {
     }
 }
 
-pub use stub::{StubAutostart, StubCursorController, StubInputSampler, StubOverlay};
+/// Detects whether the current host OS UI language prefers Chinese (`zh`).
+pub fn detect_system_language_is_zh() -> bool {
+    if let Some(env_lang) = petcursor_core::config::detect_env_language() {
+        return env_lang.is_zh();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::detect_macos_language_is_zh()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::detect_windows_language_is_zh()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+pub use petcursor_core::blacklist::ForegroundApp;
+pub use stub::{
+    StubAutostart, StubCursorController, StubForegroundMonitor, StubInputSampler, StubOverlay,
+};

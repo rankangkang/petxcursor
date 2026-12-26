@@ -20,6 +20,8 @@ pub enum MainToSettings {
         active_pack_id: String,
         cursor_mode: CursorMode,
         paused: bool,
+        #[serde(default)]
+        auto_paused_reason: Option<String>,
     },
     Shutdown,
 }
@@ -31,6 +33,7 @@ pub enum SettingsToMain {
     ApplyConfig { config: AppConfig },
     ReloadPacks { select: Option<String> },
     PreviewAction { action: PetAction },
+    TestSound { action: PetAction },
     Closing,
 }
 
@@ -107,6 +110,7 @@ mod tests {
                 active_pack_id: "builtin-black-cat".to_string(),
                 cursor_mode: CursorMode::Companion,
                 paused: false,
+                auto_paused_reason: Some("Blacklisted: TextEdit".to_string()),
             },
             MainToSettings::Shutdown,
         ];

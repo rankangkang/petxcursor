@@ -89,12 +89,14 @@ impl MappedMonitor {
 
     #[inline]
     fn dist_sq_to_logical(self, pos: Vec2) -> f32 {
-        let cx = pos
-            .x
-            .clamp(self.logical_origin.x, self.logical_origin.x + self.logical_size.x);
-        let cy = pos
-            .y
-            .clamp(self.logical_origin.y, self.logical_origin.y + self.logical_size.y);
+        let cx = pos.x.clamp(
+            self.logical_origin.x,
+            self.logical_origin.x + self.logical_size.x,
+        );
+        let cy = pos.y.clamp(
+            self.logical_origin.y,
+            self.logical_origin.y + self.logical_size.y,
+        );
         let dx = pos.x - cx;
         let dy = pos.y - cy;
         dx * dx + dy * dy

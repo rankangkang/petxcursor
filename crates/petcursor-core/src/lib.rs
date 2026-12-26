@@ -1,3 +1,4 @@
+pub mod blacklist;
 pub mod config;
 pub mod cursor_morph;
 pub mod ipc;

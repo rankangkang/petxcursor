@@ -87,3 +87,40 @@ fn cli_watchdog_validates_parent_pid_argument() {
         assert!(ok.status.success());
     }
 }
+
+#[test]
+fn cli_export_icon_generates_valid_png_and_ico() {
+    let dir = tempdir().expect("tempdir");
+    let exe = env!("CARGO_BIN_EXE_petcursor-app");
+
+    let png_path = dir.path().join("PetCursor.png");
+    let png_out = Command::new(exe)
+        .arg("--export-icon")
+        .arg(&png_path)
+        .args(["--size", "256"])
+        .output()
+        .expect("run --export-icon png");
+    assert!(
+        png_out.status.success(),
+        "export png failed: {}",
+        String::from_utf8_lossy(&png_out.stderr)
+    );
+    let png_bytes = std::fs::read(&png_path).expect("read png");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    assert!(png_bytes.len() > 2000);
+
+    let ico_path = dir.path().join("PetCursor.ico");
+    let ico_out = Command::new(exe)
+        .arg("--export-icon")
+        .arg(&ico_path)
+        .output()
+        .expect("run --export-icon ico");
+    assert!(
+        ico_out.status.success(),
+        "export ico failed: {}",
+        String::from_utf8_lossy(&ico_out.stderr)
+    );
+    let ico_bytes = std::fs::read(&ico_path).expect("read ico");
+    // Standard ICO header: reserved=0, type=1, count=4.
+    assert_eq!(&ico_bytes[0..6], &[0, 0, 1, 0, 4, 0]);
+}

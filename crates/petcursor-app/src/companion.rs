@@ -1,3 +1,4 @@
+use petcursor_core::blacklist::{evaluate_auto_pause, AutoPauseReason, ForegroundApp};
 use petcursor_core::config::{AppConfig, CursorMode};
 use petcursor_core::cursor_morph::CursorMorph;
 use petcursor_core::motion::{MotionConfig, MotionStep, MotionTracker};
@@ -28,6 +29,8 @@ pub struct CompanionTickOutcome {
     pub is_low_power: bool,
     /// `true` when Replace mode failed/was unsupported on this tick and gracefully degraded to Companion.
     pub mode_degraded: bool,
+    /// Newly triggered interaction action eligible for on-demand sound playback.
+    pub triggered_sound_action: Option<PetAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,9 @@ pub struct CompanionEngine {
     recovery: CursorRecoveryGuard,
     compositor: Compositor,
     last_presented: Option<PresentedFrameKey>,
+    auto_paused_reason: Option<AutoPauseReason>,
+    last_action: PetAction,
+    last_state_elapsed: f32,
     frames_presented: u64,
     frames_skipped: u64,
 }
@@ -103,6 +109,9 @@ impl CompanionEngine {
             recovery: CursorRecoveryGuard::new(initial_mode),
             compositor: Compositor::new(),
             last_presented: None,
+            auto_paused_reason: None,
+            last_action: PetAction::Idle,
+            last_state_elapsed: 0.0,
             frames_presented: 0,
             frames_skipped: 0,
         }
@@ -110,6 +119,10 @@ impl CompanionEngine {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub fn active_pack(&self) -> Option<&LoadedPetPack> {
+        self.pack_cache.active()
     }
 
     pub fn active_pack_id(&self) -> &str {
@@ -120,6 +133,20 @@ impl CompanionEngine {
 
     pub fn is_paused(&self) -> bool {
         self.recovery.is_paused()
+    }
+
+    #[cfg(test)]
+    pub fn is_auto_paused(&self) -> bool {
+        self.recovery.is_auto_paused()
+    }
+
+    pub fn auto_paused_reason(&self) -> Option<&AutoPauseReason> {
+        self.auto_paused_reason.as_ref()
+    }
+
+    /// Updates `sound_enabled` in config (e.g. toggled from tray menu).
+    pub fn set_sound_enabled(&mut self, enabled: bool) {
+        self.config.sound_enabled = enabled;
     }
 
     pub fn cursor_mode(&self) -> CursorMode {
@@ -214,6 +241,41 @@ impl CompanionEngine {
                 let _ = overlay.hide();
             }
         }
+    }
+
+    /// Evaluates the current foreground application against `blacklist_apps` and `pause_on_fullscreen`.
+    /// Immediately hides the overlay and restores the native OS cursor when entering an auto-paused app,
+    /// and smoothly resumes when focus leaves. Returns `true` if the auto-pause status changed.
+    pub fn update_foreground_app<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        app: &ForegroundApp,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) -> bool {
+        let next_reason = evaluate_auto_pause(
+            app,
+            &self.config.blacklist_apps,
+            self.config.pause_on_fullscreen,
+        );
+        if next_reason == self.auto_paused_reason {
+            return false;
+        }
+
+        let now_auto_paused = next_reason.is_some();
+        self.auto_paused_reason = next_reason;
+        self.recovery.set_auto_paused(now_auto_paused);
+        self.last_presented = None;
+
+        let _ = self.reconcile_cursor_visibility(cursor_ctrl);
+        let directive = self.recovery.evaluate();
+        if !directive.should_show_overlay {
+            if overlay.is_visible() {
+                let _ = overlay.hide();
+            }
+        } else if !overlay.is_visible() {
+            let _ = overlay.show();
+        }
+        true
     }
 
     /// Cleanly tears down the runtime, restoring the OS cursor and hiding the overlay surface.
@@ -376,12 +438,25 @@ impl CompanionEngine {
                 action: self.state_machine.current_action(),
                 is_low_power: true,
                 mode_degraded,
+                triggered_sound_action: None,
             });
         }
 
         let target_cursor = apply_offset(input.cursor_pos, self.config.offset);
         let motion_step: MotionStep = self.motion.update(target_cursor, dt);
         let state_out: StateOutput = self.state_machine.update(&input, &motion_step, dt);
+
+        let triggered_sound_action = {
+            let entered_new = state_out.action != self.last_action
+                || state_out.state_elapsed + 1e-4 < self.last_state_elapsed;
+            self.last_action = state_out.action;
+            self.last_state_elapsed = state_out.state_elapsed;
+            if entered_new && crate::audio::SoundCue::from_action(state_out.action).is_some() {
+                Some(state_out.action)
+            } else {
+                None
+            }
+        };
 
         if directive.should_draw_self_cursor {
             let kind = cursor_ctrl.current_cursor_kind();
@@ -404,6 +479,7 @@ impl CompanionEngine {
                 action: state_out.action,
                 is_low_power: state_out.is_low_power,
                 mode_degraded,
+                triggered_sound_action,
             });
         };
 
@@ -496,6 +572,7 @@ impl CompanionEngine {
                 action: state_out.action,
                 is_low_power: state_out.is_low_power,
                 mode_degraded,
+                triggered_sound_action,
             });
         }
 
@@ -552,6 +629,7 @@ impl CompanionEngine {
             action: state_out.action,
             is_low_power: state_out.is_low_power,
             mode_degraded,
+            triggered_sound_action,
         })
     }
 }
@@ -653,12 +731,7 @@ fn state_machine_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> StateMach
     }
 }
 
-fn effect_origin(
-    effect: OverlayEffect,
-    pet_pos: Vec2,
-    cursor_local: Vec2,
-    pet_scale: f32,
-) -> Vec2 {
+fn effect_origin(effect: OverlayEffect, pet_pos: Vec2, cursor_local: Vec2, pet_scale: f32) -> Vec2 {
     match effect {
         OverlayEffect::SleepZzz { .. } => {
             Vec2::new(pet_pos.x + 26.0 * pet_scale, pet_pos.y - 44.0 * pet_scale)
@@ -764,8 +837,7 @@ mod tests {
             dpi_scale: 2.0,
             is_primary: true,
         };
-        let mut engine =
-            CompanionEngine::new(AppConfig::default(), None, Vec2::new(400.0, 400.0));
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, Vec2::new(400.0, 400.0));
         assert_eq!(engine.active_pack_id(), BUILTIN_BLACK_CAT_ID);
         assert_eq!(engine.cursor_mode(), CursorMode::Companion);
 
@@ -775,7 +847,14 @@ mod tests {
                 ..Default::default()
             };
             let out = engine
-                .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+                .tick(
+                    input,
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
                 .expect("tick");
             assert!(out.presented);
             assert!(overlay.is_visible());
@@ -791,7 +870,14 @@ mod tests {
         };
         for _ in 0..80 {
             let _ = engine
-                .tick(rest_input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+                .tick(
+                    rest_input,
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
                 .expect("settle tick");
         }
         assert!(
@@ -804,7 +890,14 @@ mod tests {
         let selected = engine.select_pack(BUILTIN_ORANGE_CAT_ID, None);
         assert_eq!(selected, BUILTIN_ORANGE_CAT_ID);
         let out = engine
-            .tick(rest_input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+            .tick(
+                rest_input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
             .expect("orange cat tick");
         assert!(out.presented);
         assert_eq!(engine.frames_presented(), before_present + 1);
@@ -814,7 +907,14 @@ mod tests {
             .expect("pause");
         assert!(!overlay.is_visible());
         let paused_out = engine
-            .tick(rest_input, screen, true, 0.1, &mut overlay, &mut cursor_ctrl)
+            .tick(
+                rest_input,
+                screen,
+                true,
+                0.1,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
             .expect("paused tick");
         assert!(!paused_out.presented);
         assert_eq!(paused_out.next_interval_ms, 100);
@@ -849,13 +949,23 @@ mod tests {
         let mut morphed_frames = 0;
         for _ in 0..12 {
             let out = engine
-                .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+                .tick(
+                    input,
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
                 .expect("replace tick");
             if out.presented {
                 morphed_frames += 1;
             }
         }
-        assert!(morphed_frames >= 5, "expected smooth morph animation frames");
+        assert!(
+            morphed_frames >= 5,
+            "expected smooth morph animation frames"
+        );
         assert!(cursor_ctrl.heartbeat_calls() >= 12);
 
         // Sleep immediately restores native cursor and hides overlay.
@@ -910,7 +1020,14 @@ mod tests {
 
         let mut engine = CompanionEngine::new(AppConfig::default(), None, pos);
         let _ = engine
-            .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
             .expect("initial tick");
         let before_count = engine.frames_presented();
 
@@ -933,10 +1050,94 @@ mod tests {
 
         engine.trigger_preview_action(PetAction::Purr);
         let out = engine
-            .tick(input, screen, true, 1.0 / 60.0, &mut overlay, &mut cursor_ctrl)
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
             .expect("post-apply tick");
         assert!(out.presented);
         assert_eq!(out.action, PetAction::Purr);
+        assert_eq!(out.triggered_sound_action, Some(PetAction::Purr));
         assert_eq!(engine.frames_presented(), before_count + 1);
+    }
+
+    #[test]
+    fn blacklist_and_fullscreen_auto_pause_hide_overlay_restore_cursor_and_resume() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let pos = Vec2::new(400.0, 300.0);
+        let input = InputSnapshot {
+            cursor_pos: pos,
+            ..Default::default()
+        };
+
+        let cfg = AppConfig {
+            cursor_mode: CursorMode::Replace,
+            blacklist_apps: vec!["TextEdit".to_string()],
+            pause_on_fullscreen: true,
+            ..Default::default()
+        };
+        let mut engine = CompanionEngine::new(cfg, None, pos);
+        assert_eq!(
+            engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl),
+            CursorMode::Replace
+        );
+        let _ = engine
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("initial active tick");
+        assert!(overlay.is_visible());
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        // Focus blacklisted app -> immediately hides overlay AND restores native system cursor.
+        let textedit = ForegroundApp {
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            app_name: Some("TextEdit".to_string()),
+            executable_name: Some("TextEdit".to_string()),
+            is_fullscreen: false,
+            pid: Some(500),
+        };
+        assert!(engine.update_foreground_app(&textedit, &mut overlay, &mut cursor_ctrl));
+        assert!(engine.is_auto_paused());
+        assert!(!engine.is_paused());
+        assert!(!overlay.is_visible());
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+
+        // Focus leaves to normal app -> smoothly resumes overlay and re-hides system cursor.
+        let finder = ForegroundApp {
+            bundle_id: Some("com.apple.finder".to_string()),
+            app_name: Some("Finder".to_string()),
+            executable_name: Some("Finder".to_string()),
+            is_fullscreen: false,
+            pid: Some(501),
+        };
+        assert!(engine.update_foreground_app(&finder, &mut overlay, &mut cursor_ctrl));
+        assert!(!engine.is_auto_paused());
+        assert!(overlay.is_visible());
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        // Fullscreen game -> auto-pauses and restores cursor.
+        let game = ForegroundApp {
+            bundle_id: None,
+            app_name: Some("Hades".to_string()),
+            executable_name: Some("Hades.exe".to_string()),
+            is_fullscreen: true,
+            pid: Some(502),
+        };
+        assert!(engine.update_foreground_app(&game, &mut overlay, &mut cursor_ctrl));
+        assert!(engine.is_auto_paused());
+        assert!(!overlay.is_visible());
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
     }
 }

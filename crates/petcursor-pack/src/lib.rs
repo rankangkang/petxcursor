@@ -9,7 +9,8 @@ pub use atlas::{
     SpriteFrame,
 };
 pub use builtin::{
-    builtin_pack, builtin_pack_ids, builtin_summaries, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+    builtin_pack, builtin_pack_ids, builtin_summaries, render_builtin_app_icon_ico,
+    render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
     BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 pub use loader::{

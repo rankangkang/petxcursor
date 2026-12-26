@@ -1,5 +1,6 @@
 use crate::{
-    Autostart, CursorController, InputSampler, PlatformError, PlatformOverlay, ScreenInfo,
+    Autostart, CursorController, ForegroundApp, ForegroundMonitor, InputSampler, PlatformError,
+    PlatformOverlay, ScreenInfo,
 };
 use petcursor_core::cursor_morph::{CursorKind, CursorShape};
 use petcursor_core::{InputSnapshot, Vec2};
@@ -268,6 +269,28 @@ impl Autostart for StubAutostart {
     fn set_enabled(&mut self, enabled: bool) -> Result<(), PlatformError> {
         self.enabled = enabled;
         Ok(())
+    }
+}
+
+/// In-memory foreground app monitor for deterministic blacklist/fullscreen tests.
+#[derive(Debug, Default)]
+pub struct StubForegroundMonitor {
+    current: ForegroundApp,
+}
+
+impl StubForegroundMonitor {
+    pub fn new(current: ForegroundApp) -> Self {
+        Self { current }
+    }
+
+    pub fn set_foreground(&mut self, app: ForegroundApp) {
+        self.current = app;
+    }
+}
+
+impl ForegroundMonitor for StubForegroundMonitor {
+    fn poll_foreground(&mut self) -> ForegroundApp {
+        self.current.clone()
     }
 }
 

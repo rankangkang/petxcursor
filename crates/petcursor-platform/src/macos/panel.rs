@@ -95,13 +95,14 @@ impl MacOverlay {
         content_view.setWantsLayer(true);
         panel.setContentView(Some(&content_view));
 
-        let layer = content_view
-            .layer()
-            .ok_or_else(|| PlatformError::OsFailure("failed to obtain CALayer for overlay view".into()))?;
+        let layer = content_view.layer().ok_or_else(|| {
+            PlatformError::OsFailure("failed to obtain CALayer for overlay view".into())
+        })?;
         layer.setOpaque(false);
 
-        let color_space = CGColorSpace::new_device_rgb()
-            .ok_or_else(|| PlatformError::OsFailure("CGColorSpaceCreateDeviceRGB returned null".into()))?;
+        let color_space = CGColorSpace::new_device_rgb().ok_or_else(|| {
+            PlatformError::OsFailure("CGColorSpaceCreateDeviceRGB returned null".into())
+        })?;
 
         Ok(Self {
             mtm,
@@ -166,8 +167,9 @@ impl PlatformOverlay for MacOverlay {
         }
 
         let cf_data = CFData::from_bytes(premul_rgba);
-        let provider = CGDataProvider::with_cf_data(Some(&cf_data))
-            .ok_or_else(|| PlatformError::OsFailure("CGDataProviderCreateWithCFData failed".into()))?;
+        let provider = CGDataProvider::with_cf_data(Some(&cf_data)).ok_or_else(|| {
+            PlatformError::OsFailure("CGDataProviderCreateWithCFData failed".into())
+        })?;
 
         // `tiny-skia` produces premultiplied RGBA8 ([R, G, B, A] byte order).
         let bitmap_info = CGBitmapInfo(

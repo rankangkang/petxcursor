@@ -765,15 +765,8 @@ mod tests {
                 alpha[py * 10 + px] = 255;
             }
         }
-        let shape = CursorShape::from_alpha_bitmap_logical(
-            10,
-            6,
-            5,
-            3,
-            Vec2::new(2.0, 1.0),
-            &alpha,
-            128,
-        );
+        let shape =
+            CursorShape::from_alpha_bitmap_logical(10, 6, 5, 3, Vec2::new(2.0, 1.0), &alpha, 128);
         assert_eq!(shape.width, 5);
         assert_eq!(shape.height, 3);
         assert_eq!(shape.rows.len(), 1);

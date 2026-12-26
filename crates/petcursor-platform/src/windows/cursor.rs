@@ -44,9 +44,7 @@ pub fn restore_all_system_cursors() -> Result<(), PlatformError> {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .map_err(|e| {
-            PlatformError::OsFailure(format!(
-                "SystemParametersInfoW(SPI_SETCURSORS) failed: {e}"
-            ))
+            PlatformError::OsFailure(format!("SystemParametersInfoW(SPI_SETCURSORS) failed: {e}"))
         })
     }
 }

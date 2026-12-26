@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "cursor/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-check-and-test:
+    name: Linux fmt, clippy, test & Windows cross-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (Linux workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --workspace
+
+      - name: Smoke check & icon export
+        run: |
+          cargo run -p petcursor-app -- --smoke-check ./smoke-output
+          cargo run -p petcursor-app -- --export-icon ./smoke-output/PetCursor.png --size 256
+          cargo run -p petcursor-app -- --export-icon ./smoke-output/PetCursor.ico
+
+      - name: Cross-check Windows target (x86_64-pc-windows-gnu)
+        run: |
+          cargo check --workspace --target x86_64-pc-windows-gnu
+          cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings
+
+  macos-build-and-package:
+    name: macOS test, clippy & .app bundle
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (macOS workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Package PetCursor.app & .zip
+        run: bash scripts/package-macos.sh
+
+      - name: Verify packaged macOS bundle
+        run: |
+          test -d dist/macos/PetCursor.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' dist/macos/PetCursor.app/Contents/Info.plist)" = "true"
+          test -f dist/macos/PetCursor.app/Contents/Resources/PetCursor.icns
+          codesign --verify --deep --strict dist/macos/PetCursor.app
+          dist/macos/PetCursor.app/Contents/MacOS/petcursor-app --smoke-check ./smoke-macos-bundle
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PetCursor-macos
+          path: |
+            dist/macos/*.zip
+            dist/macos/*.sha256
+
+  windows-build-and-package:
+    name: Windows test, clippy & portable .zip
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (Windows workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Package Windows portable .zip
+        shell: pwsh
+        run: pwsh -File scripts/package-windows.ps1
+
+      - name: Verify packaged Windows portable bundle
+        shell: pwsh
+        run: |
+          $dir = Get-ChildItem -Directory dist/windows/PetCursor-*-windows-x64 | Select-Object -First 1
+          if (-not $dir) { throw "Missing portable folder" }
+          $exe = Join-Path $dir.FullName "PetCursor.exe"
+          $manifest = Join-Path $dir.FullName "PetCursor.exe.manifest"
+          $ico = Join-Path $dir.FullName "PetCursor.ico"
+          if (-not (Test-Path $exe)) { throw "Missing PetCursor.exe" }
+          if (-not (Test-Path $manifest)) { throw "Missing PerMonitorV2 manifest" }
+          if (-not (Test-Path $ico)) { throw "Missing PetCursor.ico" }
+          Select-String -Path $manifest -Pattern "PerMonitorV2" -Quiet | ForEach-Object { if (-not $_) { throw "Manifest missing PerMonitorV2" } }
+          & $exe --smoke-check ./smoke-win-bundle
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PetCursor-windows-x64
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.sha256
