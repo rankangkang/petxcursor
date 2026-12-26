@@ -1,3 +1,28 @@
-# New repo
+# PetCursor
 
-This repo was created by a Cursor cloud agent.
+Cross-platform low-memory desktop pet cursor built with a hybrid Rust architecture:
+pure-Rust core logic & 2D sprite packs, zero-GPU CPU local compositing via `tiny-skia`, thin native transparent click-through overlays (macOS & Windows), and an on-demand `egui` settings subprocess.
+
+## Workspace Layout
+
+- `crates/petcursor-core`: Following dynamics (leash steering, speed classification, shake detection), 16-action behavioral state machine with automatic fallback chains and idle low-FPS throttling, scanline `CursorShape` & dot-to-cursor `CursorMorph`, atomic TOML `AppConfig`, and JSON-Lines IPC protocol.
+- `crates/petcursor-pack`: `PetPack v1` (`pack.toml`) schema and strict validation (directories and `.petpack`/`.zip` archives, path-traversal protection, zip-bomb byte caps, pixel-budget checks), premultiplied-alpha RGBA8 sprite atlas cache, built-in zero-copyright procedural `black-cat` and `orange-cat` packs, and creator template export.
+- `crates/petcursor-render`: Pure CPU `tiny-skia` local canvas compositor with reusable `Pixmap`, soft ground ellipse shadow, sprite scaling & horizontal flip, anti-aliased dot/morphed cursor rendering, and lightweight overlay effects (`Zzz`, hearts, dizzy stars, paw impact, meow bubble).
+- `crates/petcursor-platform`: Cross-platform traits (`PlatformOverlay`, `CursorController`, `InputSampler`, `Autostart`) and headless `stub` implementations for Linux/CI.
+- `crates/petcursor-app`: Single-binary CLI entry supporting `--smoke-check [output_dir]` and `--export-template <dir>`.
+
+## Development Commands
+
+```bash
+# Run all unit and integration tests
+cargo test --workspace
+
+# Run strict clippy lints
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run offline smoke check and render showcase PNGs
+cargo run -p petcursor-app -- --smoke-check ./smoke-output
+
+# Export a built-in pet pack template for customization
+cargo run -p petcursor-app -- --export-template ./my-cat-pack
+```

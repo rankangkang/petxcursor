@@ -1,0 +1,23 @@
+pub mod atlas;
+pub mod builtin;
+pub mod loader;
+pub mod manifest;
+
+pub use atlas::{
+    premultiply_rgba8, AnimationClip, LoadedPetPack, PackCache, PackSummary, SampledFrame,
+    SpriteFrame,
+};
+pub use builtin::{
+    builtin_pack, builtin_pack_ids, builtin_summaries, BUILTIN_BLACK_CAT_ID, BUILTIN_ORANGE_CAT_ID,
+};
+pub use loader::{
+    export_pack_template, load_pack, load_pack_from_archive, load_pack_from_dir,
+    load_with_fallback, scan_pack_summary, ExportedTemplate, PackError, MAX_ARCHIVE_BYTES,
+    MAX_ENTRY_BYTES,
+};
+pub use manifest::{
+    validate_manifest, validate_relative_asset_path, validate_sheet_bounds, AnimationSpec,
+    CursorConfig, DirectionMode, DisplayConfig, FilterMode, FollowConfig, PackManifest, PackMeta,
+    ShadowConfig, SheetSpec, ValidationIssue, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION,
+    PACK_SCHEMA_VERSION,
+};

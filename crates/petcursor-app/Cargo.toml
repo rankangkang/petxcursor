@@ -1,0 +1,22 @@
+[package]
+name = "petcursor-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "petcursor-app"
+path = "src/main.rs"
+
+[dependencies]
+petcursor-core.workspace = true
+petcursor-pack.workspace = true
+petcursor-platform.workspace = true
+petcursor-render.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
