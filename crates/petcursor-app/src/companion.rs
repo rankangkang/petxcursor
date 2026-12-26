@@ -4,10 +4,10 @@ use petcursor_core::state_machine::{
     OverlayEffect, PetAction, PetStateMachine, StateMachineConfig, StateOutput,
 };
 use petcursor_core::{InputSnapshot, Vec2};
-use petcursor_pack::{load_with_fallback, LoadedPetPack, PackCache};
+use petcursor_pack::{builtin_pack, load_with_fallback, LoadedPetPack, PackCache, PackError};
 use petcursor_platform::{PlatformError, PlatformOverlay, ScreenInfo};
 use petcursor_render::{Compositor, PositionedEffect, RenderRequest, MAX_LOGICAL_CANVAS_SIZE};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Result of a single companion-mode simulation tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,7 +52,7 @@ pub struct CompanionEngine {
 impl CompanionEngine {
     pub fn new(mut config: AppConfig, packs_dir: Option<&Path>, initial_cursor: Vec2) -> Self {
         config.sanitize();
-        let (pack, fallback_err) = load_with_fallback(packs_dir, &config.active_pack_id);
+        let (pack, fallback_err) = load_pack_by_id(&config.active_pack_id, packs_dir);
         if let Some(err) = fallback_err {
             tracing::warn!(
                 requested_pack = %config.active_pack_id,
@@ -130,7 +130,7 @@ impl CompanionEngine {
 
     /// Switches the active pet pack immediately, dropping the previous decoded atlas from RAM.
     pub fn select_pack(&mut self, pack_id: &str, packs_dir: Option<&Path>) -> String {
-        let (pack, fallback_err) = load_with_fallback(packs_dir, pack_id);
+        let (pack, fallback_err) = load_pack_by_id(pack_id, packs_dir);
         if let Some(err) = fallback_err {
             tracing::warn!(
                 requested_pack = %pack_id,
@@ -363,6 +363,30 @@ fn effect_origin(
             Vec2::new(pet_pos.x + 28.0 * pet_scale, pet_pos.y - 70.0 * pet_scale)
         }
     }
+}
+
+fn load_pack_by_id(pack_id: &str, packs_dir: Option<&Path>) -> (LoadedPetPack, Option<PackError>) {
+    if let Some(pack) = builtin_pack(pack_id) {
+        return (pack, None);
+    }
+
+    let preferred: Option<PathBuf> = packs_dir.map(|dir| {
+        let dir_candidate = dir.join(pack_id);
+        if dir_candidate.is_dir() {
+            return dir_candidate;
+        }
+        let petpack_candidate = dir.join(format!("{pack_id}.petpack"));
+        if petpack_candidate.is_file() {
+            return petpack_candidate;
+        }
+        let zip_candidate = dir.join(format!("{pack_id}.zip"));
+        if zip_candidate.is_file() {
+            return zip_candidate;
+        }
+        dir_candidate
+    });
+
+    load_with_fallback(preferred.as_deref(), pack_id)
 }
 
 fn effect_signature(effects: &[OverlayEffect]) -> u64 {
