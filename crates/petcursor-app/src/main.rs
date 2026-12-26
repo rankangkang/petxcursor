@@ -1,4 +1,11 @@
+mod companion;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod hotkey;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod resident;
 mod smoke;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod tray;
 
 use petcursor_pack::{
     export_pack_template, load_pack_from_dir, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
@@ -18,9 +25,8 @@ fn main() -> ExitCode {
         .init();
 
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        print_m0_resident_notice();
-        return ExitCode::SUCCESS;
+    if args.is_empty() || matches!(args[0].as_str(), "--pack" | "--scale") {
+        return launch_resident(&args);
     }
 
     match args[0].as_str() {
@@ -83,7 +89,9 @@ fn main() -> ExitCode {
                         i += 2;
                         continue;
                     } else {
-                        eprintln!("error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})");
+                        eprintln!(
+                            "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})"
+                        );
                         return ExitCode::FAILURE;
                     }
                 }
@@ -134,18 +142,70 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_m0_resident_notice() {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn launch_resident(args: &[String]) -> ExitCode {
+    let mut opts = resident::ResidentOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pack" => {
+                let Some(id) = args.get(i + 1) else {
+                    eprintln!(
+                        "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                opts.initial_pack_override = Some(id.clone());
+                i += 2;
+            }
+            "--scale" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("error: --scale requires a number (e.g. 1.0)");
+                    return ExitCode::FAILURE;
+                };
+                match raw.parse::<f32>() {
+                    Ok(v) if v.is_finite() => opts.scale_override = Some(v),
+                    _ => {
+                        eprintln!("error: invalid --scale value '{raw}'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    match resident::run_resident(opts) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("PetCursor resident runtime failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn launch_resident(_args: &[String]) -> ExitCode {
     println!(
-        "PetCursor v{} (M0 core/pack/render foundation)",
+        "PetCursor v{} native desktop overlay is supported on macOS and Windows.",
         env!("CARGO_PKG_VERSION")
     );
-    println!("Native desktop overlay runtime will be wired in M1 (macOS NSPanel / Windows LayeredWindow).");
+    println!("On headless/Linux environments, use --smoke-check or --export-template.");
     println!();
     print_usage();
+    ExitCode::SUCCESS
 }
 
 fn print_usage() {
     println!("Usage: petcursor-app [COMMAND]");
+    println!();
+    println!("Default (no command): launch native desktop companion overlay + system tray");
+    println!("  [--pack <id>] [--scale <f32>]              Optional startup pack/scale overrides");
     println!();
     println!("Commands:");
     println!("  --smoke-check [output_dir]                 Load built-in black & orange cats, run simulation, render showcase PNGs");

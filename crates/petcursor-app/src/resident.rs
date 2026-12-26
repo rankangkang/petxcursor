@@ -1,0 +1,323 @@
+use crate::companion::CompanionEngine;
+use crate::hotkey::HotkeyController;
+use crate::tray::{TrayCommand, TrayController};
+use directories::ProjectDirs;
+use petcursor_core::config::AppConfig;
+use petcursor_pack::export_pack_template;
+use petcursor_platform::{InputSampler, PlatformOverlay, TickControl};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
+
+/// Optional CLI overrides for launching the resident companion runtime.
+#[derive(Debug, Clone, Default)]
+pub struct ResidentOptions {
+    pub initial_pack_override: Option<String>,
+    pub scale_override: Option<f32>,
+}
+
+pub fn default_logs_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Logs/PetCursor");
+    }
+
+    ProjectDirs::from("io", "petcursor", "PetCursor")
+        .map(|d| d.data_local_dir().join("logs"))
+        .unwrap_or_else(|| std::env::temp_dir().join("petcursor-logs"))
+}
+
+fn append_startup_log_entry(logs_dir: &Path, message: &str) {
+    if fs::create_dir_all(logs_dir).is_err() {
+        return;
+    }
+    let log_file = logs_dir.join("petcursor.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_file) {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+fn open_directory_in_file_manager(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(dir).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer").arg(dir).spawn();
+}
+
+struct ResidentState<O: PlatformOverlay, S: InputSampler> {
+    overlay: O,
+    sampler: S,
+    engine: CompanionEngine,
+    tray: TrayController,
+    hotkey: HotkeyController,
+    config_path: Option<PathBuf>,
+    packs_dir: Option<PathBuf>,
+    logs_dir: PathBuf,
+    last_tick: Instant,
+}
+
+impl<O: PlatformOverlay, S: InputSampler> ResidentState<O, S> {
+    fn step(&mut self) -> TickControl {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .min(Duration::from_millis(250))
+            .as_secs_f32()
+            .max(1.0 / 240.0);
+        self.last_tick = now;
+
+        // 1. Poll global pause/show hotkey.
+        if self.hotkey.poll_triggered() {
+            let next_paused = !self.engine.is_paused();
+            if let Err(err) = self.engine.set_paused(next_paused, &mut self.overlay) {
+                warn!(error = %err, "failed to toggle pause state from hotkey");
+            } else {
+                info!(paused = next_paused, "toggled pet visibility via global hotkey");
+                self.tray
+                    .sync_state(self.engine.active_pack_id(), self.engine.is_paused());
+            }
+        }
+
+        // 2. Poll tray menu actions.
+        for cmd in self.tray.poll_commands() {
+            match cmd {
+                TrayCommand::TogglePaused => {
+                    let next_paused = !self.engine.is_paused();
+                    if let Err(err) = self.engine.set_paused(next_paused, &mut self.overlay) {
+                        warn!(error = %err, "failed to toggle pause state from tray");
+                    } else {
+                        info!(paused = next_paused, "toggled pet visibility via tray menu");
+                        self.tray
+                            .sync_state(self.engine.active_pack_id(), self.engine.is_paused());
+                    }
+                }
+                TrayCommand::SelectPack(pack_id) => {
+                    let actual = self
+                        .engine
+                        .select_pack(&pack_id, self.packs_dir.as_deref());
+                    info!(pack_id = %actual, "switched active pet pack");
+                    self.tray
+                        .sync_state(self.engine.active_pack_id(), self.engine.is_paused());
+                    self.save_config();
+                    append_startup_log_entry(
+                        &self.logs_dir,
+                        &format!("[info] switched active pet pack -> {actual}"),
+                    );
+                }
+                TrayCommand::ExportTemplate => {
+                    self.export_active_template();
+                }
+                TrayCommand::OpenLogsDir => {
+                    info!(dir = %self.logs_dir.display(), "opening logs directory");
+                    open_directory_in_file_manager(&self.logs_dir);
+                }
+                TrayCommand::Quit => {
+                    info!(
+                        frames_presented = self.engine.frames_presented(),
+                        frames_skipped = self.engine.frames_skipped(),
+                        pixmap_allocations = self.engine.compositor_reallocations(),
+                        "quit requested from tray menu"
+                    );
+                    let _ = self.overlay.hide();
+                    self.save_config();
+                    return TickControl::exit();
+                }
+            }
+        }
+
+        // 3. Sample global input and drive companion simulation + tight overlay frame.
+        let input = self.sampler.sample();
+        let screen = self.sampler.screen_at(input.cursor_pos);
+
+        match self
+            .engine
+            .tick(input, screen, dt, &mut self.overlay)
+        {
+            Ok(outcome) => TickControl::continue_after(outcome.next_interval_ms),
+            Err(err) => {
+                error!(error = %err, "companion tick error");
+                TickControl::continue_after(50)
+            }
+        }
+    }
+
+    fn export_active_template(&self) {
+        let pack_id = self.engine.active_pack_id().to_string();
+        let base_dir = self
+            .packs_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("petcursor-packs"));
+        let dest = base_dir.join(format!("template-{pack_id}"));
+        match export_pack_template(&pack_id, &dest) {
+            Ok(exported) => {
+                info!(
+                    dest = %exported.root_dir.display(),
+                    pack_id = %pack_id,
+                    "exported editable PetPack v1 template"
+                );
+                append_startup_log_entry(
+                    &self.logs_dir,
+                    &format!(
+                        "[info] exported template '{pack_id}' to {}",
+                        exported.root_dir.display()
+                    ),
+                );
+                open_directory_in_file_manager(&exported.root_dir);
+            }
+            Err(err) => {
+                warn!(error = %err, pack_id = %pack_id, "failed to export template");
+            }
+        }
+    }
+
+    fn save_config(&self) {
+        if let Some(path) = &self.config_path {
+            if let Err(err) = self.engine.config().save_atomic(path) {
+                warn!(path = %path.display(), error = %err, "failed to save config.toml");
+            }
+        }
+    }
+}
+
+fn load_config(opts: &ResidentOptions) -> (AppConfig, Option<PathBuf>, Option<PathBuf>) {
+    let config_path = AppConfig::default_config_path();
+    let packs_dir = AppConfig::default_packs_dir();
+    let mut config = config_path
+        .as_deref()
+        .and_then(|p| match AppConfig::load_from_path(p) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                warn!(path = %p.display(), error = %err, "failed to load config.toml, using defaults");
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    if let Some(pack_id) = &opts.initial_pack_override {
+        config.active_pack_id = pack_id.clone();
+    }
+    if let Some(scale) = opts.scale_override {
+        config.scale = scale;
+    }
+    config.sanitize();
+    (config, config_path, packs_dir)
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
+    use petcursor_platform::macos::{
+        init_accessory_app, run_event_loop, MacInputSampler, MacOverlay,
+    };
+
+    let (mtm, app) = init_accessory_app().map_err(|e| e.to_string())?;
+    let (config, config_path, packs_dir) = load_config(&opts);
+    let logs_dir = default_logs_dir();
+
+    let mut overlay = MacOverlay::new(mtm).map_err(|e| e.to_string())?;
+    overlay.show().map_err(|e| e.to_string())?;
+    let mut sampler = MacInputSampler::new(mtm);
+    let initial_input = sampler.sample();
+
+    let hotkey = HotkeyController::register(&config.pause_hotkey);
+    let engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    let tray = TrayController::new(
+        engine.active_pack_id(),
+        engine.is_paused(),
+        hotkey.label(),
+        packs_dir.as_deref(),
+    )?;
+
+    info!(
+        pack = %engine.active_pack_id(),
+        hotkey = %hotkey.label(),
+        logs = %logs_dir.display(),
+        "PetCursor M1 macOS companion runtime started (Accessory menu bar mode)"
+    );
+    append_startup_log_entry(
+        &logs_dir,
+        &format!(
+            "[info] PetCursor M1 started on macOS (pack={}, hotkey={})",
+            engine.active_pack_id(),
+            hotkey.label()
+        ),
+    );
+
+    let mut state = ResidentState {
+        overlay,
+        sampler,
+        engine,
+        tray,
+        hotkey,
+        config_path,
+        packs_dir,
+        logs_dir,
+        last_tick: Instant::now(),
+    };
+
+    run_event_loop(&app, 16, move || state.step()).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
+    use petcursor_platform::windows::{
+        enable_per_monitor_dpi_v2, run_event_loop, WindowsInputSampler, WindowsOverlay,
+    };
+
+    enable_per_monitor_dpi_v2();
+    let (config, config_path, packs_dir) = load_config(&opts);
+    let logs_dir = default_logs_dir();
+
+    let mut overlay = WindowsOverlay::new().map_err(|e| e.to_string())?;
+    overlay.show().map_err(|e| e.to_string())?;
+    let mut sampler = WindowsInputSampler::new();
+    let initial_input = sampler.sample();
+
+    let hotkey = HotkeyController::register(&config.pause_hotkey);
+    let engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    let tray = TrayController::new(
+        engine.active_pack_id(),
+        engine.is_paused(),
+        hotkey.label(),
+        packs_dir.as_deref(),
+    )?;
+
+    info!(
+        pack = %engine.active_pack_id(),
+        hotkey = %hotkey.label(),
+        logs = %logs_dir.display(),
+        "PetCursor M1 Windows companion runtime started (LayeredWindow + Per-Monitor DPI V2)"
+    );
+    append_startup_log_entry(
+        &logs_dir,
+        &format!(
+            "[info] PetCursor M1 started on Windows (pack={}, hotkey={})",
+            engine.active_pack_id(),
+            hotkey.label()
+        ),
+    );
+
+    let mut state = ResidentState {
+        overlay,
+        sampler,
+        engine,
+        tray,
+        hotkey,
+        config_path,
+        packs_dir,
+        logs_dir,
+        last_tick: Instant::now(),
+    };
+
+    run_event_loop(16, move |display_changed| {
+        if display_changed {
+            state.overlay.refresh_monitors();
+            state.sampler.refresh_monitors();
+        }
+        state.step()
+    })
+    .map_err(|e| e.to_string())
+}

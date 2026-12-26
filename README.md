@@ -8,8 +8,8 @@ pure-Rust core logic & 2D sprite packs, zero-GPU CPU local compositing via `tiny
 - `crates/petcursor-core`: Following dynamics (leash steering, speed classification, shake detection), 16-action behavioral state machine with automatic fallback chains and idle low-FPS throttling, scanline `CursorShape` & dot-to-cursor `CursorMorph`, atomic TOML `AppConfig`, and JSON-Lines IPC protocol.
 - `crates/petcursor-pack`: `PetPack v1` (`pack.toml`) schema and strict validation (directories and `.petpack`/`.zip` archives, path-traversal protection, zip-bomb byte caps, pixel-budget checks), premultiplied-alpha RGBA8 sprite atlas cache, clean-room 3D capsule SDF + `smin` + 4× RGSS AA built-in cat packs (`builtin-black-cat`, `builtin-orange-cat`, `builtin-tuxedo-cat`, `builtin-calico-cat`), and creator template export.
 - `crates/petcursor-render`: Pure CPU `tiny-skia` local canvas compositor with reusable `Pixmap`, soft ground ellipse shadow, sprite scaling & horizontal flip, anti-aliased dot/morphed cursor rendering, and lightweight overlay effects (`Zzz`, hearts, dizzy stars, paw impact, meow bubble).
-- `crates/petcursor-platform`: Cross-platform traits (`PlatformOverlay`, `CursorController`, `InputSampler`, `Autostart`) and headless `stub` implementations for Linux/CI.
-- `crates/petcursor-app`: Single-binary CLI entry supporting `--smoke-check [output_dir]` and `--export-template <dir>`.
+- `crates/petcursor-platform`: Cross-platform traits (`PlatformOverlay`, `CursorController`, `InputSampler`, `Autostart`), macOS native `objc2` `NSPanel`/`CALayer` overlay & input sampler, Windows Win32 `UpdateLayeredWindow`/Per-Monitor DPI V2 overlay & high-resolution waitable timer loop, and headless `stub` implementations for Linux/CI.
+- `crates/petcursor-app`: Single-binary entry launching the native companion-mode desktop overlay, system tray (`tray-icon` + `muda`), and global pause hotkey (`global-hotkey`) by default, plus `--smoke-check [output_dir]` and `--export-template <dir>`.
 
 ## Development Commands
 
@@ -19,6 +19,12 @@ cargo test --workspace
 
 # Run strict clippy lints
 cargo clippy --workspace --all-targets -- -D warnings
+
+# Cross-check Windows target from macOS/Linux
+cargo check --workspace --target x86_64-pc-windows-gnu
+
+# Launch native companion-mode desktop overlay + system tray (macOS / Windows)
+cargo run -p petcursor-app
 
 # Run offline smoke check and render showcase PNGs
 cargo run -p petcursor-app -- --smoke-check ./smoke-output

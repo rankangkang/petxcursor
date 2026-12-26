@@ -10,6 +10,7 @@ name = "petcursor-app"
 path = "src/main.rs"
 
 [dependencies]
+directories.workspace = true
 petcursor-core.workspace = true
 petcursor-pack.workspace = true
 petcursor-platform.workspace = true
@@ -17,6 +18,11 @@ petcursor-render.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+global-hotkey.workspace = true
+muda.workspace = true
+tray-icon.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

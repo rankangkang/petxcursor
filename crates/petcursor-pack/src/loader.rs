@@ -620,7 +620,7 @@ fps = 10.0
         assert!(sampled.flip_x);
 
         // Verify premultiplied alpha invariant (rgb <= a for every pixel).
-        for px in sampled.frame.premul_rgba.chunks_exact(4) {
+        for px in sampled.frame.premul_rgba.as_chunks::<4>().0 {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
     }

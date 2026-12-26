@@ -544,7 +544,7 @@ fn effect_origin(effect: OverlayEffect, pet_pos: Vec2, hotspot: Vec2) -> Vec2 {
 
 fn assert_premul_and_coverage(rgba: &[u8], label: &str) -> Result<(), String> {
     let mut visible_pixels = 0usize;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         if px[0] > px[3] || px[1] > px[3] || px[2] > px[3] {
             return Err(format!(
                 "premultiplied alpha violation in {label}: rgba={px:?}"

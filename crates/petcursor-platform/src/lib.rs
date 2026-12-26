@@ -1,4 +1,11 @@
+pub mod coords;
 pub mod stub;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 use petcursor_core::cursor_morph::{CursorKind, CursorShape};
 use petcursor_core::{InputSnapshot, Vec2};
@@ -20,6 +27,31 @@ impl Default for ScreenInfo {
             size: Vec2::new(1920.0, 1080.0),
             dpi_scale: 1.0,
             is_primary: true,
+        }
+    }
+}
+
+/// Control directive returned by the resident app tick callback to the native event loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickControl {
+    /// Desired delay until the next tick in milliseconds (e.g., 16 ms active, 50 ms idle).
+    pub next_interval_ms: u32,
+    /// When `true`, terminates the native OS event loop cleanly.
+    pub should_exit: bool,
+}
+
+impl TickControl {
+    pub const fn continue_after(next_interval_ms: u32) -> Self {
+        Self {
+            next_interval_ms,
+            should_exit: false,
+        }
+    }
+
+    pub const fn exit() -> Self {
+        Self {
+            next_interval_ms: 16,
+            should_exit: true,
         }
     }
 }

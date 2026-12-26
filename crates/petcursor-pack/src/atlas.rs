@@ -88,7 +88,12 @@ pub fn premultiply_rgba8(straight: &[u8]) -> Vec<u8> {
 
 #[inline]
 fn premultiply_row_into(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = s[3] as u16;
         if a == 255 {
             d.copy_from_slice(s);

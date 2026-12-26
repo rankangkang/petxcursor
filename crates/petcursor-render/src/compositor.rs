@@ -191,7 +191,7 @@ fn draw_ground_shadow(
 /// Converts premultiplied RGBA8 pixels into premultiplied BGRA8 in place
 /// (required by Windows `UpdateLayeredWindow` `CreateDIBSection` and macOS `kCGBitmapByteOrder32Little`).
 pub fn rgba_to_bgra_in_place(bytes: &mut [u8]) {
-    for px in bytes.chunks_exact_mut(4) {
+    for px in bytes.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
 }
@@ -243,7 +243,7 @@ mod tests {
 
             // Check premultiplied alpha invariant and non-empty coverage.
             let mut opaque_count = 0usize;
-            for px in frame1.data().chunks_exact(4) {
+            for px in frame1.data().as_chunks::<4>().0 {
                 assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
                 if px[3] > 200 {
                     opaque_count += 1;

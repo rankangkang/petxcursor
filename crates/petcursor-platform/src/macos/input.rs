@@ -1,0 +1,182 @@
+use crate::coords::{cocoa_point_to_logical, cocoa_screen_to_info};
+use crate::{InputSampler, ScreenInfo};
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSScreen};
+use objc2_foundation::MainThreadMarker;
+use petcursor_core::{InputSnapshot, MouseButtons, Vec2};
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct PendingEvents {
+    just_pressed: MouseButtons,
+    scroll_delta: f32,
+}
+
+/// Global macOS pointer & mouse-event sampler using AppKit polling plus passive global monitors.
+/// Never blocks or intercepts the OS input chain and works without Accessibility prompts.
+pub struct MacInputSampler {
+    mtm: MainThreadMarker,
+    pending: Arc<Mutex<PendingEvents>>,
+    prev_buttons: MouseButtons,
+    global_monitor: Option<Retained<AnyObject>>,
+    local_monitor: Option<Retained<AnyObject>>,
+}
+
+impl MacInputSampler {
+    pub fn new(mtm: MainThreadMarker) -> Self {
+        let pending = Arc::new(Mutex::new(PendingEvents::default()));
+
+        let mask = NSEventMask::LeftMouseDown
+            | NSEventMask::RightMouseDown
+            | NSEventMask::OtherMouseDown
+            | NSEventMask::ScrollWheel;
+
+        let global_pending = Arc::clone(&pending);
+        let global_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
+            let event = unsafe { event_ptr.as_ref() };
+            record_event(&global_pending, event);
+        });
+        let global_monitor =
+            NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_block);
+
+        let local_pending = Arc::clone(&pending);
+        let local_block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+            let event = unsafe { event_ptr.as_ref() };
+            record_event(&local_pending, event);
+            event_ptr.as_ptr()
+        });
+        let local_monitor =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_block) };
+
+        Self {
+            mtm,
+            pending,
+            prev_buttons: MouseButtons::default(),
+            global_monitor,
+            local_monitor,
+        }
+    }
+
+    fn primary_screen_height(&self) -> f64 {
+        let screens = NSScreen::screens(self.mtm);
+        if screens.is_empty() {
+            return 1080.0;
+        }
+        screens.objectAtIndex(0).frame().size.height
+    }
+}
+
+fn record_event(pending: &Arc<Mutex<PendingEvents>>, event: &NSEvent) {
+    let Ok(mut state) = pending.lock() else {
+        return;
+    };
+    match event.r#type() {
+        NSEventType::LeftMouseDown => state.just_pressed.left = true,
+        NSEventType::RightMouseDown => state.just_pressed.right = true,
+        NSEventType::OtherMouseDown => state.just_pressed.middle = true,
+        NSEventType::ScrollWheel => {
+            let dy = event.scrollingDeltaY() as f32;
+            if dy.is_finite() {
+                state.scroll_delta += dy;
+            }
+        }
+        _ => {}
+    }
+}
+
+impl InputSampler for MacInputSampler {
+    fn sample(&mut self) -> InputSnapshot {
+        let primary_height = self.primary_screen_height();
+        let loc = NSEvent::mouseLocation();
+        let cursor_pos = cocoa_point_to_logical(loc.x, loc.y, primary_height);
+
+        let pressed_mask = NSEvent::pressedMouseButtons();
+        let buttons = MouseButtons {
+            left: (pressed_mask & 1) != 0,
+            right: (pressed_mask & 2) != 0,
+            middle: (pressed_mask & 4) != 0,
+        };
+
+        let mut just_pressed = MouseButtons {
+            left: buttons.left && !self.prev_buttons.left,
+            right: buttons.right && !self.prev_buttons.right,
+            middle: buttons.middle && !self.prev_buttons.middle,
+        };
+        self.prev_buttons = buttons;
+
+        let mut scroll_delta = 0.0;
+        if let Ok(mut state) = self.pending.lock() {
+            just_pressed.left |= state.just_pressed.left;
+            just_pressed.right |= state.just_pressed.right;
+            just_pressed.middle |= state.just_pressed.middle;
+            scroll_delta = state.scroll_delta;
+            state.just_pressed = MouseButtons::default();
+            state.scroll_delta = 0.0;
+        }
+
+        InputSnapshot {
+            cursor_pos,
+            buttons,
+            just_pressed,
+            scroll_delta,
+        }
+    }
+
+    fn screen_at(&self, pos: Vec2) -> ScreenInfo {
+        let screens = NSScreen::screens(self.mtm);
+        if screens.is_empty() {
+            return ScreenInfo::default();
+        }
+        let primary_height = screens.objectAtIndex(0).frame().size.height;
+
+        let mut fallback = ScreenInfo::default();
+        let mut best_dist_sq = f32::INFINITY;
+
+        for idx in 0..screens.count() {
+            let screen = screens.objectAtIndex(idx);
+            let frame = screen.frame();
+            let scale = screen.backingScaleFactor() as f32;
+            let info = cocoa_screen_to_info(
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+                scale,
+                idx == 0,
+                primary_height,
+            );
+
+            let inside = pos.x >= info.origin.x
+                && pos.x <= info.origin.x + info.size.x
+                && pos.y >= info.origin.y
+                && pos.y <= info.origin.y + info.size.y;
+            if inside {
+                return info;
+            }
+
+            let cx = pos.x.clamp(info.origin.x, info.origin.x + info.size.x);
+            let cy = pos.y.clamp(info.origin.y, info.origin.y + info.size.y);
+            let dist_sq = (pos.x - cx).powi(2) + (pos.y - cy).powi(2);
+            if dist_sq < best_dist_sq {
+                best_dist_sq = dist_sq;
+                fallback = info;
+            }
+        }
+
+        fallback
+    }
+}
+
+impl Drop for MacInputSampler {
+    fn drop(&mut self) {
+        if let Some(mon) = self.global_monitor.take() {
+            unsafe { NSEvent::removeMonitor(&mon) };
+        }
+        if let Some(mon) = self.local_monitor.take() {
+            unsafe { NSEvent::removeMonitor(&mon) };
+        }
+    }
+}
