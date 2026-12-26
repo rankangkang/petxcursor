@@ -1,31 +1,43 @@
 use crate::i18n::Lang;
 use crate::ipc_client::SettingsIpcBridge;
-use crate::preview::PetPreviewState;
+use crate::preview::{render_coat_avatar_image, PetPreviewState};
+use crate::theme::palette;
+use crate::widgets::{
+    coat_avatar_button, compact_pill_button, draw_cat_logo_mark, ghost_circle_button,
+    hairline_section, paint_speaker_icon, pill_button, segmented_control, studio_slider,
+    studio_text_input, studio_toggle,
+};
 use crate::SoundAuditionCallback;
 use egui::{
-    Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions,
+    Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions, Ui,
     Vec2,
 };
 use petcursor_core::blacklist::{COMMON_CREATIVE_APPS, COMMON_GAME_APPS};
 use petcursor_core::config::{AppConfig, CursorMode, Language};
+use petcursor_core::cursor_morph::CursorKind;
 use petcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petcursor_core::state_machine::PetAction;
 use petcursor_pack::{
     builtin_pack, export_pack_template, format_pack_error, import_pack_to_dir,
     list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack, PackSummary,
-    BUILTIN_BLACK_CAT_ID,
+    BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petcursor_platform::{Autostart, PlatformAutostart};
+use petcursor_render::ProceduralCoat;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
+/// Compatibility alias kept for callers expecting the previous theme helper name.
+pub fn apply_modern_theme(ctx: &egui::Context) {
+    crate::theme::apply_studio_theme(ctx);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
-    Library,
-    Behavior,
-    AudioFocus,
-    System,
+enum StudioView {
+    Stage,
+    Settings,
+    Packs,
 }
 
 #[derive(Debug, Clone)]
@@ -34,37 +46,7 @@ enum FeedbackBanner {
     Error(Vec<String>),
 }
 
-/// Applies a crisp, modern light-studio theme with subtle elevation and high-contrast typography.
-pub fn apply_modern_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
-    visuals.window_fill = Color32::from_rgb(248, 250, 252);
-    visuals.panel_fill = Color32::from_rgb(248, 250, 252);
-    visuals.faint_bg_color = Color32::from_rgb(241, 245, 249);
-    visuals.extreme_bg_color = Color32::WHITE;
-    visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.noninteractive.bg_fill = Color32::WHITE;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(226, 232, 240));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(241, 245, 249);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(203, 213, 225));
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(226, 232, 240);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(148, 163, 184));
-    visuals.widgets.active.bg_fill = Color32::from_rgb(219, 234, 254);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5, Color32::from_rgb(37, 99, 235));
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
-    let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
-    style.visuals = visuals;
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.slider_width = 190.0;
-    ctx.set_style_of(egui::Theme::Light, style);
-    ctx.set_theme(egui::Theme::Light);
-}
-
-/// Main `eframe::App` powering the on-demand `--settings` configuration & preview window.
+/// Main `eframe::App` powering the warm minimalist `--settings` studio window.
 pub struct SettingsApp {
     config: AppConfig,
     config_path: Option<PathBuf>,
@@ -72,7 +54,7 @@ pub struct SettingsApp {
     packs: Vec<PackSummary>,
     active_pack: LoadedPetPack,
     icon_textures: HashMap<String, TextureHandle>,
-    active_tab: SettingsTab,
+    active_view: StudioView,
     preview: PetPreviewState,
     ipc: SettingsIpcBridge,
     on_test_sound: Option<SoundAuditionCallback>,
@@ -123,7 +105,7 @@ impl SettingsApp {
             packs,
             active_pack,
             icon_textures: HashMap::new(),
-            active_tab: SettingsTab::Library,
+            active_view: StudioView::Stage,
             preview: PetPreviewState::new(),
             ipc,
             on_test_sound,
@@ -141,12 +123,12 @@ impl SettingsApp {
 
     fn trigger_sound_audition(&mut self, action: PetAction) {
         let preview_dur = match action {
-            PetAction::PawLeft | PetAction::PawRight | PetAction::PawBoth => 0.45,
-            PetAction::Roll => 0.55,
-            PetAction::Meow => 0.9,
-            PetAction::Fall => 1.15,
-            PetAction::Purr => 1.25,
-            _ => 0.8,
+            PetAction::PawLeft | PetAction::PawRight | PetAction::PawBoth => 0.48,
+            PetAction::Roll => 0.64,
+            PetAction::Meow => 1.1,
+            PetAction::Fall => 3.2,
+            PetAction::Purr => 2.4,
+            _ => 0.85,
         };
         self.preview.trigger_simulated(action, preview_dur);
         if self.ipc.is_enabled() {
@@ -228,15 +210,17 @@ impl SettingsApp {
                 self.ipc.send(&SettingsToMain::ReloadPacks {
                     select: Some(pack_id),
                 });
+                self.active_view = StudioView::Packs;
                 self.feedback = Some(FeedbackBanner::Success(if lang.is_zh() {
-                    format!("已成功导入并切换宠物包：{display_name}")
+                    format!("已导入并启用：{display_name}")
                 } else {
-                    format!("Imported and activated pet pack: {display_name}")
+                    format!("Imported and active: {display_name}")
                 }));
             }
             Err(err) => {
                 warn!(source = %source.display(), error = %err, "pet pack import validation failed");
                 let lines = format_pack_error(&err, lang.is_zh());
+                self.active_view = StudioView::Packs;
                 self.feedback = Some(FeedbackBanner::Error(lines));
             }
         }
@@ -252,10 +236,7 @@ impl SettingsApp {
             };
 
         let picked = rfd::FileDialog::new()
-            .set_title(lang.t(
-                "选择导出创作者模板的目标目录",
-                "Choose Folder for Creator Template",
-            ))
+            .set_title(lang.t("选择导出模板目录", "Choose Template Folder"))
             .pick_folder();
         let Some(base_dir) = picked else {
             return;
@@ -266,12 +247,9 @@ impl SettingsApp {
             Ok(exported) => {
                 info!(dest = %exported.root_dir.display(), "exported creator template from settings");
                 self.feedback = Some(FeedbackBanner::Success(if lang.is_zh() {
-                    format!("已导出创作者模板至：{}", exported.root_dir.display())
+                    format!("已导出模板：{}", exported.root_dir.display())
                 } else {
-                    format!(
-                        "Exported creator template to: {}",
-                        exported.root_dir.display()
-                    )
+                    format!("Exported template to {}", exported.root_dir.display())
                 }));
             }
             Err(err) => {
@@ -325,830 +303,689 @@ impl SettingsApp {
         }
     }
 
-    fn ensure_icon_texture(
+    fn ensure_pack_avatar(
         &mut self,
         ctx: &egui::Context,
-        summary: &PackSummary,
+        pack_id: &str,
+        source_path: Option<&Path>,
     ) -> Option<egui::TextureId> {
-        if let Some(tex) = self.icon_textures.get(&summary.meta.id) {
+        if let Some(tex) = self.icon_textures.get(pack_id) {
             return Some(tex.id());
         }
-        let icon_frame = if summary.builtin {
-            builtin_pack(&summary.meta.id).and_then(|p| p.icon)
-        } else {
-            summary
-                .source_path
-                .as_deref()
-                .and_then(|p| load_pack(p).ok())
-                .and_then(|p| p.icon)
-        }?;
 
-        let color_img = ColorImage::from_rgba_premultiplied(
-            [icon_frame.width as usize, icon_frame.height as usize],
-            &icon_frame.premul_rgba,
-        );
+        let color_img = if let Some(coat) = ProceduralCoat::from_pack_id(pack_id) {
+            render_coat_avatar_image(coat, 128)?
+        } else {
+            let icon_frame = source_path
+                .and_then(|p| load_pack(p).ok())
+                .and_then(|p| p.icon)?;
+            ColorImage::from_rgba_premultiplied(
+                [icon_frame.width as usize, icon_frame.height as usize],
+                &icon_frame.premul_rgba,
+            )
+        };
+
         let handle = ctx.load_texture(
-            format!("pet_icon_{}", summary.meta.id),
+            format!("pet_avatar_{pack_id}"),
             color_img,
             TextureOptions::LINEAR,
         );
         let id = handle.id();
-        self.icon_textures.insert(summary.meta.id.clone(), handle);
+        self.icon_textures.insert(pack_id.to_string(), handle);
         Some(id)
     }
 
-    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+    fn render_header(&mut self, ui: &mut Ui) {
         let lang = self.lang();
+        let mut clicked_pack: Option<String> = None;
+
         ui.horizontal(|ui| {
+            ui.set_height(42.0);
+
+            // Left: Minimalist black cat emblem + PetCursor wordmark.
+            let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+            draw_cat_logo_mark(ui.painter(), logo_rect);
+            ui.add_space(4.0);
             ui.label(
                 RichText::new("PetCursor")
+                    .size(19.0)
                     .strong()
-                    .size(18.0)
-                    .color(Color32::from_rgb(30, 41, 59)),
-            );
-            ui.label(
-                RichText::new(lang.t("设置与实时预览", "Settings & Live Preview"))
-                    .size(13.5)
-                    .color(Color32::from_rgb(100, 116, 139)),
+                    .color(palette::INK),
             );
 
-            ui.add_space(10.0);
-            let (badge_text, badge_bg, badge_fg): (String, Color32, Color32) =
-                if self.resident_paused {
-                    (
-                        lang.t("已暂停", "Paused").to_string(),
-                        Color32::from_rgb(254, 243, 199),
-                        Color32::from_rgb(146, 64, 14),
-                    )
+            // Single restrained status pill only when paused or auto-paused.
+            if self.resident_paused || self.auto_paused_reason.is_some() {
+                ui.add_space(8.0);
+                let label = if self.resident_paused {
+                    lang.t("已暂停", "Paused").to_string()
                 } else if let Some(reason) = &self.auto_paused_reason {
-                    (
-                        if lang.is_zh() {
-                            format!("自动暂停 · {reason}")
-                        } else {
-                            format!("Auto-Paused · {reason}")
-                        },
-                        Color32::from_rgb(255, 237, 213),
-                        Color32::from_rgb(154, 52, 18),
-                    )
-                } else {
-                    match self.config.cursor_mode {
-                        CursorMode::Companion => (
-                            lang.t("伴随模式", "Companion").to_string(),
-                            Color32::from_rgb(220, 252, 231),
-                            Color32::from_rgb(22, 101, 52),
-                        ),
-                        CursorMode::Replace => (
-                            lang.t("光标替换模式", "Replace Mode").to_string(),
-                            Color32::from_rgb(219, 234, 254),
-                            Color32::from_rgb(30, 64, 175),
-                        ),
+                    if lang.is_zh() {
+                        format!("自动暂停 · {reason}")
+                    } else {
+                        format!("Paused · {reason}")
                     }
+                } else {
+                    String::new()
                 };
-            egui::Frame::NONE
-                .fill(badge_bg)
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::symmetric(10, 3))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(badge_text)
-                            .size(11.5)
-                            .strong()
-                            .color(badge_fg),
-                    );
-                });
-
-            if self.ipc.is_enabled() {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(238, 242, 255))
+                    .fill(palette::AMBER_SOFT)
                     .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(8, 3))
+                    .inner_margin(Margin::symmetric(10, 4))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(lang.t("实时热同步", "Live IPC"))
-                                .size(11.0)
-                                .color(Color32::from_rgb(67, 56, 202)),
-                        );
+                        ui.label(RichText::new(label).size(12.0).color(palette::INK));
                     });
             }
 
+            ui.add_space(20.0);
+
+            // Center: Warm pill segmented navigation (`Stage` | `Settings` | `Packs`).
+            segmented_control(
+                ui,
+                &mut self.active_view,
+                &[
+                    (StudioView::Stage, lang.t("舞台", "Stage")),
+                    (StudioView::Settings, lang.t("偏好", "Settings")),
+                    (StudioView::Packs, lang.t("宠物包", "Packs")),
+                ],
+                38.0,
+            );
+
+            // Right: Language toggle, circular coat avatars, circular sound mute button.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (pref, label) in [
-                    (Language::EnUs, "EN"),
-                    (Language::ZhCn, "中文"),
-                    (Language::Auto, lang.t("自动", "Auto")),
-                ] {
-                    if ui
-                        .selectable_label(self.config.language == pref, label)
-                        .clicked()
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Compact bilingual toggle pill.
+                let lang_pill_label = if lang.is_zh() { "EN" } else { "中文" };
+                if compact_pill_button(ui, lang_pill_label, false)
+                    .on_hover_text(lang.t("切换语言", "Switch language"))
+                    .clicked()
+                {
+                    self.config.language = if lang.is_zh() {
+                        Language::EnUs
+                    } else {
+                        Language::ZhCn
+                    };
+                    self.on_config_changed(true);
+                }
+
+                ui.add_space(4.0);
+
+                // Circular built-in coat avatars (ordered right-to-left so left-to-right reads Black, Orange, Tuxedo, Calico).
+                let coats: [(&str, &str, &str, Color32); 4] = [
+                    (
+                        BUILTIN_CALICO_CAT_ID,
+                        "三花猫",
+                        "Calico Cat",
+                        Color32::from_rgb(0xF7, 0xF1, 0xE5),
+                    ),
+                    (
+                        BUILTIN_TUXEDO_CAT_ID,
+                        "奶牛猫",
+                        "Tuxedo Cat",
+                        Color32::from_rgb(0x16, 0x19, 0x22),
+                    ),
+                    (
+                        BUILTIN_ORANGE_CAT_ID,
+                        "小橘猫",
+                        "Marmalade Cat",
+                        Color32::from_rgb(0xEE, 0x8E, 0x35),
+                    ),
+                    (BUILTIN_BLACK_CAT_ID, "小黑猫", "Midnight Cat", palette::INK),
+                ];
+
+                for (pack_id, zh, en, fallback) in coats {
+                    let active = self.config.active_pack_id == pack_id;
+                    let tex = self.ensure_pack_avatar(ui.ctx(), pack_id, None);
+                    if coat_avatar_button(ui, 38.0, tex, active, fallback, lang.t(zh, en)).clicked()
+                        && !active
                     {
-                        self.config.language = pref;
-                        self.on_config_changed(true);
+                        clicked_pack = Some(pack_id.to_string());
                     }
+                }
+
+                ui.add_space(2.0);
+
+                // Circular Sound Mute toggle matching `#sound` in the reference studio.
+                let muted = !self.config.sound_enabled;
+                if ghost_circle_button(ui, 38.0, |p, c, r, col| {
+                    paint_speaker_icon(p, c, r, col, muted);
+                })
+                .on_hover_text(if muted {
+                    lang.t("开启音效", "Unmute sound")
+                } else {
+                    lang.t("静音", "Mute sound")
+                })
+                .clicked()
+                {
+                    self.config.sound_enabled = !self.config.sound_enabled;
+                    self.on_config_changed(true);
                 }
             });
         });
-    }
-
-    fn render_tabs(&mut self, ui: &mut egui::Ui) {
-        let lang = self.lang();
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (SettingsTab::Library, lang.t("宠物库与导入", "Pet Library")),
-                (
-                    SettingsTab::Behavior,
-                    lang.t("模式与行为", "Mode & Behavior"),
-                ),
-                (
-                    SettingsTab::AudioFocus,
-                    lang.t("音效与防打扰", "Audio & Focus"),
-                ),
-                (
-                    SettingsTab::System,
-                    lang.t("系统与快捷键", "System & Hotkey"),
-                ),
-            ] {
-                let selected = self.active_tab == tab;
-                let text = RichText::new(label).size(13.5).strong();
-                if ui.selectable_label(selected, text).clicked() {
-                    self.active_tab = tab;
-                }
-            }
-        });
-        ui.separator();
-    }
-
-    fn render_library_tab(&mut self, ui: &mut egui::Ui) {
-        let lang = self.lang();
-
-        // Action toolbar: Import folder, Import archive, Export template, Refresh.
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(lang.t("导入宠物目录...", "Import Folder..."))
-                .clicked()
-            {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title(lang.t("选择包含 pack.toml 的宠物包目录", "Select PetPack Folder"))
-                    .pick_folder()
-                {
-                    self.handle_import_path(&dir);
-                }
-            }
-
-            if ui
-                .button(lang.t("导入 .petpack / .zip...", "Import .petpack / .zip..."))
-                .clicked()
-            {
-                if let Some(file) = rfd::FileDialog::new()
-                    .set_title(lang.t("选择宠物包压缩文件", "Select PetPack Archive"))
-                    .add_filter("PetPack", &["petpack", "zip"])
-                    .pick_file()
-                {
-                    self.handle_import_path(&file);
-                }
-            }
-
-            if ui
-                .button(lang.t("导出创作者模板...", "Export Template..."))
-                .clicked()
-            {
-                self.handle_export_template();
-            }
-
-            if ui.button(lang.t("刷新", "Refresh")).clicked() {
-                self.refresh_pack_list();
-            }
-        });
-
-        ui.label(
-            RichText::new(lang.t(
-                "提示：也可以直接将宠物包目录或 .petpack/.zip 文件拖放到窗口中导入并实时校验。",
-                "Tip: Drag & drop a PetPack folder or .petpack/.zip archive onto this window to validate and import.",
-            ))
-            .size(11.5)
-            .color(Color32::from_rgb(100, 116, 139)),
-        );
-
-        // Feedback banner (validation errors or import/export confirmation).
-        let mut clear_banner = false;
-        if let Some(banner) = &self.feedback {
-            ui.add_space(4.0);
-            match banner {
-                FeedbackBanner::Success(msg) => {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(236, 253, 245))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(110, 231, 183)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(msg)
-                                        .color(Color32::from_rgb(6, 95, 70))
-                                        .size(12.5),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("×").clicked() {
-                                            clear_banner = true;
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                }
-                FeedbackBanner::Error(lines) => {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(254, 242, 242))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(252, 165, 165)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        lang.t("宠物包校验未通过", "Pack Validation Failed"),
-                                    )
-                                    .strong()
-                                    .color(Color32::from_rgb(153, 27, 27)),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("×").clicked() {
-                                            clear_banner = true;
-                                        }
-                                    },
-                                );
-                            });
-                            for line in lines {
-                                ui.label(
-                                    RichText::new(format!("• {line}"))
-                                        .color(Color32::from_rgb(185, 28, 28))
-                                        .size(12.0),
-                                );
-                            }
-                        });
-                }
-            }
-        }
-        if clear_banner {
-            self.feedback = None;
-        }
-
-        ui.add_space(6.0);
-
-        // Pet cards grid (built-in cats + custom imported packs) with pixel-aligned 2-column rows.
-        let summaries = self.packs.clone();
-        let active_id = self.config.active_pack_id.clone();
-        let mut clicked_pack: Option<String> = None;
-
-        let card_outer_w = ((ui.available_width() - 10.0) * 0.5).clamp(210.0, 330.0);
-        for row_pair in summaries.chunks(2) {
-            ui.horizontal_top(|ui| {
-                for summary in row_pair {
-                    let is_active = summary.meta.id == active_id;
-                    let icon_id = self.ensure_icon_texture(ui.ctx(), summary);
-                    let border = if is_active {
-                        Stroke::new(2.0, Color32::from_rgb(37, 99, 235))
-                    } else {
-                        Stroke::new(1.0, Color32::from_rgb(226, 232, 240))
-                    };
-                    let fill = if is_active {
-                        Color32::from_rgb(239, 246, 255)
-                    } else {
-                        Color32::WHITE
-                    };
-
-                    let card_resp = egui::Frame::NONE
-                        .fill(fill)
-                        .stroke(border)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(card_outer_w - 22.0);
-                            ui.set_min_height(64.0);
-                            ui.horizontal(|ui| {
-                                if let Some(tex_id) = icon_id {
-                                    ui.add(
-                                        egui::Image::new(egui::load::SizedTexture::new(
-                                            tex_id,
-                                            Vec2::splat(54.0),
-                                        ))
-                                        .corner_radius(CornerRadius::same(8)),
-                                    );
-                                } else {
-                                    let (r, _) = ui.allocate_exact_size(
-                                        Vec2::splat(54.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        r,
-                                        CornerRadius::same(8),
-                                        Color32::from_rgb(226, 232, 240),
-                                    );
-                                }
-
-                                ui.vertical(|ui| {
-                                    let name = pack_display_name(summary, lang);
-                                    ui.label(RichText::new(name).strong().size(13.5));
-
-                                    let tag = if summary.builtin {
-                                        lang.t("内置宠物", "Built-in")
-                                    } else {
-                                        lang.t("自定义包", "Custom Pack")
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{tag} · {} {}",
-                                            summary.animation_count,
-                                            lang.t("动作", "clips")
-                                        ))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(100, 116, 139)),
-                                    );
-
-                                    ui.horizontal(|ui| {
-                                        if is_active {
-                                            ui.label(
-                                                RichText::new(lang.t("● 当前使用", "● Active"))
-                                                    .strong()
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(37, 99, 235)),
-                                            );
-                                        } else if ui
-                                            .small_button(lang.t("切换使用", "Use Pet"))
-                                            .clicked()
-                                        {
-                                            clicked_pack = Some(summary.meta.id.clone());
-                                        }
-                                    });
-                                });
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-
-                    if card_resp.clicked() && !is_active {
-                        clicked_pack = Some(summary.meta.id.clone());
-                    }
-                }
-            });
-            ui.add_space(2.0);
-        }
 
         if let Some(pack_id) = clicked_pack {
             self.select_pack(&pack_id);
         }
     }
 
-    fn render_behavior_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_stage_view(&mut self, ui: &mut Ui) {
         let lang = self.lang();
-        let mut changed_slider = false;
-        let mut changed_immediate = false;
-
-        // 1. Cursor mode selector cards.
-        section_card(
-            ui,
-            lang.t("光标交互模式", "Cursor Interaction Mode"),
-            |ui| {
-                ui.columns(2, |cols| {
-                let comp_selected = self.config.cursor_mode == CursorMode::Companion;
-                let comp_frame = egui::Frame::NONE
-                    .fill(if comp_selected {
-                        Color32::from_rgb(239, 246, 255)
-                    } else {
-                        Color32::from_rgb(248, 250, 252)
-                    })
-                    .stroke(if comp_selected {
-                        Stroke::new(2.0, Color32::from_rgb(37, 99, 235))
-                    } else {
-                        Stroke::new(1.0, Color32::from_rgb(203, 213, 225))
-                    })
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10));
-                let r1 = comp_frame
-                    .show(&mut cols[0], |ui| {
-                        ui.radio_value(
-                            &mut self.config.cursor_mode,
-                            CursorMode::Companion,
-                            RichText::new(lang.t("伴随模式（推荐）", "Companion Mode (Default)"))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(lang.t(
-                                "保留原生系统光标，小猫在指针旁灵敏伴随与拍爪互动，零侵入。",
-                                "Keeps native OS cursor visible while your pet follows alongside.",
-                            ))
-                            .size(11.5)
-                            .color(Color32::from_rgb(71, 85, 105)),
-                        );
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if r1.clicked() && self.config.cursor_mode != CursorMode::Companion {
-                    self.config.cursor_mode = CursorMode::Companion;
-                    changed_immediate = true;
-                }
-
-                let rep_selected = self.config.cursor_mode == CursorMode::Replace;
-                let rep_frame = egui::Frame::NONE
-                    .fill(if rep_selected {
-                        Color32::from_rgb(239, 246, 255)
-                    } else {
-                        Color32::from_rgb(248, 250, 252)
-                    })
-                    .stroke(if rep_selected {
-                        Stroke::new(2.0, Color32::from_rgb(37, 99, 235))
-                    } else {
-                        Stroke::new(1.0, Color32::from_rgb(203, 213, 225))
-                    })
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10));
-                let r2 = rep_frame
-                    .show(&mut cols[1], |ui| {
-                        ui.radio_value(
-                            &mut self.config.cursor_mode,
-                            CursorMode::Replace,
-                            RichText::new(lang.t("隐藏系统光标替换模式", "Replace System Cursor"))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(lang.t(
-                                "隐藏系统指针，使用平滑热点圆点与形态变形，具备休眠/异常自动恢复保护。",
-                                "Hides native cursor with smooth hotspot morphing & auto-recovery.",
-                            ))
-                            .size(11.5)
-                            .color(Color32::from_rgb(71, 85, 105)),
-                        );
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if r2.clicked() && self.config.cursor_mode != CursorMode::Replace {
-                    self.config.cursor_mode = CursorMode::Replace;
-                    changed_immediate = true;
-                }
-
-                if (comp_selected != (self.config.cursor_mode == CursorMode::Companion))
-                    || (rep_selected != (self.config.cursor_mode == CursorMode::Replace))
-                {
-                    changed_immediate = true;
-                }
-            });
-            },
-        );
-
-        ui.add_space(8.0);
-
-        // 2. Size, distance & offset sliders.
-        section_card(
-            ui,
-            lang.t("尺寸、跟随距离与偏移", "Size, Distance & Offset"),
-            |ui| {
-                egui::Grid::new("behavior_sliders_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(lang.t("宠物尺寸缩放", "Pet Size Scale"));
-                        let resp = ui.add(
-                            egui::Slider::new(&mut self.config.scale, 0.4..=3.0)
-                                .step_by(0.05)
-                                .suffix("x"),
-                        );
-                        if resp.changed() {
-                            changed_slider = true;
-                        }
-                        if resp.drag_stopped() {
-                            changed_immediate = true;
-                        }
-                        ui.end_row();
-
-                        ui.label(lang.t("跟随停靠距离", "Follow Distance"));
-                        let resp = ui.add(
-                            egui::Slider::new(&mut self.config.follow_distance, 0.3..=3.0)
-                                .step_by(0.05)
-                                .suffix("x"),
-                        );
-                        if resp.changed() {
-                            changed_slider = true;
-                        }
-                        if resp.drag_stopped() {
-                            changed_immediate = true;
-                        }
-                        ui.end_row();
-
-                        ui.label(lang.t("水平偏移 X", "Offset X"));
-                        let resp = ui.add(
-                            egui::Slider::new(&mut self.config.offset[0], -256.0..=256.0)
-                                .step_by(1.0)
-                                .suffix(" px"),
-                        );
-                        if resp.changed() {
-                            changed_slider = true;
-                        }
-                        if resp.drag_stopped() {
-                            changed_immediate = true;
-                        }
-                        ui.end_row();
-
-                        ui.label(lang.t("垂直偏移 Y", "Offset Y"));
-                        let resp = ui.add(
-                            egui::Slider::new(&mut self.config.offset[1], -256.0..=256.0)
-                                .step_by(1.0)
-                                .suffix(" px"),
-                        );
-                        if resp.changed() {
-                            changed_slider = true;
-                        }
-                        if resp.drag_stopped() {
-                            changed_immediate = true;
-                        }
-                        ui.end_row();
-
-                        ui.label(lang.t("移动速度与灵敏度", "Follow Speed & Sensitivity"));
-                        let resp = ui.add(
-                            egui::Slider::new(&mut self.config.follow_speed, 0.25..=3.0)
-                                .step_by(0.05)
-                                .suffix("x"),
-                        );
-                        if resp.changed() {
-                            changed_slider = true;
-                        }
-                        if resp.drag_stopped() {
-                            changed_immediate = true;
-                        }
-                        ui.end_row();
-                    });
-
-                ui.add_space(4.0);
-                if ui
-                    .small_button(lang.t("重置尺寸与偏移", "Reset Scale & Offset"))
-                    .clicked()
-                {
-                    self.config.scale = 1.0;
-                    self.config.follow_distance = 1.0;
-                    self.config.offset = [0.0, 0.0];
-                    self.config.follow_speed = 1.0;
-                    changed_immediate = true;
-                }
-            },
-        );
-
-        ui.add_space(8.0);
-
-        // 3. Visual effects & performance switches.
-        section_card(
-            ui,
-            lang.t("视觉效果与节能", "Visuals & Power"),
-            |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.config.shadow_enabled,
-                        lang.t("显示宠物落地柔和阴影", "Show soft ground shadow"),
-                    )
-                    .changed()
-                {
-                    changed_immediate = true;
-                }
-                if ui
-                    .checkbox(
-                        &mut self.config.effects_enabled,
-                        lang.t(
-                            "显示交互特效（拍爪冲击线、睡眠 Zzz、呼噜爱心、晕星）",
-                            "Show overlay effects (paw impact, Zzz, purr hearts, dizzy stars)",
-                        ),
-                    )
-                    .changed()
-                {
-                    changed_immediate = true;
-                }
-                if ui
-                    .checkbox(
-                        &mut self.config.low_power_idle,
-                        lang.t(
-                            "静置自动降频节能（待机/坐下/睡眠时降低刷新率）",
-                            "Low-power idle throttling (reduce refresh rate while resting)",
-                        ),
-                    )
-                    .changed()
-                {
-                    changed_immediate = true;
-                }
-            },
-        );
-
-        if changed_immediate {
-            self.on_config_changed(true);
-        } else if changed_slider {
-            self.on_config_changed(false);
+        let emitted = self.preview.ui(ui, &self.active_pack, &self.config, lang);
+        if let Some(action) = emitted {
+            self.ipc.send(&SettingsToMain::PreviewAction { action });
         }
     }
 
-    fn render_audio_focus_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_settings_view(&mut self, ui: &mut Ui) {
         let lang = self.lang();
         let mut changed_slider = false;
         let mut changed_immediate = false;
         let mut audition_action: Option<PetAction> = None;
 
-        // 1. On-demand sound effects & volume control + audition buttons.
-        section_card(
-            ui,
-            lang.t("按需交互音效与试听", "On-Demand Interaction Audio"),
-            |ui| {
-                if ui
-                .checkbox(
-                    &mut self.config.sound_enabled,
-                    lang.t(
-                        "启用交互音效（优先使用宠物包音效，缺省使用内置柔和合成音）",
-                        "Enable interaction sounds (uses pack audio when provided, otherwise soft built-in synth)",
-                    ),
-                )
-                .changed()
-            {
-                changed_immediate = true;
-            }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let max_w = 700.0_f32.min(ui.available_width());
+                let pad_x = ((ui.available_width() - max_w) * 0.5).max(0.0);
 
-                ui.label(
-                RichText::new(lang.t(
-                    "空闲 5 秒后自动释放音频输出流与音频线程，待机时零音频设备占用。",
-                    "Audio output stream and worker thread auto-release after 5s idle (zero idle audio footprint).",
-                ))
-                .size(11.5)
-                .color(Color32::from_rgb(100, 116, 139)),
-            );
-
-                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(lang.t("音量", "Volume"));
-                    let mut vol_pct = (self.config.sound_volume * 100.0).round();
-                    let resp = ui.add(
-                        egui::Slider::new(&mut vol_pct, 0.0..=100.0)
-                            .step_by(1.0)
-                            .suffix("%"),
-                    );
-                    if resp.changed() {
-                        self.config.sound_volume = (vol_pct / 100.0).clamp(0.0, 1.0);
-                        changed_slider = true;
-                    }
-                    if resp.drag_stopped() {
-                        changed_immediate = true;
-                    }
-                });
+                    ui.add_space(pad_x);
+                    ui.vertical(|ui| {
+                        ui.set_width(max_w);
 
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(lang.t("点击试听各项交互音效：", "Audition interaction sounds:"))
-                        .size(12.0)
-                        .color(Color32::from_rgb(71, 85, 105)),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (action, zh_label, en_label) in [
-                        (PetAction::PawLeft, "拍爪 Pat", "Pat"),
-                        (PetAction::Purr, "呼噜 Purr", "Purr"),
-                        (PetAction::Meow, "喵叫 Meow", "Meow"),
-                        (PetAction::Roll, "翻滚 Roll", "Roll"),
-                        (PetAction::Fall, "摔倒 Fall", "Fall"),
-                    ] {
-                        if ui.button(lang.t(zh_label, en_label)).clicked() {
-                            audition_action = Some(action);
-                        }
-                    }
-                });
-            },
-        );
+                        // 1. Cursor Mode & Hotspot Cue
+                        hairline_section(
+                            ui,
+                            true,
+                            lang.t("光标模式", "Cursor"),
+                            Some(match self.config.cursor_mode {
+                                CursorMode::Companion => lang.t(
+                                    "保留系统光标，小猫在指针旁跟随互动",
+                                    "Keeps native cursor while your pet follows alongside",
+                                ),
+                                CursorMode::Replace => lang.t(
+                                    "隐藏系统光标，使用柔和热点圆点与自动恢复保护",
+                                    "Replaces native cursor with a soft hotspot cue",
+                                ),
+                            }),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    if segmented_control(
+                                        ui,
+                                        &mut self.config.cursor_mode,
+                                        &[
+                                            (CursorMode::Companion, lang.t("伴随模式", "Companion")),
+                                            (CursorMode::Replace, lang.t("替换光标", "Replace cursor")),
+                                        ],
+                                        36.0,
+                                    ) {
+                                        changed_immediate = true;
+                                    }
 
-        ui.add_space(8.0);
-
-        // 2. Fullscreen & Application Blacklist auto-pause rules.
-        section_card(
-            ui,
-            lang.t(
-                "应用黑名单与全屏独占自动暂停",
-                "App Blacklist & Fullscreen Auto-Pause",
-            ),
-            |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.config.pause_on_fullscreen,
-                        lang.t(
-                            "检测到全屏独占应用时自动暂停（隐藏宠物并立即还原原生系统光标）",
-                            "Auto-pause for fullscreen apps (hides overlay & restores native system cursor)",
-                        ),
-                    )
-                    .changed()
-                {
-                    changed_immediate = true;
-                }
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(lang.t(
-                        "黑名单支持大小写不敏感匹配：macOS Bundle ID（如 com.apple.TextEdit）、应用名称（如 TextEdit / Blender）或可执行文件名（如 blender.exe）。命中后立即隐藏悬浮层并恢复系统光标，切离后自动恢复。",
-                        "Case-insensitive match on macOS Bundle ID (e.g. com.apple.TextEdit), app name (TextEdit / Blender), or executable (blender.exe). Immediately hides overlay & restores native cursor while focused.",
-                    ))
-                    .size(11.5)
-                    .color(Color32::from_rgb(100, 116, 139)),
-                );
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.blacklist_draft)
-                            .desired_width(240.0)
-                            .hint_text(lang.t(
-                                "输入应用名 / Bundle ID / exe...",
-                                "App name / Bundle ID / exe...",
-                            )),
-                    );
-                    let enter_pressed =
-                        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let add_clicked = ui
-                        .add_enabled(
-                            !self.blacklist_draft.trim().is_empty(),
-                            egui::Button::new(lang.t("添加到黑名单", "Add to Blacklist")),
-                        )
-                        .clicked();
-                    if (add_clicked || enter_pressed) && !self.blacklist_draft.trim().is_empty() {
-                        let entry = self.blacklist_draft.trim().to_string();
-                        if self.add_blacklist_entries(&[entry.as_str()]) {
-                            changed_immediate = true;
-                        }
-                        self.blacklist_draft.clear();
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .small_button(
-                            lang.t("+ 将常见创作软件加入黑名单", "+ Add Common Creative Apps"),
-                        )
-                        .clicked()
-                        && self.add_blacklist_entries(COMMON_CREATIVE_APPS)
-                    {
-                        changed_immediate = true;
-                    }
-                    if ui
-                        .small_button(lang.t("+ 将常见游戏加入黑名单", "+ Add Common Games"))
-                        .clicked()
-                        && self.add_blacklist_entries(COMMON_GAME_APPS)
-                    {
-                        changed_immediate = true;
-                    }
-                    if !self.config.blacklist_apps.is_empty()
-                        && ui.small_button(lang.t("清空黑名单", "Clear All")).clicked()
-                    {
-                        self.config.blacklist_apps.clear();
-                        changed_immediate = true;
-                    }
-                });
-
-                ui.add_space(6.0);
-                if self.config.blacklist_apps.is_empty() {
-                    ui.label(
-                        RichText::new(lang.t(
-                            "当前黑名单为空。你可以手动添加应用（例如 TextEdit），或点击上方按钮一键添加常见游戏与创作软件。",
-                            "Blacklist is empty. Add an app above (e.g. TextEdit) or use a preset button for common games & creative tools.",
-                        ))
-                        .italics()
-                        .size(11.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
-                    );
-                } else {
-                    let mut remove_idx: Option<usize> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, item) in self.config.blacklist_apps.iter().enumerate() {
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgb(241, 245, 249))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(203, 213, 225)))
-                                .corner_radius(CornerRadius::same(14))
-                                .inner_margin(Margin::symmetric(10, 4))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                    if self.config.cursor_mode == CursorMode::Replace {
+                                        ui.add_space(16.0);
                                         ui.label(
-                                            RichText::new(item)
-                                                .size(12.0)
-                                                .color(Color32::from_rgb(30, 41, 59)),
+                                            RichText::new(lang.t("热点形态", "Hotspot"))
+                                                .size(13.0)
+                                                .color(palette::INK_MUTED),
                                         );
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text(lang.t("移出黑名单", "Remove"))
+                                        for (kind, zh, en) in [
+                                            (CursorKind::Arrow, "圆点", "Dot"),
+                                            (CursorKind::IBeam, "输入", "I-Beam"),
+                                            (CursorKind::PointingHand, "手形", "Hand"),
+                                        ] {
+                                            if compact_pill_button(
+                                                ui,
+                                                lang.t(zh, en),
+                                                self.preview.cursor_kind == kind,
+                                            )
                                             .clicked()
+                                            {
+                                                self.preview.cursor_kind = kind;
+                                            }
+                                        }
+                                    }
+                                });
+                            },
+                        );
+
+                        // 2. Scale, Distance, Speed & Offset
+                        hairline_section(
+                            ui,
+                            false,
+                            lang.t("尺寸与跟随", "Size & motion"),
+                            None,
+                            |ui| {
+                                let slider_w = (max_w - 240.0).clamp(180.0, 380.0);
+
+                                if slider_row(
+                                    ui,
+                                    lang.t("宠物尺寸", "Scale"),
+                                    &mut self.config.scale,
+                                    0.4..=3.0,
+                                    0.05,
+                                    slider_w,
+                                    |v| format!("{v:.2}x"),
+                                    &mut changed_slider,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                if slider_row(
+                                    ui,
+                                    lang.t("跟随距离", "Follow distance"),
+                                    &mut self.config.follow_distance,
+                                    0.3..=3.0,
+                                    0.05,
+                                    slider_w,
+                                    |v| format!("{v:.2}x"),
+                                    &mut changed_slider,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                if slider_row(
+                                    ui,
+                                    lang.t("移动速度", "Follow speed"),
+                                    &mut self.config.follow_speed,
+                                    0.25..=3.0,
+                                    0.05,
+                                    slider_w,
+                                    |v| format!("{v:.2}x"),
+                                    &mut changed_slider,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                if slider_row(
+                                    ui,
+                                    lang.t("水平偏移 X", "Offset X"),
+                                    &mut self.config.offset[0],
+                                    -256.0..=256.0,
+                                    1.0,
+                                    slider_w,
+                                    |v| format!("{v:.0} px"),
+                                    &mut changed_slider,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                if slider_row(
+                                    ui,
+                                    lang.t("垂直偏移 Y", "Offset Y"),
+                                    &mut self.config.offset[1],
+                                    -256.0..=256.0,
+                                    1.0,
+                                    slider_w,
+                                    |v| format!("{v:.0} px"),
+                                    &mut changed_slider,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                ui.add_space(6.0);
+                                if compact_pill_button(
+                                    ui,
+                                    lang.t("重置尺寸与偏移", "Reset size & offset"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.config.scale = 1.0;
+                                    self.config.follow_distance = 1.0;
+                                    self.config.follow_speed = 1.0;
+                                    self.config.offset = [0.0, 0.0];
+                                    changed_immediate = true;
+                                }
+                            },
+                        );
+
+                        // 3. Visuals & Audio
+                        hairline_section(
+                            ui,
+                            false,
+                            lang.t("视觉与音效", "Visuals & sound"),
+                            None,
+                            |ui| {
+                                if toggle_row(
+                                    ui,
+                                    lang.t("地面阴影", "Ground shadow"),
+                                    &mut self.config.shadow_enabled,
+                                ) {
+                                    changed_immediate = true;
+                                }
+                                if toggle_row(
+                                    ui,
+                                    lang.t("交互特效", "Interaction effects"),
+                                    &mut self.config.effects_enabled,
+                                ) {
+                                    changed_immediate = true;
+                                }
+                                if toggle_row(
+                                    ui,
+                                    lang.t("静置节能", "Low-power idle"),
+                                    &mut self.config.low_power_idle,
+                                ) {
+                                    changed_immediate = true;
+                                }
+                                if toggle_row(
+                                    ui,
+                                    lang.t("交互音效", "Sound effects"),
+                                    &mut self.config.sound_enabled,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                ui.add_space(6.0);
+                                let slider_w = (max_w - 240.0).clamp(180.0, 380.0);
+                                let mut vol_pct = (self.config.sound_volume * 100.0).round();
+                                if slider_row_accent(
+                                    ui,
+                                    lang.t("音量", "Volume"),
+                                    &mut vol_pct,
+                                    0.0..=100.0,
+                                    1.0,
+                                    slider_w,
+                                    |v| format!("{v:.0}%"),
+                                    true,
+                                    &mut changed_slider,
+                                ) {
+                                    self.config.sound_volume = (vol_pct / 100.0).clamp(0.0, 1.0);
+                                    changed_immediate = true;
+                                } else if changed_slider {
+                                    self.config.sound_volume = (vol_pct / 100.0).clamp(0.0, 1.0);
+                                }
+
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                    ui.label(
+                                        RichText::new(lang.t("试听", "Audition"))
+                                            .size(13.0)
+                                            .color(palette::INK_MUTED),
+                                    );
+                                    ui.add_space(4.0);
+                                    for (action, zh, en) in [
+                                        (PetAction::PawLeft, "拍爪", "Pat"),
+                                        (PetAction::Purr, "呼噜", "Purr"),
+                                        (PetAction::Meow, "喵叫", "Meow"),
+                                        (PetAction::Roll, "翻滚", "Roll"),
+                                        (PetAction::Fall, "摔倒", "Fall"),
+                                    ] {
+                                        if compact_pill_button(ui, lang.t(zh, en), false).clicked()
                                         {
-                                            remove_idx = Some(idx);
+                                            audition_action = Some(action);
+                                        }
+                                    }
+                                });
+                            },
+                        );
+
+                        // 4. Focus & App Blacklist
+                        hairline_section(
+                            ui,
+                            false,
+                            lang.t("专注与黑名单", "Focus & blacklist"),
+                            Some(lang.t(
+                                "匹配应用名、Bundle ID 或 exe",
+                                "Matches app name, Bundle ID, or exe",
+                            )),
+                            |ui| {
+                                if toggle_row(
+                                    ui,
+                                    lang.t("全屏应用自动暂停", "Pause in fullscreen apps"),
+                                    &mut self.config.pause_on_fullscreen,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    let edit = studio_text_input(
+                                        ui,
+                                        &mut self.blacklist_draft,
+                                        lang.t("输入应用名，如 Blender", "App name, e.g. Blender"),
+                                        240.0,
+                                    );
+                                    let enter = edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let add_btn = pill_button(
+                                        ui,
+                                        lang.t("添加", "Add"),
+                                        !self.blacklist_draft.trim().is_empty(),
+                                    );
+                                    if (add_btn.clicked() || enter)
+                                        && !self.blacklist_draft.trim().is_empty()
+                                    {
+                                        let entry = self.blacklist_draft.trim().to_string();
+                                        if self.add_blacklist_entries(&[entry.as_str()]) {
+                                            changed_immediate = true;
+                                        }
+                                        self.blacklist_draft.clear();
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                    if compact_pill_button(
+                                        ui,
+                                        lang.t("+ 常见创作软件", "+ Creative apps"),
+                                        false,
+                                    )
+                                    .clicked()
+                                        && self.add_blacklist_entries(COMMON_CREATIVE_APPS)
+                                    {
+                                        changed_immediate = true;
+                                    }
+                                    if compact_pill_button(
+                                        ui,
+                                        lang.t("+ 常见游戏", "+ Common games"),
+                                        false,
+                                    )
+                                    .clicked()
+                                        && self.add_blacklist_entries(COMMON_GAME_APPS)
+                                    {
+                                        changed_immediate = true;
+                                    }
+                                    if !self.config.blacklist_apps.is_empty()
+                                        && compact_pill_button(
+                                            ui,
+                                            lang.t("清空", "Clear"),
+                                            false,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.config.blacklist_apps.clear();
+                                        changed_immediate = true;
+                                    }
+                                });
+
+                                if !self.config.blacklist_apps.is_empty() {
+                                    ui.add_space(10.0);
+                                    let mut remove_idx: Option<usize> = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        for (idx, item) in
+                                            self.config.blacklist_apps.iter().enumerate()
+                                        {
+                                            let label = format!("{item}  ×");
+                                            if compact_pill_button(ui, &label, false)
+                                                .on_hover_text(lang.t("移除", "Remove"))
+                                                .clicked()
+                                            {
+                                                remove_idx = Some(idx);
+                                            }
                                         }
                                     });
+                                    if let Some(idx) = remove_idx {
+                                        self.config.blacklist_apps.remove(idx);
+                                        changed_immediate = true;
+                                    }
+                                }
+                            },
+                        );
+
+                        // 5. System & Hotkey
+                        hairline_section(
+                            ui,
+                            false,
+                            lang.t("系统与快捷键", "System"),
+                            None,
+                            |ui| {
+                                // Global pause hotkey row.
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(lang.t("暂停快捷键", "Pause shortcut"))
+                                            .size(14.0)
+                                            .color(palette::INK),
+                                    );
+                                    ui.add_space(8.0);
+                                    let edit = studio_text_input(
+                                        ui,
+                                        &mut self.hotkey_draft,
+                                        default_os_hotkey(),
+                                        180.0,
+                                    );
+                                    if edit.changed() {
+                                        self.hotkey_valid =
+                                            is_valid_hotkey_spec(&self.hotkey_draft);
+                                    }
+                                    let can_apply =
+                                        self.hotkey_valid && !self.hotkey_draft.trim().is_empty();
+                                    let changed_draft = self.hotkey_draft.trim()
+                                        != display_hotkey_for_os(&self.config.pause_hotkey);
+                                    if compact_pill_button(
+                                        ui,
+                                        lang.t("应用", "Apply"),
+                                        can_apply && changed_draft,
+                                    )
+                                    .clicked()
+                                        && can_apply
+                                    {
+                                        self.config.pause_hotkey =
+                                            self.hotkey_draft.trim().to_string();
+                                        changed_immediate = true;
+                                    }
+                                    if compact_pill_button(ui, lang.t("默认", "Default"), false)
+                                        .clicked()
+                                    {
+                                        self.config.pause_hotkey = default_os_hotkey().to_string();
+                                        self.hotkey_draft = self.config.pause_hotkey.clone();
+                                        self.hotkey_valid = true;
+                                        changed_immediate = true;
+                                    }
                                 });
-                        }
+                                if !self.hotkey_valid {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(lang.t(
+                                            "格式示例：Cmd+Option+Ctrl+P 或 Ctrl+Alt+Shift+P",
+                                            "Example: Cmd+Option+Ctrl+P or Ctrl+Alt+Shift+P",
+                                        ))
+                                        .size(12.0)
+                                        .color(palette::ERROR_FG),
+                                    );
+                                }
+
+                                ui.add_space(10.0);
+
+                                // Autostart toggle.
+                                let mut autostart_val = self.config.autostart;
+                                if toggle_row(
+                                    ui,
+                                    lang.t("开机自动启动", "Launch at login"),
+                                    &mut autostart_val,
+                                ) {
+                                    if let Some(ctrl) = &mut self.autostart {
+                                        match ctrl.set_enabled(autostart_val) {
+                                            Ok(()) => {
+                                                self.config.autostart = autostart_val;
+                                                self.autostart_status_note = Some(
+                                                    if autostart_val {
+                                                        lang.t("已开启开机自启", "Enabled at login")
+                                                    } else {
+                                                        lang.t("已关闭开机自启", "Disabled at login")
+                                                    }
+                                                    .to_string(),
+                                                );
+                                                changed_immediate = true;
+                                            }
+                                            Err(err) => {
+                                                warn!(error = %err, "failed to toggle platform autostart");
+                                                self.autostart_status_note = Some(if lang.is_zh() {
+                                                    format!("设置失败：{err}")
+                                                } else {
+                                                    format!("Failed: {err}")
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        self.config.autostart = autostart_val;
+                                        changed_immediate = true;
+                                    }
+                                }
+                                if let Some(note) = &self.autostart_status_note {
+                                    ui.label(
+                                        RichText::new(note)
+                                            .size(12.0)
+                                            .color(palette::INK_MUTED),
+                                    );
+                                }
+
+                                ui.add_space(10.0);
+
+                                // Language segmented switch.
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(lang.t("界面语言", "Language"))
+                                            .size(14.0)
+                                            .color(palette::INK),
+                                    );
+                                    ui.add_space(12.0);
+                                    if segmented_control(
+                                        ui,
+                                        &mut self.config.language,
+                                        &[
+                                            (Language::Auto, lang.t("自动", "Auto")),
+                                            (Language::ZhCn, "中文"),
+                                            (Language::EnUs, "EN"),
+                                        ],
+                                        34.0,
+                                    ) {
+                                        changed_immediate = true;
+                                    }
+                                });
+
+                                ui.add_space(14.0);
+                                if compact_pill_button(
+                                    ui,
+                                    lang.t("恢复全部默认设置", "Restore defaults"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    let keep_autostart = self.config.autostart;
+                                    self.config = AppConfig {
+                                        autostart: keep_autostart,
+                                        ..Default::default()
+                                    };
+                                    self.hotkey_draft =
+                                        display_hotkey_for_os(&self.config.pause_hotkey);
+                                    self.hotkey_valid = true;
+                                    self.active_pack = load_pack_for_preview(
+                                        &self.config.active_pack_id,
+                                        self.packs_dir.as_deref(),
+                                    );
+                                    changed_immediate = true;
+                                }
+
+                                ui.add_space(28.0);
+                            },
+                        );
                     });
-                    if let Some(idx) = remove_idx {
-                        self.config.blacklist_apps.remove(idx);
-                        changed_immediate = true;
-                    }
-                }
-            },
-        );
+                });
+            });
 
         if changed_immediate {
             self.on_config_changed(true);
@@ -1161,208 +998,263 @@ impl SettingsApp {
         }
     }
 
-    fn render_system_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_packs_view(&mut self, ui: &mut Ui) {
         let lang = self.lang();
-        let mut changed = false;
+        let mut clicked_pack: Option<String> = None;
 
-        // 1. Global hotkey section.
-        section_card(
-            ui,
-            lang.t("全局暂停 / 恢复快捷键", "Global Pause / Show Hotkey"),
-            |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let max_w = 840.0_f32.min(ui.available_width());
+                let pad_x = ((ui.available_width() - max_w) * 0.5).max(0.0);
+
                 ui.horizontal(|ui| {
-                    ui.label(lang.t("当前快捷键：", "Active shortcut:"));
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(241, 245, 249))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(203, 213, 225)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(display_hotkey_for_os(&self.config.pause_hotkey))
-                                    .monospace()
-                                    .strong(),
-                            );
-                        });
-                });
+                    ui.add_space(pad_x);
+                    ui.vertical(|ui| {
+                        ui.set_width(max_w);
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(lang.t("自定义组合：", "Custom binding:"));
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.hotkey_draft)
-                            .desired_width(180.0)
-                            .hint_text(default_os_hotkey()),
-                    );
-                    if edit.changed() {
-                        self.hotkey_valid = is_valid_hotkey_spec(&self.hotkey_draft);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.hotkey_valid && !self.hotkey_draft.trim().is_empty(),
-                            egui::Button::new(lang.t("应用", "Apply")),
-                        )
-                        .clicked()
-                    {
-                        self.config.pause_hotkey = self.hotkey_draft.trim().to_string();
-                        changed = true;
-                    }
-                    if ui.button(lang.t("恢复默认", "Default")).clicked() {
-                        self.config.pause_hotkey = default_os_hotkey().to_string();
-                        self.hotkey_draft = self.config.pause_hotkey.clone();
-                        self.hotkey_valid = true;
-                        changed = true;
-                    }
-                });
+                        // Top uncluttered PetPack v1 toolbar.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-                if !self.hotkey_valid {
-                    ui.label(
-                        RichText::new(lang.t(
-                            "格式示例：Cmd+Option+Ctrl+P 或 Ctrl+Alt+Shift+P",
-                            "Expected format: e.g. Cmd+Option+Ctrl+P or Ctrl+Alt+Shift+P",
-                        ))
-                        .size(11.5)
-                        .color(Color32::from_rgb(185, 28, 28)),
-                    );
-                } else {
-                    ui.label(
-                    RichText::new(lang.t(
-                        "任何时候按下该快捷键均可立即隐藏宠物并恢复系统原生光标。",
-                        "Pressing this shortcut immediately pauses the pet and restores the native OS cursor.",
-                    ))
-                    .size(11.5)
-                    .color(Color32::from_rgb(100, 116, 139)),
-                );
-                }
-            },
-        );
-
-        ui.add_space(8.0);
-
-        // 2. Autostart & OS behavior.
-        section_card(
-            ui,
-            lang.t("启动与系统集成", "Startup & System Integration"),
-            |ui| {
-                let mut autostart_val = self.config.autostart;
-                let autostart_label = if cfg!(target_os = "macos") {
-                    lang.t(
-                        "登录 macOS 时自动启动（SMAppService / LaunchAgent）",
-                        "Launch at macOS login (SMAppService / LaunchAgent)",
-                    )
-                } else if cfg!(target_os = "windows") {
-                    lang.t(
-                        "登录 Windows 时自动启动（HKCU\\...\\Run）",
-                        "Launch at Windows login (HKCU\\...\\Run)",
-                    )
-                } else {
-                    lang.t("开机自动启动", "Launch at login")
-                };
-
-                if ui.checkbox(&mut autostart_val, autostart_label).changed() {
-                    if let Some(ctrl) = &mut self.autostart {
-                        match ctrl.set_enabled(autostart_val) {
-                            Ok(()) => {
-                                self.config.autostart = autostart_val;
-                                self.autostart_status_note = Some(if autostart_val {
-                                    lang.t("已写入系统开机自启项", "Autostart entry registered")
-                                        .to_string()
-                                } else {
-                                    lang.t("已移除系统开机自启项", "Autostart entry removed")
-                                        .to_string()
-                                });
-                                changed = true;
+                            if pill_button(ui, lang.t("导入宠物目录", "Import folder"), false)
+                                .clicked()
+                            {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title(lang.t("选择宠物包目录", "Select PetPack Folder"))
+                                    .pick_folder()
+                                {
+                                    self.handle_import_path(&dir);
+                                }
                             }
-                            Err(err) => {
-                                warn!(error = %err, "failed to toggle platform autostart");
-                                self.autostart_status_note = Some(if lang.is_zh() {
-                                    format!("设置开机自启失败：{err}")
-                                } else {
-                                    format!("Failed to update autostart: {err}")
-                                });
+
+                            if pill_button(
+                                ui,
+                                lang.t("导入 .petpack / .zip", "Import .petpack / .zip"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                if let Some(file) = rfd::FileDialog::new()
+                                    .set_title(lang.t("选择宠物包文件", "Select PetPack Archive"))
+                                    .add_filter("PetPack", &["petpack", "zip"])
+                                    .pick_file()
+                                {
+                                    self.handle_import_path(&file);
+                                }
+                            }
+
+                            if pill_button(ui, lang.t("导出创作者模板", "Export template"), false)
+                                .clicked()
+                            {
+                                self.handle_export_template();
+                            }
+
+                            if pill_button(ui, lang.t("刷新", "Refresh"), false).clicked() {
+                                self.refresh_pack_list();
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(lang.t(
+                                "支持直接将 PetPack v1 目录或压缩包拖入窗口",
+                                "Drag & drop a PetPack v1 folder or archive anywhere on this window",
+                            ))
+                            .size(12.5)
+                            .color(palette::INK_MUTED),
+                        );
+
+                        // Optional feedback banner (clean warm toast, zero borders).
+                        let mut clear_banner = false;
+                        if let Some(banner) = &self.feedback {
+                            ui.add_space(10.0);
+                            match banner {
+                                FeedbackBanner::Success(msg) => {
+                                    egui::Frame::NONE
+                                        .fill(palette::SUCCESS_BG)
+                                        .corner_radius(CornerRadius::same(14))
+                                        .inner_margin(Margin::symmetric(14, 10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(msg)
+                                                        .color(palette::SUCCESS_FG)
+                                                        .size(13.0),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if compact_pill_button(ui, "×", false)
+                                                            .clicked()
+                                                        {
+                                                            clear_banner = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+                                FeedbackBanner::Error(lines) => {
+                                    egui::Frame::NONE
+                                        .fill(palette::ERROR_BG)
+                                        .corner_radius(CornerRadius::same(14))
+                                        .inner_margin(Margin::symmetric(14, 10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(lang.t(
+                                                        "宠物包校验失败",
+                                                        "Pack validation failed",
+                                                    ))
+                                                    .strong()
+                                                    .color(palette::ERROR_FG),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if compact_pill_button(ui, "×", false)
+                                                            .clicked()
+                                                        {
+                                                            clear_banner = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            for line in lines {
+                                                ui.label(
+                                                    RichText::new(format!("• {line}"))
+                                                        .color(palette::ERROR_FG)
+                                                        .size(12.5),
+                                                );
+                                            }
+                                        });
+                                }
                             }
                         }
-                    } else {
-                        self.config.autostart = autostart_val;
-                        changed = true;
-                    }
-                }
+                        if clear_banner {
+                            self.feedback = None;
+                        }
 
-                if let Some(note) = &self.autostart_status_note {
-                    ui.label(
-                        RichText::new(note)
-                            .size(11.5)
-                            .color(Color32::from_rgb(71, 85, 105)),
-                    );
-                }
+                        ui.add_space(16.0);
 
-                ui.add_space(4.0);
-                if ui
-                    .checkbox(
-                        &mut self.config.pause_on_fullscreen,
-                        lang.t(
-                            "检测到全屏独占应用时自动暂停（保护游戏与演示体验）",
-                            "Auto-pause in fullscreen apps",
-                        ),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            },
-        );
+                        // Borderless warm studio pack grid (2 columns).
+                        let summaries = self.packs.clone();
+                        let active_id = self.config.active_pack_id.clone();
+                        let gap = 14.0_f32;
+                        let tile_w = ((max_w - gap) * 0.5).max(260.0);
 
-        ui.add_space(8.0);
+                        for row_pair in summaries.chunks(2) {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for summary in row_pair {
+                                    let is_active = summary.meta.id == active_id;
+                                    let tex = self.ensure_pack_avatar(
+                                        ui.ctx(),
+                                        &summary.meta.id,
+                                        summary.source_path.as_deref(),
+                                    );
+                                    let is_3d =
+                                        ProceduralCoat::from_pack_id(&summary.meta.id).is_some();
 
-        // 3. Config file info & reset.
-        section_card(
-            ui,
-            lang.t("配置与进程架构", "Configuration & Process Info"),
-            |ui| {
-                if let Some(path) = &self.config_path {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {}",
-                            lang.t("配置文件", "Config file"),
-                            path.display()
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(Color32::from_rgb(71, 85, 105)),
-                    );
-                }
-                ui.label(
-                RichText::new(lang.t(
-                    "关闭本设置窗口后，--settings 子进程会立即退出并 100% 释放界面与字体内存，常驻主进程继续低内存运行。",
-                    "Closing this window cleanly terminates the --settings subprocess so the OS reclaims 100% of UI & font memory.",
-                ))
-                .size(11.5)
-                .color(Color32::from_rgb(100, 116, 139)),
-            );
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(tile_w, 92.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let resp =
+                                        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                ui.add_space(6.0);
-                if ui
-                    .button(lang.t("恢复全部默认设置", "Restore All Defaults"))
-                    .clicked()
-                {
-                    let keep_autostart = self.config.autostart;
-                    self.config = AppConfig {
-                        autostart: keep_autostart,
-                        ..Default::default()
-                    };
-                    self.hotkey_draft = display_hotkey_for_os(&self.config.pause_hotkey);
-                    self.hotkey_valid = true;
-                    self.active_pack = load_pack_for_preview(
-                        &self.config.active_pack_id,
-                        self.packs_dir.as_deref(),
-                    );
-                    changed = true;
-                }
-            },
-        );
+                                    let bg = if is_active {
+                                        palette::PAPER
+                                    } else if resp.is_pointer_button_down_on() {
+                                        palette::WARM_HOVER
+                                    } else if resp.hovered() {
+                                        palette::PAPER
+                                    } else {
+                                        Color32::from_rgb(0xF0, 0xF0, 0xEC)
+                                    };
+                                    ui.painter().rect_filled(rect, CornerRadius::same(20), bg);
 
-        if changed {
-            self.on_config_changed(true);
+                                    // Circular portrait on left of tile.
+                                    let avatar_c =
+                                        egui::pos2(rect.min.x + 48.0, rect.center().y);
+                                    if let Some(tex_id) = tex {
+                                        let img_rect =
+                                            egui::Rect::from_center_size(avatar_c, Vec2::splat(56.0));
+                                        ui.painter().image(
+                                            tex_id,
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().circle_filled(avatar_c, 28.0, palette::GROUND);
+                                    }
+                                    if is_active {
+                                        ui.painter().circle_stroke(
+                                            avatar_c,
+                                            30.5,
+                                            Stroke::new(2.5, palette::AMBER),
+                                        );
+                                    }
+
+                                    // Name & metadata on right.
+                                    let text_x = rect.min.x + 94.0;
+                                    let name = pack_display_name(summary, lang);
+                                    ui.painter().text(
+                                        egui::pos2(text_x, rect.center().y - 12.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        name,
+                                        egui::FontId::proportional(15.0),
+                                        palette::INK,
+                                    );
+
+                                    let subtitle = if is_3d {
+                                        lang.t("3D 程序化 · 16 种动作", "3D Procedural · 16 actions")
+                                            .to_string()
+                                    } else {
+                                        format!(
+                                            "{} · {} {}",
+                                            lang.t("自定义包", "Custom pack"),
+                                            summary.animation_count,
+                                            lang.t("动作", "clips")
+                                        )
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(text_x, rect.center().y + 11.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        subtitle,
+                                        egui::FontId::proportional(12.5),
+                                        palette::INK_MUTED,
+                                    );
+
+                                    if is_active {
+                                        let dot_c = egui::pos2(rect.max.x - 22.0, rect.center().y);
+                                        ui.painter().circle_filled(dot_c, 5.0, palette::AMBER);
+                                    }
+
+                                    if resp.clicked() && !is_active {
+                                        clicked_pack = Some(summary.meta.id.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                        }
+
+                        ui.add_space(24.0);
+                    });
+                });
+            });
+
+        if let Some(pack_id) = clicked_pack {
+            self.select_pack(&pack_id);
         }
     }
 }
@@ -1371,17 +1263,15 @@ impl eframe::App for SettingsApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_incoming_ipc(ctx);
 
-        // Keep the native window title synchronized with the active language setting.
         let current_lang = self.lang();
         if self.last_title_lang != Some(current_lang) {
             self.last_title_lang = Some(current_lang);
             let title = current_lang
-                .t("PetCursor — 设置与预览", "PetCursor — Settings & Preview")
+                .t("PetCursor — 宠物工作室", "PetCursor — Studio")
                 .to_string();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
-        // Flush throttled slider updates smoothly every 50 ms.
         if let Some(cfg) = self.ipc.flush_if_due(false) {
             self.save_config_atomic(&cfg);
         } else if self.ipc.has_pending_config() {
@@ -1389,7 +1279,7 @@ impl eframe::App for SettingsApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Handle drag & drop of pet pack directories or .petpack/.zip archives.
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw
@@ -1402,56 +1292,33 @@ impl eframe::App for SettingsApp {
             self.handle_import_path(&path);
         }
 
-        // Top header bar.
-        egui::Panel::top("settings_top_bar")
+        // Borderless warm studio top bar (`#EAEAEA`, zero bottom stroke).
+        egui::Panel::top("studio_header")
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(226, 232, 240)))
-                    .inner_margin(Margin::symmetric(16, 10)),
+                    .fill(palette::GROUND)
+                    .inner_margin(Margin::symmetric(28, 14)),
             )
             .show(ui, |ui| {
-                self.render_top_bar(ui);
+                self.render_header(ui);
             });
 
-        // Persistent right-side live interactive preview panel.
-        let lang = self.lang();
-        let mut emitted_preview_action = None;
-        egui::Panel::right("settings_preview_panel")
-            .default_size(365.0)
-            .min_size(320.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(241, 245, 249))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(226, 232, 240)))
-                    .inner_margin(Margin::same(14)),
-            )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    emitted_preview_action =
-                        self.preview.ui(ui, &self.active_pack, &self.config, lang);
-                });
-            });
-
-        if let Some(action) = emitted_preview_action {
-            self.ipc.send(&SettingsToMain::PreviewAction { action });
-        }
-
-        // Main left/center settings workspace.
+        // Frameless central studio workspace on `#EAEAEA` ground.
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(248, 250, 252))
-                    .inner_margin(Margin::same(16)),
+                    .fill(palette::GROUND)
+                    .inner_margin(Margin {
+                        left: 28,
+                        right: 28,
+                        top: 8,
+                        bottom: 22,
+                    }),
             )
-            .show(ui, |ui| {
-                self.render_tabs(ui);
-                egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
-                    SettingsTab::Library => self.render_library_tab(ui),
-                    SettingsTab::Behavior => self.render_behavior_tab(ui),
-                    SettingsTab::AudioFocus => self.render_audio_focus_tab(ui),
-                    SettingsTab::System => self.render_system_tab(ui),
-                });
+            .show(ui, |ui| match self.active_view {
+                StudioView::Stage => self.render_stage_view(ui),
+                StudioView::Settings => self.render_settings_view(ui),
+                StudioView::Packs => self.render_packs_view(ui),
             });
     }
 
@@ -1463,30 +1330,89 @@ impl eframe::App for SettingsApp {
     }
 }
 
-fn section_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(226, 232, 240)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(title)
-                    .strong()
-                    .size(13.5)
-                    .color(Color32::from_rgb(30, 41, 59)),
-            );
-            ui.add_space(6.0);
-            body(ui);
+fn toggle_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        ui.label(RichText::new(label).size(14.0).color(palette::INK));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if studio_toggle(ui, value).changed() {
+                changed = true;
+            }
         });
+    });
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    slider_w: f32,
+    fmt_readout: impl FnOnce(f32) -> String,
+    changed_slider: &mut bool,
+) -> bool {
+    slider_row_accent(
+        ui,
+        label,
+        value,
+        range,
+        step,
+        slider_w,
+        fmt_readout,
+        false,
+        changed_slider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_row_accent(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    slider_w: f32,
+    fmt_readout: impl FnOnce(f32) -> String,
+    amber_fill: bool,
+    changed_slider: &mut bool,
+) -> bool {
+    let mut immediate = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        let (label_rect, _) = ui.allocate_exact_size(Vec2::new(152.0, 28.0), egui::Sense::hover());
+        ui.painter().text(
+            egui::pos2(label_rect.min.x, label_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            palette::INK,
+        );
+
+        let resp = studio_slider(ui, value, range, step, slider_w, amber_fill);
+        if resp.changed() {
+            *changed_slider = true;
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            immediate = true;
+        }
+
+        let readout = fmt_readout(*value);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(readout).size(13.0).color(palette::INK_MUTED));
+        });
+    });
+    immediate
 }
 
 fn pack_display_name(summary: &PackSummary, lang: Lang) -> String {
     if lang.is_zh() {
         if let Some(zh) = &summary.meta.name_zh {
             if !zh.trim().is_empty() {
-                return format!("{zh} ({})", summary.meta.name);
+                return zh.clone();
             }
         }
     }

@@ -3,6 +3,8 @@ pub mod fonts;
 pub mod i18n;
 pub mod ipc_client;
 pub mod preview;
+pub mod theme;
+pub mod widgets;
 
 use petcursor_core::config::AppConfig;
 use petcursor_core::state_machine::PetAction;
@@ -43,22 +45,22 @@ pub fn run_settings_window(opts: SettingsLaunchOptions) -> Result<(), String> {
     let on_test_sound = opts.on_test_sound;
 
     let initial_lang = i18n::Lang::resolve(initial_config.language);
-    let initial_title = initial_lang.t("PetCursor — 设置与预览", "PetCursor — Settings & Preview");
+    let initial_title = initial_lang.t("PetCursor — 宠物工作室", "PetCursor — Studio");
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(initial_title)
-            .with_inner_size([1060.0, 720.0])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_inner_size([1080.0, 700.0])
+            .with_min_inner_size([880.0, 580.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "PetCursor Settings",
+        "PetCursor Studio",
         native_options,
         Box::new(move |cc| {
             fonts::install_system_cjk_fonts(&cc.egui_ctx);
-            app::apply_modern_theme(&cc.egui_ctx);
+            theme::apply_studio_theme(&cc.egui_ctx);
             let ipc = ipc_client::SettingsIpcBridge::start(ipc_enabled, cc.egui_ctx.clone());
             Ok(Box::new(app::SettingsApp::new(
                 initial_config,

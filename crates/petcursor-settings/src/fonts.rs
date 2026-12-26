@@ -4,6 +4,32 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+/// Candidate crisp system sans-serif UI fonts (inserted ahead of egui's fallback Latin font).
+fn system_ui_latin_candidates() -> Vec<(&'static str, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            ("/System/Library/Fonts/SFNS.ttf", 0),
+            ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
+            ("/System/Library/Fonts/Avenir Next.ttc", 0),
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        vec![(r"C:\Windows\Fonts\segoeui.ttf", 0)]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        vec![
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+            (
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                0,
+            ),
+        ]
+    }
+}
+
 /// Candidate system CJK font files ordered by rendering quality per operating system.
 pub fn system_cjk_font_candidates() -> Vec<(&'static str, u32)> {
     #[cfg(target_os = "macos")]
@@ -52,12 +78,37 @@ pub fn find_system_cjk_font() -> Option<(PathBuf, u32)> {
     None
 }
 
-/// Loads a system CJK font on demand into `egui` inside the `--settings` subprocess so
-/// Chinese and English labels render crisply without tofu squares, while keeping zero
-/// font weight in the resident process.
+/// Loads clean native UI & CJK fonts on demand into `egui` inside the `--settings` subprocess
+/// while keeping zero font weight in the resident desktop pet process.
 pub fn install_system_cjk_fonts(ctx: &egui::Context) -> Option<PathBuf> {
     let mut fonts = FontDefinitions::default();
+    let mut modified = false;
 
+    // 1. Prefer crisp native sans-serif (SF Pro / Segoe UI) at the front of Proportional.
+    for (raw_path, index) in system_ui_latin_candidates() {
+        let path = Path::new(raw_path);
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(path) {
+            if !bytes.is_empty() {
+                let mut font_data = FontData::from_owned(bytes);
+                font_data.index = index;
+                fonts
+                    .font_data
+                    .insert("petcursor_system_ui".to_owned(), Arc::new(font_data));
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+                    family.insert(0, "petcursor_system_ui".to_owned());
+                }
+                modified = true;
+                info!(path = %path.display(), index, "loaded native UI sans-serif font for settings studio");
+                break;
+            }
+        }
+    }
+
+    // 2. Append system CJK fallback so Simplified Chinese renders crisply alongside Latin.
+    let mut loaded_cjk = None;
     for (raw_path, index) in system_cjk_font_candidates() {
         let path = Path::new(raw_path);
         if !path.is_file() {
@@ -72,15 +123,17 @@ pub fn install_system_cjk_fonts(ctx: &egui::Context) -> Option<PathBuf> {
                     .insert("petcursor_system_cjk".to_owned(), Arc::new(font_data));
 
                 if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-                    family.push("petcursor_system_cjk".to_owned());
+                    // Place right after native Latin UI font (or at index 1) so CJK glyphs resolve cleanly.
+                    let insert_at = usize::from(modified).min(family.len());
+                    family.insert(insert_at, "petcursor_system_cjk".to_owned());
                 }
                 if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
                     family.push("petcursor_system_cjk".to_owned());
                 }
-
-                ctx.set_fonts(fonts);
+                modified = true;
                 info!(path = %path.display(), index, "loaded on-demand system CJK font for settings UI");
-                return Some(path.to_path_buf());
+                loaded_cjk = Some(path.to_path_buf());
+                break;
             }
             Ok(_) => continue,
             Err(err) => {
@@ -89,8 +142,13 @@ pub fn install_system_cjk_fonts(ctx: &egui::Context) -> Option<PathBuf> {
         }
     }
 
-    warn!("no system CJK font found; falling back to default egui Latin fonts");
-    None
+    if modified {
+        ctx.set_fonts(fonts);
+    } else {
+        warn!("no system CJK font found; falling back to default egui Latin fonts");
+    }
+
+    loaded_cjk
 }
 
 #[cfg(test)]

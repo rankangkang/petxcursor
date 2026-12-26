@@ -1,11 +1,18 @@
-use crate::i18n::{action_label, direction_short_label, Lang};
+use crate::i18n::{clip_label, direction_short_label, Lang};
+use crate::theme::palette;
+use crate::widgets::{
+    icon_circle_button, paint_chevron_icon, paint_direction_arrow_icon, paint_play_pause_icon,
+    pill_button, segmented_control, studio_slider,
+};
 use egui::{
-    Color32, ColorImage, CornerRadius, Rect, Sense, Stroke, TextureHandle, TextureOptions,
+    Color32, ColorImage, Pos2, Rect, Sense, Shape, TextureHandle, TextureOptions, Ui,
     Vec2 as EguiVec2,
 };
 use petcursor_core::clips::{eval_clip, ClipId};
 use petcursor_core::config::{AppConfig, CursorMode};
+use petcursor_core::controller::{CatController, PawSide, SIN_ELEV};
 use petcursor_core::cursor_morph::{CursorKind, CursorMorph};
+use petcursor_core::pose::wrap_angle_f64;
 use petcursor_core::state_machine::{OverlayEffect, PetAction};
 use petcursor_core::{Direction8, Vec2};
 use petcursor_pack::LoadedPetPack;
@@ -13,42 +20,47 @@ use petcursor_render::{
     Compositor, CursorDrawParams, PositionedEffect, ProceduralCoat, ProceduralRenderRequest,
     RenderRequest,
 };
+use std::f32::consts::FRAC_PI_4;
+use std::f64::consts::PI;
 use std::time::Instant;
 
-/// The 10 primary interactive actions showcased in the live preview panel.
-pub const PREVIEW_ACTIONS: [PetAction; 10] = [
-    PetAction::Idle,
-    PetAction::Walk,
-    PetAction::Run,
-    PetAction::Sit,
-    PetAction::Stretch,
-    PetAction::Sleep,
-    PetAction::PawLeft,
-    PetAction::PawRight,
-    PetAction::Purr,
-    PetAction::Fall,
-];
+/// All 16 procedural clips exposed as clean studio action pills.
+pub const STUDIO_CLIPS: [ClipId; 16] = ClipId::ALL;
 
+/// Hero stage interaction mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StageBackdrop {
-    Checker,
-    Light,
-    Dark,
+pub enum StageMode {
+    /// Turntable frame-by-frame & loop inspector with 8-direction orbit and bone overlay.
+    Inspect,
+    /// Real-time 60 FPS `CatController` interactive playground inside the stage.
+    Live,
 }
 
-/// Interactive real-time pet preview widget backed by the exact same `petcursor-render` CPU compositor.
+/// Interactive real-time studio stage backed directly by `petcursor-render::Compositor`
+/// and `petcursor-core::CatController`.
 pub struct PetPreviewState {
-    pub action: PetAction,
+    pub mode: StageMode,
+    pub clip: ClipId,
     pub direction: Direction8,
     pub playing: bool,
     pub speed: f32,
     pub elapsed: f32,
     pub manual_frame: Option<usize>,
-    pub backdrop: StageBackdrop,
+    pub show_bones: bool,
     pub cursor_kind: CursorKind,
+
+    display_yaw: f64,
+    target_yaw: f64,
     sim_cursor_local: Vec2,
     one_shot_until: Option<f32>,
+    combo_count: u8,
+    last_click_at: Option<Instant>,
+    live_grabbing: bool,
+    live_grab_anchor_y: f32,
+    sim_time_ms: f64,
     last_frame_time: Instant,
+
+    controller: CatController,
     compositor: Compositor,
     cursor_morph: CursorMorph,
     texture: Option<TextureHandle>,
@@ -62,73 +74,152 @@ impl Default for PetPreviewState {
 
 impl PetPreviewState {
     pub fn new() -> Self {
+        let initial_dir = Direction8::SouthWest;
+        let initial_yaw = direction_to_yaw(initial_dir);
+        let mut controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
+        controller.set_bounds(440.0, 340.0);
+
         Self {
-            action: PetAction::Idle,
-            direction: Direction8::East,
+            mode: StageMode::Inspect,
+            clip: ClipId::Walk,
+            direction: initial_dir,
             playing: true,
             speed: 1.0,
             elapsed: 0.0,
             manual_frame: None,
-            backdrop: StageBackdrop::Checker,
+            show_bones: false,
             cursor_kind: CursorKind::Arrow,
-            sim_cursor_local: Vec2::new(225.0, 128.0),
+
+            display_yaw: initial_yaw,
+            target_yaw: initial_yaw,
+            sim_cursor_local: Vec2::new(255.0, 210.0),
             one_shot_until: None,
+            combo_count: 0,
+            last_click_at: None,
+            live_grabbing: false,
+            live_grab_anchor_y: 0.0,
+            sim_time_ms: 0.0,
             last_frame_time: Instant::now(),
+
+            controller,
             compositor: Compositor::new(),
             cursor_morph: CursorMorph::new(5.0),
             texture: None,
         }
     }
 
-    pub fn select_action(&mut self, action: PetAction) {
-        self.action = action;
+    pub fn select_clip(&mut self, clip: ClipId) {
+        self.clip = clip;
         self.elapsed = 0.0;
         self.manual_frame = None;
         self.one_shot_until = None;
         self.playing = true;
+        if self.mode == StageMode::Live {
+            self.trigger_live_clip(clip);
+        }
+    }
+
+    pub fn select_action(&mut self, action: PetAction) {
+        self.select_clip(ClipId::from_pet_action(action));
+    }
+
+    pub fn set_direction(&mut self, dir: Direction8) {
+        self.direction = dir;
+        self.target_yaw = direction_to_yaw(dir);
     }
 
     pub fn trigger_simulated(&mut self, action: PetAction, duration_secs: f32) {
-        self.action = action;
+        let clip = ClipId::from_pet_action(action);
+        self.clip = clip;
         self.elapsed = 0.0;
         self.manual_frame = None;
         self.playing = true;
         self.one_shot_until = Some(duration_secs.max(0.25));
+        if self.mode == StageMode::Live {
+            self.trigger_live_clip(clip);
+        }
+    }
+
+    fn trigger_live_clip(&mut self, clip: ClipId) {
+        match clip {
+            ClipId::Meow => self.controller.meow(1.0),
+            ClipId::Loading => self.controller.set_loading(true),
+            ClipId::PawLeft => {
+                self.controller.set_loading(false);
+                self.controller
+                    .press(PawSide::Left, None, Some(self.sim_time_ms));
+            }
+            ClipId::PawRight => {
+                self.controller.set_loading(false);
+                self.controller
+                    .press(PawSide::Right, None, Some(self.sim_time_ms));
+            }
+            ClipId::PawBoth => {
+                self.controller.set_loading(false);
+                self.controller
+                    .press(PawSide::Both, None, Some(self.sim_time_ms));
+            }
+            other => {
+                self.controller.set_loading(false);
+                self.controller.trigger(other.to_pet_action());
+            }
+        }
+    }
+
+    /// Number of discrete scrubber frames for the active clip (procedural or custom pack).
+    pub fn frame_count(&self, pack: &LoadedPetPack) -> usize {
+        if ProceduralCoat::from_pack_id(pack.id()).is_some() {
+            procedural_frame_count(self.clip)
+        } else {
+            let (clip, _) = pack.resolve_clip(self.clip.to_pet_action());
+            clip.frame_count().max(1)
+        }
     }
 
     /// Steps backward or forward by `delta` frames and pauses playback on that exact frame.
     pub fn step_frame(&mut self, pack: &LoadedPetPack, delta: isize) {
-        let (clip, _) = pack.resolve_clip(self.action);
-        let count = clip.frame_count().max(1);
+        let count = self.frame_count(pack).max(1);
         let current = self.current_frame_index(pack);
         let next = ((current as isize) + delta).rem_euclid(count as isize) as usize;
+        self.set_manual_frame(pack, next);
+    }
+
+    pub fn set_manual_frame(&mut self, pack: &LoadedPetPack, frame_idx: usize) {
+        let count = self.frame_count(pack).max(1);
+        let clamped = frame_idx % count;
         self.playing = false;
         self.one_shot_until = None;
-        self.manual_frame = Some(next);
-        let effective_fps = clip.fps.max(0.1);
-        self.elapsed = (next as f32 + 0.01) / effective_fps;
+        self.manual_frame = Some(clamped);
+        let dur = self.clip_duration_secs(pack);
+        self.elapsed = ((clamped as f32) + 0.01) / (count as f32) * dur;
     }
 
     pub fn current_frame_index(&self, pack: &LoadedPetPack) -> usize {
-        let (clip, speed_mult) = pack.resolve_clip(self.action);
-        let count = clip.frame_count().max(1);
+        let count = self.frame_count(pack).max(1);
         if let Some(idx) = self.manual_frame {
             return idx % count;
         }
-        let fps = (clip.fps * speed_mult).max(0.1);
-        let raw = (self.elapsed.max(0.0) * fps).floor() as usize;
-        if clip.looping {
-            raw % count
+        let dur = self.clip_duration_secs(pack).max(0.05);
+        let phase = (self.elapsed.max(0.0) / dur).fract();
+        ((phase * (count as f32)).floor() as usize).min(count - 1)
+    }
+
+    fn clip_duration_secs(&self, pack: &LoadedPetPack) -> f32 {
+        if ProceduralCoat::from_pack_id(pack.id()).is_some() {
+            self.clip.spec().duration as f32
         } else {
-            raw.min(count - 1)
+            let (clip, speed_mult) = pack.resolve_clip(self.clip.to_pet_action());
+            let fps = (clip.fps * speed_mult).max(0.1);
+            (clip.frame_count().max(1) as f32) / fps
         }
     }
 
-    /// Advances playback timers and renders the live preview canvas + interactive controls.
-    /// Returns `Some(action)` when the user triggers a simulated interaction to mirror on desktop.
+    /// Renders the full 2-column Hero Studio Stage (left: 22° turntable stage;
+    /// right: 16 action pills, transport scrubber, 8-direction vector compass, speed & `Show bones`).
+    /// Returns `Some(action)` when the user triggers an interaction to mirror live via IPC.
     pub fn ui(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &mut Ui,
         pack: &LoadedPetPack,
         config: &AppConfig,
         lang: Lang,
@@ -139,126 +230,372 @@ impl PetPreviewState {
         let dt = now
             .saturating_duration_since(self.last_frame_time)
             .as_secs_f32()
-            .clamp(0.0, 0.1);
+            .clamp(0.0, 0.05);
         self.last_frame_time = now;
+        self.sim_time_ms += (dt as f64) * 1000.0;
 
-        if self.playing {
+        // Smoothly orbit turntable yaw toward target compass angle.
+        let yaw_diff = wrap_angle_f64(self.target_yaw - self.display_yaw);
+        let yaw_alpha = 1.0 - (-(dt as f64) * 14.0).exp();
+        if yaw_diff.abs() < 0.002 {
+            self.display_yaw = self.target_yaw;
+        } else {
+            self.display_yaw = wrap_angle_f64(self.display_yaw + yaw_diff * yaw_alpha);
+        }
+
+        if self.playing && self.mode == StageMode::Inspect {
             self.elapsed += dt * self.speed.clamp(0.1, 4.0);
             if let Some(limit) = self.one_shot_until {
                 if self.elapsed >= limit {
                     self.one_shot_until = None;
-                    self.action = PetAction::Idle;
+                    self.clip = ClipId::Idle;
                     self.elapsed = 0.0;
                 }
             }
+        }
+
+        // Request smooth 60 FPS animation while playing, orbiting, or in Live interactive mode.
+        if self.playing || self.mode == StageMode::Live || yaw_diff.abs() >= 0.002 {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
 
-        // Keep cursor morph live when previewing Replace mode.
+        // Keep Replace-mode cursor morph alive inside the stage.
         self.cursor_morph
             .set_dot_radius(pack.manifest.cursor.dot_radius);
         self.cursor_morph.set_target(self.cursor_kind, None);
         self.cursor_morph.update(
-            matches!(self.action, PetAction::PawLeft | PetAction::PawRight),
+            matches!(
+                self.clip,
+                ClipId::PawLeft | ClipId::PawRight | ClipId::PawBoth
+            ),
             dt,
         );
 
-        // Header row: title + backdrop pills.
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(lang.t("实时交互预览", "Live Interactive Preview"))
-                    .strong()
-                    .size(15.0),
+        let avail = ui.available_size();
+        let right_w = 408.0_f32.min((avail.x * 0.44).max(340.0));
+        let col_gap = 34.0_f32;
+        let left_w = (avail.x - right_w - col_gap).max(340.0);
+
+        ui.horizontal_top(|ui| {
+            // LEFT COLUMN: Hero 22° Turntable Stage
+            ui.allocate_ui_with_layout(
+                EguiVec2::new(left_w, avail.y.max(460.0)),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    emitted_action = self.render_hero_stage(ui, pack, config, lang, dt, left_w);
+                },
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (mode, label) in [
-                    (StageBackdrop::Dark, lang.t("深色", "Dark")),
-                    (StageBackdrop::Light, lang.t("浅色", "Light")),
-                    (StageBackdrop::Checker, lang.t("网格", "Grid")),
-                ] {
-                    if ui.selectable_label(self.backdrop == mode, label).clicked() {
-                        self.backdrop = mode;
+
+            ui.add_space(col_gap);
+
+            // RIGHT COLUMN: 16 Action Pills, Transport, Scrubber, 8-Dir Compass, Speed & Show Bones
+            ui.allocate_ui_with_layout(
+                EguiVec2::new(right_w, avail.y.max(460.0)),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    if let Some(act) = self.render_inspector_panel(ui, pack, lang, right_w) {
+                        emitted_action = Some(act);
+                    }
+                },
+            );
+        });
+
+        emitted_action
+    }
+
+    fn render_hero_stage(
+        &mut self,
+        ui: &mut Ui,
+        pack: &LoadedPetPack,
+        config: &AppConfig,
+        lang: Lang,
+        dt: f32,
+        col_w: f32,
+    ) -> Option<PetAction> {
+        let mut emitted = None;
+        let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
+
+        // Top-left subtle stage mode switch: Inspect | Live (only procedural supports full Live CatController).
+        ui.horizontal(|ui| {
+            if is_procedural {
+                let mut mode = self.mode;
+                if segmented_control(
+                    ui,
+                    &mut mode,
+                    &[
+                        (StageMode::Inspect, lang.t("检视", "Inspect")),
+                        (StageMode::Live, lang.t("互动舞台", "Live stage")),
+                    ],
+                    34.0,
+                ) {
+                    self.mode = mode;
+                    if mode == StageMode::Live {
+                        self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
+                        self.controller.set_bounds(440.0, 340.0);
                     }
                 }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let coat_name = if lang.is_zh() {
+                    pack.manifest
+                        .meta
+                        .name_zh
+                        .as_deref()
+                        .unwrap_or(&pack.manifest.meta.name)
+                } else {
+                    &pack.manifest.meta.name
+                };
+                ui.label(
+                    egui::RichText::new(coat_name)
+                        .size(13.0)
+                        .color(palette::INK_MUTED),
+                );
             });
         });
-        ui.add_space(6.0);
 
-        // Stage canvas rendered by `petcursor_render::Compositor` at crisp 2× HiDPI.
-        let stage_logical = (300u32, 210u32);
+        ui.add_space(12.0);
+
+        let stage_logical = (440u32, 340u32);
         let stage_dpi = 2.0f32;
-        let frame_idx = self.current_frame_index(pack);
-        let (clip, _) = pack.resolve_clip(self.action);
-        let frame_count = clip.frame_count().max(1);
-        let facing_left = self.direction.is_left().unwrap_or(false);
-        let (row_idx, flip_x) = clip.dir_row_and_flip(self.direction, facing_left);
-        let sprite_frame = &clip.rows[row_idx][frame_idx];
+        let stage_w = col_w.clamp(320.0, 560.0);
+        let stage_h =
+            (stage_w * (stage_logical.1 as f32 / stage_logical.0 as f32)).clamp(260.0, 430.0);
 
-        let preview_scale = (pack.manifest.display.scale * config.scale).clamp(0.4, 2.2);
-        let pet_anchor = Vec2::new(
-            (stage_logical.0 as f32) * 0.48 + (config.offset[0] * 0.15).clamp(-38.0, 38.0),
-            (stage_logical.1 as f32) * 0.72 + (config.offset[1] * 0.15).clamp(-32.0, 32.0),
-        );
+        let (rect, response) =
+            ui.allocate_exact_size(EguiVec2::new(stage_w, stage_h), Sense::click_and_drag());
 
-        let mut shadow = pack.manifest.display.shadow;
-        if !config.shadow_enabled {
-            shadow.enabled = false;
-        }
-
-        let effects = if config.effects_enabled {
-            preview_effects_for(
-                self.action,
-                self.elapsed,
-                pet_anchor,
-                self.sim_cursor_local,
-                preview_scale,
-            )
-        } else {
-            Vec::new()
+        // Map screen pointer to logical stage coordinates.
+        let to_logical = |pos: Pos2| -> Vec2 {
+            let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+            let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            Vec2::new(nx * stage_logical.0 as f32, ny * stage_logical.1 as f32)
         };
 
-        let cursor_overlay =
-            (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
-                hotspot_pos: self.sim_cursor_local,
-                dot_radius: pack.manifest.cursor.dot_radius,
-                dot_rim: pack.manifest.cursor.dot_rim,
-                morph_t: self.cursor_morph.progress(),
-                shape_rows: self.cursor_morph.sample_rows(),
-            });
+        // Handle live pointer interactions inside the stage.
+        if self.mode == StageMode::Live && is_procedural {
+            if let Some(hover_pos) = response
+                .hover_pos()
+                .or_else(|| response.interact_pointer_pos())
+            {
+                let local = to_logical(hover_pos);
+                self.sim_cursor_local = local;
+                self.controller.pointer_move(
+                    local.x as f64,
+                    local.y as f64,
+                    Some(self.sim_time_ms),
+                );
 
-        let rendered = if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
-            let clip_id = ClipId::from_pet_action(self.action);
-            let dur = clip_id.spec().duration.max(0.2);
-            let phase = (self.elapsed as f64 % dur) / dur;
-            let yaw = match self.direction {
-                Direction8::East => 0.0,
-                Direction8::SouthEast => std::f64::consts::FRAC_PI_4,
-                Direction8::South => std::f64::consts::FRAC_PI_2,
-                Direction8::SouthWest => 3.0 * std::f64::consts::FRAC_PI_4,
-                Direction8::West => std::f64::consts::PI,
-                Direction8::NorthWest => -3.0 * std::f64::consts::FRAC_PI_4,
-                Direction8::North => -std::f64::consts::FRAC_PI_2,
-                Direction8::NorthEast => -std::f64::consts::FRAC_PI_4,
-            };
-            let pose = eval_clip(clip_id, phase, yaw);
-            let proc_req = ProceduralRenderRequest {
-                logical_size: stage_logical,
-                dpi_scale: stage_dpi,
-                pet_pos: pet_anchor,
-                pet_scale: preview_scale,
-                coat,
-                outline: true,
-                rim: true,
-                shadow: config.shadow_enabled,
-                fx: config.effects_enabled,
-                debug_bones: false,
-                cursor_overlay,
-                distant_hotspot: None,
-                click_ripples: Vec::new(),
-            };
-            self.compositor.render_procedural(&pose, &proc_req)
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    self.live_grabbing = true;
+                    self.live_grab_anchor_y = local.y;
+                    self.controller.grab(14.0, 0.0, None);
+                } else if self.live_grabbing && response.dragged_by(egui::PointerButton::Primary) {
+                    let dy = (self.live_grab_anchor_y - local.y).clamp(-24.0, 34.0);
+                    let height = (14.0 + dy).clamp(0.0, 34.0);
+                    self.controller.grab(height as f64, dy as f64, None);
+                }
+            }
+            if self.live_grabbing && !ui.input(|i| i.pointer.primary_down()) {
+                self.live_grabbing = false;
+                self.controller.drop_grab();
+            }
+
+            if response.clicked_by(egui::PointerButton::Primary) {
+                let p = response.interact_pointer_pos().map(to_logical);
+                self.controller
+                    .press(PawSide::Left, p, Some(self.sim_time_ms));
+                emitted = Some(PetAction::PawLeft);
+            } else if response.clicked_by(egui::PointerButton::Secondary) {
+                let p = response.interact_pointer_pos().map(to_logical);
+                self.controller
+                    .press(PawSide::Right, p, Some(self.sim_time_ms));
+                emitted = Some(PetAction::PawRight);
+            } else if response.clicked_by(egui::PointerButton::Middle) {
+                let p = response.interact_pointer_pos().map(to_logical);
+                self.controller
+                    .press(PawSide::Both, p, Some(self.sim_time_ms));
+                emitted = Some(PetAction::PawBoth);
+            }
+
+            if response.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta);
+                if scroll.x.abs() > 0.5 || scroll.y.abs() > 0.5 {
+                    self.controller.scroll(
+                        scroll.x as f64,
+                        scroll.y as f64,
+                        Some(self.sim_time_ms),
+                    );
+                }
+            }
         } else {
+            // Inspect mode: horizontal drag orbits the 360° turntable; click triggers 3-click paw combo!
+            if response.dragged_by(egui::PointerButton::Primary) {
+                let dx = response.drag_delta().x;
+                if dx.abs() > 0.1 {
+                    self.target_yaw = wrap_angle_f64(self.target_yaw + (dx as f64) * 0.015);
+                    self.display_yaw = self.target_yaw;
+                    self.direction = yaw_to_direction(self.target_yaw);
+                }
+            } else if response.clicked_by(egui::PointerButton::Primary) {
+                let now_click = Instant::now();
+                let rapid = self
+                    .last_click_at
+                    .is_some_and(|t| now_click.duration_since(t).as_secs_f32() < 0.55);
+                self.combo_count = if rapid { (self.combo_count + 1) % 3 } else { 0 };
+                self.last_click_at = Some(now_click);
+                let action = match self.combo_count {
+                    0 => PetAction::PawLeft,
+                    1 => PetAction::PawRight,
+                    _ => PetAction::PawBoth,
+                };
+                self.trigger_simulated(action, 0.55);
+                emitted = Some(action);
+            } else if response.clicked_by(egui::PointerButton::Secondary) {
+                self.trigger_simulated(PetAction::PawRight, 0.50);
+                emitted = Some(PetAction::PawRight);
+            } else if response.clicked_by(egui::PointerButton::Middle) {
+                self.trigger_simulated(PetAction::PawBoth, 0.58);
+                emitted = Some(PetAction::PawBoth);
+            }
+        }
+
+        // Paint the iconic 22° tilted circular studio turntable disc directly on `#EAEAEA` ground.
+        let disc_center = Pos2::new(rect.center().x, rect.min.y + rect.height() * 0.725);
+        let disc_rx = rect.width() * 0.345;
+        let disc_ry = disc_rx * (SIN_ELEV as f32);
+        draw_studio_turntable(
+            ui.painter(),
+            disc_center,
+            disc_rx,
+            disc_ry,
+            self.direction,
+            self.mode == StageMode::Inspect,
+        );
+
+        // Allow clicking directly on any of the 8 perimeter dots on the turntable rim.
+        if self.mode == StageMode::Inspect && response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                for dir in ALL_DIRECTIONS {
+                    let dot_pos = turntable_dot_pos(disc_center, disc_rx, disc_ry, dir);
+                    if pos.distance(dot_pos) < 18.0 {
+                        self.set_direction(dir);
+                        emitted = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Render the 3D procedural cat (or custom sprite-sheet pack) into our reusable HiDPI Pixmap.
+        let rendered = if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
+            if self.mode == StageMode::Live {
+                let stage_scale = (1.35 * config.scale.clamp(0.6, 1.5)) as f64;
+                self.controller.set_scale(stage_scale);
+                let out = self.controller.update(dt as f64, Some(self.sim_time_ms));
+                self.clip = out.clip;
+
+                let cursor_overlay =
+                    (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
+                        hotspot_pos: self.sim_cursor_local,
+                        dot_radius: pack.manifest.cursor.dot_radius,
+                        dot_rim: pack.manifest.cursor.dot_rim,
+                        morph_t: self.cursor_morph.progress(),
+                        shape_rows: self.cursor_morph.sample_rows(),
+                    });
+                let distant_hotspot =
+                    (config.cursor_mode == CursorMode::Replace && out.away_px > 48.0).then(|| {
+                        let alpha = ((out.away_px - 48.0) / 48.0).clamp(0.0, 1.0);
+                        (self.sim_cursor_local, alpha)
+                    });
+
+                let proc_req = ProceduralRenderRequest {
+                    logical_size: stage_logical,
+                    dpi_scale: stage_dpi,
+                    pet_pos: out.root_screen_pos,
+                    pet_scale: out.scale as f32,
+                    coat,
+                    outline: true,
+                    rim: true,
+                    shadow: config.shadow_enabled,
+                    fx: config.effects_enabled,
+                    debug_bones: self.show_bones,
+                    cursor_overlay,
+                    distant_hotspot,
+                    click_ripples: out.click_ripples,
+                };
+                self.compositor.render_procedural(&out.pose, &proc_req)
+            } else {
+                let dur = self.clip.spec().duration.max(0.2);
+                let phase = if let Some(idx) = self.manual_frame {
+                    let count = procedural_frame_count(self.clip).max(1);
+                    (idx as f64) / (count as f64)
+                } else {
+                    ((self.elapsed as f64) % dur) / dur
+                };
+                let mut pose = eval_clip(self.clip, phase, self.display_yaw);
+                // Add the turntable heading yaw on top of any clip-internal yaw (e.g. purr360 / spinFall).
+                pose.root.yaw = wrap_angle_f64(pose.root.yaw + self.display_yaw);
+
+                let stage_scale = (2.15 * config.scale.clamp(0.65, 1.25)).clamp(1.35, 2.55);
+                let pet_anchor = Vec2::new(
+                    stage_logical.0 as f32 * 0.50,
+                    stage_logical.1 as f32 * 0.725,
+                );
+                let cursor_overlay =
+                    (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
+                        hotspot_pos: Vec2::new(pet_anchor.x + 88.0, pet_anchor.y - 36.0),
+                        dot_radius: pack.manifest.cursor.dot_radius,
+                        dot_rim: pack.manifest.cursor.dot_rim,
+                        morph_t: self.cursor_morph.progress(),
+                        shape_rows: self.cursor_morph.sample_rows(),
+                    });
+
+                let proc_req = ProceduralRenderRequest {
+                    logical_size: stage_logical,
+                    dpi_scale: stage_dpi,
+                    pet_pos: pet_anchor,
+                    pet_scale: stage_scale,
+                    coat,
+                    outline: true,
+                    rim: true,
+                    shadow: config.shadow_enabled,
+                    fx: config.effects_enabled,
+                    debug_bones: self.show_bones,
+                    cursor_overlay,
+                    distant_hotspot: None,
+                    click_ripples: Vec::new(),
+                };
+                self.compositor.render_procedural(&pose, &proc_req)
+            }
+        } else {
+            // Custom user-imported PetPack v1 sprite-sheet fallback.
+            let action = self.clip.to_pet_action();
+            let frame_idx = self.current_frame_index(pack);
+            let (clip, _) = pack.resolve_clip(action);
+            let facing_left = self.direction.is_left().unwrap_or(false);
+            let (row_idx, flip_x) = clip.dir_row_and_flip(self.direction, facing_left);
+            let sprite_frame = &clip.rows[row_idx][frame_idx % clip.frame_count().max(1)];
+            let preview_scale = (pack.manifest.display.scale * config.scale * 1.65).clamp(0.7, 2.8);
+            let pet_anchor = Vec2::new(
+                stage_logical.0 as f32 * 0.50,
+                stage_logical.1 as f32 * 0.725,
+            );
+            let mut shadow = pack.manifest.display.shadow;
+            if !config.shadow_enabled {
+                shadow.enabled = false;
+            }
+            let effects = if config.effects_enabled {
+                preview_effects_for(
+                    action,
+                    self.elapsed,
+                    pet_anchor,
+                    self.sim_cursor_local,
+                    preview_scale,
+                )
+            } else {
+                Vec::new()
+            };
             let req = RenderRequest {
                 logical_size: stage_logical,
                 dpi_scale: stage_dpi,
@@ -268,7 +605,7 @@ impl PetPreviewState {
                 filter: pack.manifest.display.filter,
                 anchor: pack.manifest.display.anchor,
                 shadow,
-                cursor_overlay,
+                cursor_overlay: None,
                 effects,
             };
             self.compositor.render(sprite_frame, &req)
@@ -283,7 +620,7 @@ impl PetPreviewState {
                 Some(handle) => handle.set(color_image, TextureOptions::LINEAR),
                 None => {
                     self.texture = Some(ui.ctx().load_texture(
-                        "petcursor_live_preview",
+                        "petcursor_studio_stage",
                         color_image,
                         TextureOptions::LINEAR,
                     ));
@@ -291,298 +628,386 @@ impl PetPreviewState {
             }
         }
 
-        let avail_w = ui.available_width().max(240.0);
-        let stage_h =
-            (avail_w * (stage_logical.1 as f32 / stage_logical.0 as f32)).clamp(155.0, 195.0);
-        let (rect, response) =
-            ui.allocate_exact_size(EguiVec2::new(avail_w, stage_h), Sense::click_and_drag());
-
-        draw_stage_backdrop(ui.painter(), rect, self.backdrop);
-
         if let Some(tex) = &self.texture {
             ui.painter().image(
                 tex.id(),
                 rect,
-                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
         }
 
-        // Interactive click & pointer direction inside stage.
-        if let Some(pos) = response.interact_pointer_pos() {
-            let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-            let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-            self.sim_cursor_local =
-                Vec2::new(nx * stage_logical.0 as f32, ny * stage_logical.1 as f32);
-            let delta = self.sim_cursor_local - pet_anchor;
-            if delta.length() > 14.0 {
-                self.direction = Direction8::from_angle(delta.y.atan2(delta.x));
-            }
-        }
-        if response.clicked_by(egui::PointerButton::Primary) {
-            self.trigger_simulated(PetAction::PawLeft, 0.45);
-            emitted_action = Some(PetAction::PawLeft);
-        } else if response.clicked_by(egui::PointerButton::Secondary) {
-            self.trigger_simulated(PetAction::PawRight, 0.45);
-            emitted_action = Some(PetAction::PawRight);
-        }
-
-        // Subtle interactive hint overlay in bottom-left of stage.
-        let hint_color = match self.backdrop {
-            StageBackdrop::Dark => Color32::from_rgba_unmultiplied(230, 236, 248, 170),
-            _ => Color32::from_rgba_unmultiplied(45, 55, 72, 170),
+        ui.add_space(6.0);
+        let hint = if self.mode == StageMode::Live {
+            lang.t(
+                "移动跟随 · 点击三连拍爪 · 拖拽伸懒腰 · 摇晃呼噜/摔倒 · 滚轮翻滚",
+                "Move to chase · Click combo · Drag to stretch · Shake for purr/fall · Scroll to roll",
+            )
+        } else {
+            lang.t(
+                "拖动舞台旋转 360° · 点击拍爪 · 切换右侧 16 种动作与骨骼",
+                "Drag to orbit 360° · Click to paw · Explore all 16 actions & bones",
+            )
         };
-        ui.painter().text(
-            rect.left_bottom() + EguiVec2::new(8.0, -6.0),
-            egui::Align2::LEFT_BOTTOM,
-            lang.t("点击画布拍爪 · 拖动调朝向", "Click to paw · Drag to aim"),
-            egui::FontId::proportional(11.0),
-            hint_color,
+        ui.label(
+            egui::RichText::new(hint)
+                .size(12.0)
+                .color(palette::INK_MUTED),
         );
 
-        ui.add_space(5.0);
+        emitted
+    }
 
-        // Playback controls: Play/Pause, Step Prev/Next, Frame Counter, Speed pills.
-        egui::Frame::group(ui.style())
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(7))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let play_label = if self.playing {
-                        lang.t("暂停", "Pause")
-                    } else {
-                        lang.t("播放", "Play")
-                    };
-                    if ui.button(play_label).clicked() {
-                        self.playing = !self.playing;
-                        if self.playing {
-                            self.manual_frame = None;
+    fn render_inspector_panel(
+        &mut self,
+        ui: &mut Ui,
+        pack: &LoadedPetPack,
+        lang: Lang,
+        panel_w: f32,
+    ) -> Option<PetAction> {
+        let mut emitted = None;
+        let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
+
+        // 1. All 16 Action Pills in a clean wrapping cloud (matching `06-spritesheet-player.png`).
+        ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 6.0);
+        ui.horizontal_wrapped(|ui| {
+            for clip in STUDIO_CLIPS {
+                let selected = self.clip == clip;
+                let label = clip_label(clip, lang);
+                if pill_button(ui, label, selected).clicked() {
+                    self.select_clip(clip);
+                    emitted = Some(clip.to_pet_action());
+                }
+            }
+        });
+
+        ui.add_space(18.0);
+
+        // 2. Transport row: Circular `<`, `Play/Pause`, `>` buttons + tabular Frame X of N.
+        let count = self.frame_count(pack).max(1);
+        let current_idx = self.current_frame_index(pack);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if icon_circle_button(ui, 38.0, false, |p, c, r, col| {
+                paint_chevron_icon(p, c, r, col, false);
+            })
+            .on_hover_text(lang.t("上一帧", "Previous frame"))
+            .clicked()
+            {
+                self.mode = StageMode::Inspect;
+                self.step_frame(pack, -1);
+            }
+
+            if icon_circle_button(ui, 38.0, false, |p, c, r, col| {
+                paint_play_pause_icon(p, c, r, col, self.playing);
+            })
+            .on_hover_text(if self.playing {
+                lang.t("暂停", "Pause")
+            } else {
+                lang.t("播放", "Play")
+            })
+            .clicked()
+            {
+                self.mode = StageMode::Inspect;
+                self.playing = !self.playing;
+                if self.playing {
+                    self.manual_frame = None;
+                }
+            }
+
+            if icon_circle_button(ui, 38.0, false, |p, c, r, col| {
+                paint_chevron_icon(p, c, r, col, true);
+            })
+            .on_hover_text(lang.t("下一帧", "Next frame"))
+            .clicked()
+            {
+                self.mode = StageMode::Inspect;
+                self.step_frame(pack, 1);
+            }
+
+            ui.add_space(8.0);
+            let counter = if lang.is_zh() {
+                format!("第 {} / {} 帧", current_idx + 1, count)
+            } else {
+                format!("Frame {} of {}", current_idx + 1, count)
+            };
+            ui.label(
+                egui::RichText::new(counter)
+                    .size(13.5)
+                    .color(palette::INK_MUTED),
+            );
+        });
+
+        ui.add_space(6.0);
+
+        // 3. Slim studio frame scrubber (`#CFCFCC` 6px track, `#050505` thumb with `#F6F6F3` ring).
+        let mut frame_f = current_idx as f32;
+        let max_f = (count.saturating_sub(1)).max(1) as f32;
+        if studio_slider(ui, &mut frame_f, 0.0..=max_f, 1.0, panel_w - 4.0, false).changed() {
+            self.mode = StageMode::Inspect;
+            self.set_manual_frame(pack, frame_f.round() as usize);
+        }
+
+        ui.add_space(18.0);
+
+        // 4. Bottom control cluster: 3×3 Circular 8-Direction Vector Compass + Speed & Show Bones.
+        ui.horizontal_top(|ui| {
+            // Left: 3×3 Circular Vector Arrow Compass (`#dirs`)
+            let cell = 38.0_f32;
+            let gap = 6.0_f32;
+            let grid_dirs: [[Option<(Direction8, f32)>; 3]; 3] = [
+                [
+                    Some((Direction8::NorthWest, -3.0 * FRAC_PI_4)),
+                    Some((Direction8::North, -2.0 * FRAC_PI_4)),
+                    Some((Direction8::NorthEast, -FRAC_PI_4)),
+                ],
+                [
+                    Some((Direction8::West, std::f32::consts::PI)),
+                    None,
+                    Some((Direction8::East, 0.0)),
+                ],
+                [
+                    Some((Direction8::SouthWest, 3.0 * FRAC_PI_4)),
+                    Some((Direction8::South, 2.0 * FRAC_PI_4)),
+                    Some((Direction8::SouthEast, FRAC_PI_4)),
+                ],
+            ];
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = EguiVec2::new(gap, gap);
+                for row in grid_dirs {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = EguiVec2::new(gap, gap);
+                        for cell_opt in row {
+                            if let Some((dir, arrow_ang)) = cell_opt {
+                                let selected = self.direction == dir;
+                                if icon_circle_button(ui, cell, selected, |p, c, r, col| {
+                                    paint_direction_arrow_icon(p, c, r, col, arrow_ang);
+                                })
+                                .on_hover_text(direction_short_label(dir, lang))
+                                .clicked()
+                                {
+                                    self.mode = StageMode::Inspect;
+                                    self.set_direction(dir);
+                                }
+                            } else {
+                                // Subtle center anchor dot matching `#dirs p:after`.
+                                let (r, _) =
+                                    ui.allocate_exact_size(EguiVec2::splat(cell), Sense::hover());
+                                ui.painter()
+                                    .circle_filled(r.center(), 3.8, palette::DOT_INACTIVE);
+                            }
                         }
-                    }
-                    if ui
-                        .button("|<")
-                        .on_hover_text(lang.t("上一帧", "Previous frame"))
-                        .clicked()
-                    {
-                        self.step_frame(pack, -1);
-                    }
-                    if ui
-                        .button(">|")
-                        .on_hover_text(lang.t("下一帧", "Next frame"))
-                        .clicked()
-                    {
-                        self.step_frame(pack, 1);
-                    }
+                    });
+                }
+            });
 
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}/{} · {:.0} fps",
-                            lang.t("帧", "F"),
-                            frame_idx + 1,
-                            frame_count,
-                            clip.fps
-                        ))
-                        .monospace()
-                        .size(12.0),
-                    );
-                });
+            ui.add_space(24.0);
 
-                ui.add_space(4.0);
+            // Right: Speed pills (`0.25x`, `0.5x`, `1x`) + `Show bones` amber toggle pill.
+            ui.vertical(|ui| {
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(lang.t("倍速", "Speed")).size(12.0));
-                    for preset in [0.25f32, 0.5, 1.0, 1.5, 2.0] {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (preset, label) in [(0.25_f32, "0.25x"), (0.5, "0.5x"), (1.0, "1x")] {
                         let selected = (self.speed - preset).abs() < 0.05;
-                        if ui
-                            .selectable_label(selected, format!("{preset}x"))
-                            .clicked()
-                        {
+                        if pill_button(ui, label, selected).clicked() {
                             self.speed = preset;
                         }
                     }
                 });
+
+                ui.add_space(10.0);
+
+                if is_procedural {
+                    let bones_label = lang.t("显示骨骼", "Show bones");
+                    if pill_button(ui, bones_label, self.show_bones).clicked() {
+                        self.show_bones = !self.show_bones;
+                    }
+                }
             });
-
-        ui.add_space(5.0);
-
-        // 10 Action Switcher Pills.
-        ui.label(
-            egui::RichText::new(
-                lang.t("动作预览（10 种核心动作）", "Actions (10 Core Animations)"),
-            )
-            .strong()
-            .size(12.5),
-        );
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            for action in PREVIEW_ACTIONS {
-                let selected = self.action == action;
-                let has_native = pack.has_action(action);
-                let mut text = egui::RichText::new(action_label(action, lang)).size(12.0);
-                if !has_native {
-                    text = text.italics();
-                }
-                let btn = ui.selectable_label(selected, text);
-                if btn.clicked() {
-                    self.select_action(action);
-                }
-                if !has_native {
-                    btn.on_hover_text(lang.t(
-                        "当前宠物包未单独绘制此动作，自动回退播放",
-                        "Not natively authored in this pack; uses fallback chain",
-                    ));
-                }
-            }
         });
 
-        ui.add_space(5.0);
-
-        // Bottom split: 8-Direction Compass Pad + Quick Simulation Triggers.
-        ui.columns(2, |cols| {
-            cols[0].label(
-                egui::RichText::new(lang.t("8 方向朝向", "8-Way Facing"))
-                    .strong()
-                    .size(12.5),
-            );
-            cols[0].add_space(4.0);
-            let grid_dirs: [[Option<Direction8>; 3]; 3] = [
-                [
-                    Some(Direction8::NorthWest),
-                    Some(Direction8::North),
-                    Some(Direction8::NorthEast),
-                ],
-                [Some(Direction8::West), None, Some(Direction8::East)],
-                [
-                    Some(Direction8::SouthWest),
-                    Some(Direction8::South),
-                    Some(Direction8::SouthEast),
-                ],
-            ];
-            egui::Grid::new("preview_compass_grid")
-                .spacing([3.0, 3.0])
-                .min_col_width(44.0)
-                .show(&mut cols[0], |ui| {
-                    for row in grid_dirs {
-                        for cell in row {
-                            if let Some(dir) = cell {
-                                let selected = self.direction == dir;
-                                if ui
-                                    .add_sized(
-                                        [46.0, 24.0],
-                                        egui::Button::selectable(
-                                            selected,
-                                            egui::RichText::new(direction_short_label(dir, lang))
-                                                .size(11.0),
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    self.direction = dir;
-                                }
-                            } else {
-                                ui.centered_and_justified(|ui| {
-                                    ui.label(egui::RichText::new("•").weak());
-                                });
-                            }
-                        }
-                        ui.end_row();
-                    }
-                });
-
-            cols[1].label(
-                egui::RichText::new(lang.t("模拟交互", "Simulate Input"))
-                    .strong()
-                    .size(12.5),
-            );
-            cols[1].add_space(4.0);
-            if cols[1]
-                .add_sized(
-                    [cols[1].available_width(), 24.0],
-                    egui::Button::new(lang.t("左键拍爪", "Left Click Paw")),
-                )
-                .clicked()
-            {
-                self.trigger_simulated(PetAction::PawLeft, 0.45);
-                emitted_action = Some(PetAction::PawLeft);
-            }
-            if cols[1]
-                .add_sized(
-                    [cols[1].available_width(), 24.0],
-                    egui::Button::new(lang.t("轻晃呼噜 (爱心)", "Gentle Shake (Purr)")),
-                )
-                .clicked()
-            {
-                self.trigger_simulated(PetAction::Purr, 1.3);
-                emitted_action = Some(PetAction::Purr);
-            }
-            if cols[1]
-                .add_sized(
-                    [cols[1].available_width(), 24.0],
-                    egui::Button::new(lang.t("剧烈摇晃 (晕星)", "Vigorous Shake (Fall)")),
-                )
-                .clicked()
-            {
-                self.trigger_simulated(PetAction::Fall, 1.2);
-                emitted_action = Some(PetAction::Fall);
-            }
-
-            if config.cursor_mode == CursorMode::Replace {
-                cols[1].add_space(4.0);
-                cols[1].horizontal(|ui| {
-                    for (kind, name) in [
-                        (CursorKind::Arrow, lang.t("圆点", "Dot")),
-                        (CursorKind::IBeam, "I-Beam"),
-                        (CursorKind::PointingHand, lang.t("手形", "Hand")),
-                    ] {
-                        if ui
-                            .selectable_label(self.cursor_kind == kind, name)
-                            .clicked()
-                        {
-                            self.cursor_kind = kind;
-                        }
-                    }
-                });
-            }
-        });
-
-        emitted_action
+        emitted
     }
 }
 
-fn draw_stage_backdrop(painter: &egui::Painter, rect: Rect, backdrop: StageBackdrop) {
-    let radius = CornerRadius::same(10);
-    match backdrop {
-        StageBackdrop::Light => {
-            painter.rect_filled(rect, radius, Color32::from_rgb(245, 247, 250));
-        }
-        StageBackdrop::Dark => {
-            painter.rect_filled(rect, radius, Color32::from_rgb(26, 30, 38));
-        }
-        StageBackdrop::Checker => {
-            painter.rect_filled(rect, radius, Color32::from_rgb(236, 240, 246));
-            let cell = 14.0;
-            let cols = (rect.width() / cell).ceil() as i32;
-            let rows = (rect.height() / cell).ceil() as i32;
-            let alt = Color32::from_rgb(224, 230, 238);
-            let clipped = painter.with_clip_rect(rect);
-            for r in 0..rows {
-                for c in 0..cols {
-                    if (r + c) % 2 == 1 {
-                        let min =
-                            egui::pos2(rect.min.x + c as f32 * cell, rect.min.y + r as f32 * cell);
-                        let tile = Rect::from_min_size(min, EguiVec2::splat(cell));
-                        clipped.rect_filled(tile, CornerRadius::ZERO, alt);
-                    }
-                }
+/// Renders a crisp 3D procedural portrait `ColorImage` masked into a clean circle
+/// for circular coat avatar buttons and pack tiles.
+pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<ColorImage> {
+    let mut comp = Compositor::new();
+    let mut pose = eval_clip(ClipId::Sit, 0.0, -0.35);
+    pose.root.yaw = -0.30;
+    pose.head.yaw = 0.24;
+    pose.head.roll = 0.05;
+
+    let logical = (size_px / 2).clamp(40, 128);
+    let scale = (logical as f32) / 68.0;
+    let req = ProceduralRenderRequest {
+        logical_size: (logical, logical),
+        dpi_scale: 2.0,
+        pet_pos: Vec2::new((logical as f32) * 0.50, (logical as f32) * 1.07),
+        pet_scale: scale,
+        coat,
+        outline: false,
+        rim: true,
+        shadow: false,
+        fx: false,
+        debug_bones: false,
+        cursor_overlay: None,
+        distant_hotspot: None,
+        click_ripples: Vec::new(),
+    };
+
+    let pixmap = comp.render_procedural(&pose, &req).ok()?;
+    let w = pixmap.width() as usize;
+    let h = pixmap.height() as usize;
+    let src = pixmap.data();
+    let mut out = vec![0u8; w * h * 4];
+
+    let cx = (w as f32) * 0.5;
+    let cy = (h as f32) * 0.5;
+    let radius = (w.min(h) as f32) * 0.485;
+    // Soft warm studio disc backing inside the circular portrait (`#E3E3DE`).
+    let bg_r = 227.0f32;
+    let bg_g = 227.0f32;
+    let bg_b = 222.0f32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let mask = (radius + 0.75 - dist).clamp(0.0, 1.5) / 1.5;
+            if mask <= 0.0 {
+                continue;
             }
+            let idx = (y * w + x) * 4;
+            // Source pixmap is premultiplied RGBA; composite over opaque warm backing.
+            let sr = src[idx] as f32;
+            let sg = src[idx + 1] as f32;
+            let sb = src[idx + 2] as f32;
+            let sa = (src[idx + 3] as f32) / 255.0;
+            let inv_a = 1.0 - sa;
+            let cr = (sr + bg_r * inv_a).clamp(0.0, 255.0);
+            let cg = (sg + bg_g * inv_a).clamp(0.0, 255.0);
+            let cb = (sb + bg_b * inv_a).clamp(0.0, 255.0);
+
+            out[idx] = (cr * mask).round() as u8;
+            out[idx + 1] = (cg * mask).round() as u8;
+            out[idx + 2] = (cb * mask).round() as u8;
+            out[idx + 3] = (255.0 * mask).round() as u8;
         }
     }
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, Color32::from_rgb(203, 213, 225)),
-        egui::StrokeKind::Inside,
-    );
+
+    Some(ColorImage::from_rgba_premultiplied([w, h], &out))
+}
+
+const ALL_DIRECTIONS: [Direction8; 8] = [
+    Direction8::North,
+    Direction8::NorthEast,
+    Direction8::East,
+    Direction8::SouthEast,
+    Direction8::South,
+    Direction8::SouthWest,
+    Direction8::West,
+    Direction8::NorthWest,
+];
+
+/// Converts compass `Direction8` into the 3D rig `yaw` radian heading (`0` = South toward camera,
+/// `+PI/2` = East right, `-PI/2` = West left, `PI` = North away from camera).
+pub fn direction_to_yaw(dir: Direction8) -> f64 {
+    match dir {
+        Direction8::South => 0.0,
+        Direction8::SouthEast => PI * 0.25,
+        Direction8::East => PI * 0.5,
+        Direction8::NorthEast => PI * 0.75,
+        Direction8::North => PI,
+        Direction8::NorthWest => -PI * 0.75,
+        Direction8::West => -PI * 0.5,
+        Direction8::SouthWest => -PI * 0.25,
+    }
+}
+
+/// Maps a continuous rig `yaw` back to the nearest `Direction8`.
+pub fn yaw_to_direction(yaw: f64) -> Direction8 {
+    let w = wrap_angle_f64(yaw);
+    let sector = ((w / (PI * 0.25)).round() as i32).rem_euclid(8);
+    match sector {
+        0 => Direction8::South,
+        1 => Direction8::SouthEast,
+        2 => Direction8::East,
+        3 => Direction8::NorthEast,
+        4 => Direction8::North,
+        5 => Direction8::NorthWest,
+        6 => Direction8::West,
+        _ => Direction8::SouthWest,
+    }
+}
+
+/// Discrete scrubber frame counts for all 16 procedural clips (matching the studio cadence).
+pub const fn procedural_frame_count(clip: ClipId) -> usize {
+    match clip {
+        ClipId::Idle | ClipId::Sit => 32,
+        ClipId::Walk | ClipId::Loading | ClipId::Stretch | ClipId::Sleep => 16,
+        ClipId::Run | ClipId::Roll => 12,
+        ClipId::LieDown | ClipId::Wake | ClipId::Purr360 => 20,
+        ClipId::SpinFall => 24,
+        ClipId::PawLeft | ClipId::PawRight | ClipId::PawBoth | ClipId::Meow => 12,
+    }
+}
+
+fn turntable_dot_pos(center: Pos2, rx: f32, ry: f32, dir: Direction8) -> Pos2 {
+    let yaw = direction_to_yaw(dir) as f32;
+    let ring = 0.87;
+    Pos2::new(
+        center.x + rx * ring * yaw.sin(),
+        center.y + ry * ring * yaw.cos(),
+    )
+}
+
+fn draw_studio_turntable(
+    painter: &egui::Painter,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    active_dir: Direction8,
+    show_active_dot: bool,
+) {
+    // 22° tilted floor disc (`#E0E0DD`).
+    let mut disc_pts = Vec::with_capacity(64);
+    for i in 0..64 {
+        let a = (i as f32 / 64.0) * std::f32::consts::TAU;
+        disc_pts.push(Pos2::new(center.x + rx * a.cos(), center.y + ry * a.sin()));
+    }
+    painter.add(Shape::convex_polygon(
+        disc_pts,
+        palette::STAGE_DISC,
+        egui::Stroke::NONE,
+    ));
+
+    // 8 tilted perimeter compass markers (active marker becomes warm amber oval `#E9B53A`).
+    for dir in ALL_DIRECTIONS {
+        let pos = turntable_dot_pos(center, rx, ry, dir);
+        let is_active = show_active_dot && dir == active_dir;
+        let dot_rx = if is_active { 6.2 } else { 2.6 };
+        let dot_ry = dot_rx * (SIN_ELEV as f32 * 1.15);
+        let col = if is_active {
+            palette::AMBER
+        } else {
+            palette::DOT_INACTIVE
+        };
+        let mut pts = Vec::with_capacity(20);
+        for i in 0..20 {
+            let a = (i as f32 / 20.0) * std::f32::consts::TAU;
+            pts.push(Pos2::new(
+                pos.x + dot_rx * a.cos(),
+                pos.y + dot_ry * a.sin(),
+            ));
+        }
+        painter.add(Shape::convex_polygon(pts, col, egui::Stroke::NONE));
+    }
 }
 
 fn preview_effects_for(
@@ -636,11 +1061,11 @@ mod tests {
     use petcursor_pack::{builtin_pack, BUILTIN_BLACK_CAT_ID};
 
     #[test]
-    fn preview_supports_10_actions_and_frame_stepping() {
-        assert_eq!(PREVIEW_ACTIONS.len(), 10);
+    fn studio_stage_supports_all_16_clips_compass_and_frame_stepping() {
+        assert_eq!(STUDIO_CLIPS.len(), 16);
         let pack = builtin_pack(BUILTIN_BLACK_CAT_ID).expect("black cat");
         let mut state = PetPreviewState::new();
-        assert_eq!(state.action, PetAction::Idle);
+        assert_eq!(state.clip, ClipId::Walk);
         assert!(state.playing);
 
         state.step_frame(&pack, 1);
@@ -648,11 +1073,19 @@ mod tests {
         assert_eq!(state.current_frame_index(&pack), 1);
 
         state.step_frame(&pack, -2);
-        let (clip, _) = pack.resolve_clip(PetAction::Idle);
-        assert_eq!(state.current_frame_index(&pack), clip.frame_count() - 1);
+        assert_eq!(
+            state.current_frame_index(&pack),
+            procedural_frame_count(ClipId::Walk) - 1
+        );
 
-        state.trigger_simulated(PetAction::Purr, 1.0);
-        assert_eq!(state.action, PetAction::Purr);
-        assert!(state.playing);
+        for dir in ALL_DIRECTIONS {
+            assert_eq!(yaw_to_direction(direction_to_yaw(dir)), dir);
+        }
+
+        state.show_bones = true;
+        assert!(state.show_bones);
+
+        let avatar = render_coat_avatar_image(ProceduralCoat::Orange, 96);
+        assert!(avatar.is_some());
     }
 }
