@@ -70,21 +70,6 @@ pub const fn clip_label(clip: ClipId, lang: Lang) -> &'static str {
     }
 }
 
-/// Returns a coat-aware studio label for all 16 clips (showing dog wording for `皮蛋`).
-pub const fn clip_label_for_coat(clip: ClipId, lang: Lang, is_shiba: bool) -> &'static str {
-    if is_shiba {
-        match (clip, lang) {
-            (ClipId::Meow, Lang::Zh) => "汪叫",
-            (ClipId::Meow, Lang::En) => "Woof",
-            (ClipId::Purr360, Lang::Zh) => "欢快转圈",
-            (ClipId::Purr360, Lang::En) => "Happy turn",
-            _ => clip_label(clip, lang),
-        }
-    } else {
-        clip_label(clip, lang)
-    }
-}
-
 /// Returns a bilingual human-readable label for a `PetAction`.
 pub const fn action_label(action: PetAction, lang: Lang) -> &'static str {
     match (action, lang) {

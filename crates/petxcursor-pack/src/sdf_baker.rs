@@ -160,14 +160,12 @@ pub(crate) enum CoatPattern {
     Tabby,
     Tuxedo,
     Calico,
-    ShibaBlackTan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CatAccessory {
     None,
     BowTie,
-    RedScarf,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -276,28 +274,6 @@ impl CatStyle {
             accessory: CatAccessory::None,
             accessory_color: Rgb::from_u8(216, 58, 52),
             chub: 1.05,
-        }
-    }
-
-    /// Black-and-tan Mameshiba (`皮蛋` / `Pidan`) with cream Urajiro markings, twin bean eyebrows, and red knitted scarf.
-    pub const fn pidan() -> Self {
-        Self {
-            pattern: CoatPattern::ShibaBlackTan,
-            fur_primary: Rgb::from_u8(22, 22, 26),
-            fur_secondary: Rgb::from_u8(235, 219, 195),
-            fur_tertiary: Rgb::from_u8(212, 169, 126),
-            belly_tint: Some(Rgb::from_u8(235, 219, 195)),
-            eye_iris: Rgb::from_u8(16, 15, 20),
-            eye_pupil: Rgb::from_u8(245, 245, 250),
-            pupil_ratio: 0.35,
-            eye_scale: 1.06,
-            inner_ear: Rgb::from_u8(233, 214, 186),
-            nose_color: Some(Rgb::from_u8(18, 17, 21)),
-            outline: Rgb::from_u8(248, 248, 245),
-            outline_width: 3.1,
-            accessory: CatAccessory::RedScarf,
-            accessory_color: Rgb::from_u8(200, 30, 68),
-            chub: 1.08,
         }
     }
 }
@@ -1089,60 +1065,6 @@ fn build_scene(
             1.0,
             0.0,
         );
-    } else if style.accessory == CatAccessory::RedScarf {
-        let neck_mid = pose.chest.mix(pose.head, 0.42);
-        let neck_dir = pose.head.sub(pose.chest).norm();
-        let front_dir = V3::new(neck_dir.z, 0.0, -neck_dir.x + 0.001).norm();
-        let r_collar = 13.4 * style.chub.max(head_scale);
-        let mut prev = neck_mid.add(front_dir.mul(r_collar * 0.92));
-        for i in 1..=10 {
-            let a = (i as f32 / 10.0) * 2.0 * PI;
-            let q = neck_mid.add(front_dir.mul(a.cos() * 0.92 * r_collar).add(V3::new(
-                0.0,
-                a.sin() * r_collar,
-                0.0,
-            )));
-            push_prim(
-                prev,
-                3.6,
-                q,
-                3.6,
-                BodyPart::Accessory,
-                0.0,
-                V3::new(0.0, 0.0, 1.0),
-                0.0,
-                1.0,
-                0.0,
-            );
-            prev = q;
-        }
-        let knot = neck_mid
-            .add(front_dir.mul(r_collar + 2.0))
-            .sub(neck_dir.mul(2.0));
-        push_prim(
-            knot.add(V3::new(0.0, -2.5, 0.0)),
-            4.2,
-            knot.add(V3::new(0.0, 2.5, 0.0)),
-            4.2,
-            BodyPart::Accessory,
-            0.0,
-            V3::new(0.0, 0.0, 1.0),
-            0.0,
-            1.0,
-            0.0,
-        );
-        push_prim(
-            knot.add(V3::new(0.0, -1.2, 0.0)),
-            3.6,
-            knot.add(V3::new(-4.0, -3.6, -12.0)),
-            4.0,
-            BodyPart::AccessoryAccent,
-            0.0,
-            V3::new(0.0, 0.0, 1.0),
-            0.0,
-            1.0,
-            0.0,
-        );
     }
 
     let (head_center, _) = proj(to_world(head_pt(1.2, 0.0, 0.0)));
@@ -1418,45 +1340,6 @@ fn shade_pixel(p: V2, scene: &BakedScene, unit_scale: f32) -> ([f32; 4], bool) {
                     }
                     col = col.mix(style.fur_secondary, m_orange.clamp(0.0, 1.0));
                     col = col.mix(style.fur_tertiary, m_dark.clamp(0.0, 1.0));
-                }
-                CoatPattern::ShibaBlackTan => {
-                    let mut m_cream = 0.0_f32;
-                    let mut m_tan = 0.0_f32;
-                    match w.part {
-                        BodyPart::Torso => {
-                            m_cream = smoothstep(0.14, 0.28, -dorsal - 0.10);
-                        }
-                        BodyPart::Neck => {
-                            m_cream = smoothstep(0.04, 0.18, -dorsal - 0.06);
-                        }
-                        BodyPart::Paw => m_cream = 1.0,
-                        BodyPart::ForeLower | BodyPart::HindLower => {
-                            m_tan = smoothstep(0.18, 0.42, bone_t);
-                            m_cream = smoothstep(0.76, 0.88, bone_t);
-                        }
-                        BodyPart::Tail => {
-                            m_cream = smoothstep(0.20, 0.45, -dorsal + 0.12);
-                        }
-                        BodyPart::Head if hh > 0.0 && f > 0.0 => {
-                            let cheeks = smoothstep(
-                                0.0,
-                                0.08,
-                                0.50 - V2::new(l.abs() * 0.92 - 0.14, u + 0.36).len(),
-                            );
-                            let muzzle =
-                                smoothstep(0.0, 0.06, 0.42 - V2::new(l * 0.85, u + 0.32).len());
-                            let brows = smoothstep(
-                                0.0,
-                                0.05,
-                                0.15 - V2::new((l.abs() - 0.34) * 1.1, u - 0.42).len(),
-                            );
-                            m_cream = cheeks.max(muzzle);
-                            m_tan = brows;
-                        }
-                        _ => {}
-                    }
-                    col = col.mix(style.fur_tertiary, m_tan.clamp(0.0, 1.0));
-                    col = col.mix(style.fur_secondary, m_cream.clamp(0.0, 1.0));
                 }
             }
 

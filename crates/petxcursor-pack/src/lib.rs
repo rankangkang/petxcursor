@@ -11,7 +11,7 @@ pub use atlas::{
 pub use builtin::{
     builtin_pack, builtin_pack_ids, builtin_summaries, render_builtin_app_icon_ico,
     render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
-    BUILTIN_ORANGE_CAT_ID, BUILTIN_PIDAN_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 pub use loader::{
     export_pack_template, format_pack_error, import_pack_to_dir, list_all_pack_summaries,

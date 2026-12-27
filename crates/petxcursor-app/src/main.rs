@@ -14,7 +14,7 @@ mod watchdog_win;
 use petxcursor_pack::{
     export_pack_template, load_pack_from_dir, render_builtin_app_icon_ico,
     render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
-    BUILTIN_ORANGE_CAT_ID, BUILTIN_PIDAN_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use std::env;
 use std::path::PathBuf;
@@ -102,7 +102,7 @@ fn main() -> ExitCode {
                         continue;
                     } else {
                         eprintln!(
-                            "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID} | {BUILTIN_PIDAN_ID})"
+                            "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})"
                         );
                         return ExitCode::FAILURE;
                     }
@@ -257,7 +257,7 @@ fn launch_resident(args: &[String]) -> ExitCode {
             "--pack" => {
                 let Some(id) = args.get(i + 1) else {
                     eprintln!(
-                        "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID} | {BUILTIN_PIDAN_ID})"
+                        "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})"
                     );
                     return ExitCode::FAILURE;
                 };
@@ -435,7 +435,6 @@ fn render_studio_app_icon_png(pack_id: &str, size: u32) -> Option<Vec<u8>> {
         shadow: true,
         fx: false,
         debug_bones: false,
-        bubble_zh: false,
         view_bounds: Some([0.0, 0.0, s, s]),
     };
     let _ = rig.draw(&mut pm, &pose, &opts);

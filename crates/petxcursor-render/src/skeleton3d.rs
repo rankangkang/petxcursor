@@ -23,22 +23,6 @@ pub const EAR_TIP_Y: f64 = 41.0;
 pub const EAR_TIP_Z: f64 = -2.5;
 pub const EAR_HEIGHT: f64 = 25.0;
 
-/// Species-specific Shiba anatomy constants (compact Mameshiba, short equilateral ears, plush donut tail).
-pub const SHIBA_EAR_TIP_X: f64 = 16.8;
-pub const SHIBA_EAR_TIP_Y: f64 = 30.8;
-pub const SHIBA_EAR_TIP_Z: f64 = 3.4;
-pub const SHIBA_EAR_HEIGHT: f64 = 15.2;
-pub const SHIBA_TAIL_LEN: f64 = 45.0;
-pub const SHIBA_HEAD_SCALE: f64 = HEAD_SCALE * 1.03;
-
-/// Species anatomy profile controlling ear geometry, limb proportions, and tail curl.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SpeciesAnatomy {
-    #[default]
-    Cat,
-    Shiba,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Vec3 {
     pub x: f64,
@@ -246,75 +230,26 @@ fn ear_taper(d: f64, scale: f64, power: f64) -> f64 {
     scale * (1.0 - (1.0 - u).powf(power)).powf(0.86)
 }
 
-/// Ear height in head-local units for a given species.
-#[inline]
-pub const fn ear_height_for_species(species: SpeciesAnatomy) -> f64 {
-    match species {
-        SpeciesAnatomy::Cat => EAR_HEIGHT,
-        SpeciesAnatomy::Shiba => SHIBA_EAR_HEIGHT,
-    }
-}
-
 /// Evaluates sculpted 3D ear cross-section at distance `d` from tip (`LA` in `app.js`).
 pub fn eval_ear_slice(side: f64, ear: &EarPose, d: f64) -> EarSlice {
-    eval_ear_slice_for_species(side, ear, d, SpeciesAnatomy::Cat)
-}
+    let o = 1.0 + ear_taper(d, 10.4, 1.9);
+    let i = 1.0 + ear_taper(d, 12.5, 1.6);
+    let th = 1.0 + ear_taper(d, 9.5, 1.5);
+    let k = smoothstep_f64(-34.0, -10.0, -d);
 
-/// Evaluates sculpted 3D ear cross-section tailored for `Cat` or `Shiba` anatomy.
-pub fn eval_ear_slice_for_species(
-    side: f64,
-    ear: &EarPose,
-    d: f64,
-    species: SpeciesAnatomy,
-) -> EarSlice {
-    let (o, i, th, k, ax, ay, az, piv_x, piv_y, piv_z, splay_bias) = match species {
-        SpeciesAnatomy::Cat => {
-            let o = 1.0 + ear_taper(d, 10.4, 1.9);
-            let i = 1.0 + ear_taper(d, 12.5, 1.6);
-            let th = 1.0 + ear_taper(d, 9.5, 1.5);
-            let k = smoothstep_f64(-34.0, -10.0, -d);
-            (
-                o,
-                i,
-                th,
-                k,
-                EAR_TIP_X + (o - i) * 0.5,
-                EAR_TIP_Y - d,
-                EAR_TIP_Z + 0.06 * d,
-                15.0,
-                13.0,
-                -2.0,
-                0.0,
-            )
-        }
-        SpeciesAnatomy::Shiba => {
-            // Shorter (~62% of cat height), sturdy equilateral Shiba ears tilted gently forward,
-            // slim enough in side profile to reveal the rounded cranium cleanly behind the ear.
-            let o = 3.0 + ear_taper(d * 1.48, 10.6, 1.45);
-            let i = 3.0 + ear_taper(d * 1.48, 11.8, 1.38);
-            let th = 1.8 + ear_taper(d * 1.55, 5.2, 1.45);
-            let k = smoothstep_f64(-24.0, -7.0, -d);
-            (
-                o,
-                i,
-                th,
-                k,
-                SHIBA_EAR_TIP_X + (o - i) * 0.40,
-                SHIBA_EAR_TIP_Y - d,
-                SHIBA_EAR_TIP_Z - 0.14 * d,
-                16.2,
-                13.0,
-                -0.6,
-                0.22,
-            )
-        }
-    };
+    let ax = EAR_TIP_X + (o - i) * 0.5;
+    let ay = EAR_TIP_Y - d;
+    let az = EAR_TIP_Z + 0.06 * d;
+
+    const PIV_X: f64 = 15.0;
+    const PIV_Y: f64 = 13.0;
+    const PIV_Z: f64 = -2.0;
 
     let a = -ear.pitch * k;
-    let b = -(ear.splay + splay_bias) * k;
-    let mut wx = ax - piv_x;
-    let mut wy = ay - piv_y;
-    let mut wz = az - piv_z;
+    let b = -ear.splay * k;
+    let mut wx = ax - PIV_X;
+    let mut wy = ay - PIV_Y;
+    let mut wz = az - PIV_Z;
 
     let ca = a.cos();
     let sa = a.sin();
@@ -331,9 +266,9 @@ pub fn eval_ear_slice_for_species(
     wy = ny2;
 
     EarSlice {
-        x: side * (piv_x + wx),
-        y: piv_y + wy,
-        z: piv_z + wz,
+        x: side * (PIV_X + wx),
+        y: PIV_Y + wy,
+        z: PIV_Z + wz,
         hw: (o + i) * 0.5,
         th,
         a,
@@ -400,23 +335,9 @@ pub fn tail_radius(idx_f: f64) -> f64 {
     mix_f64(TAIL_R0, TAIL_R1, (idx_f / TAIL_SEGMENTS as f64).powf(0.9))
 }
 
-#[inline]
-pub fn tail_radius_for_species(idx_f: f64, species: SpeciesAnatomy) -> f64 {
-    match species {
-        SpeciesAnatomy::Cat => tail_radius(idx_f),
-        SpeciesAnatomy::Shiba => {
-            // Fluffy plush Shiba donut tail: full swelling curve with softly rounded tip.
-            let u = clamp_f64(idx_f / TAIL_SEGMENTS as f64, 0.0, 1.0);
-            let puff = 2.25 * (u * PI).sin().powf(0.75);
-            mix_f64(6.4, 4.7, u.powf(0.85)) + puff
-        }
-    }
-}
-
-/// Complete 3D solved skeleton (`fA(pose)`).
+/// Complete 3D solved cat skeleton (`fA(pose)`).
 #[derive(Debug, Clone)]
 pub struct SolvedSkeleton {
-    pub species: SpeciesAnatomy,
     pub root: Vec3,
     pub pelvis: Vec3,
     pub spine: Vec3,
@@ -503,17 +424,6 @@ pub struct SkeletonDebug {
 
 /// Solves the complete 3D cat skeleton from a 70-channel `CatPose` (`fA` in `app.js`).
 pub fn solve_skeleton(pose: &CatPose) -> SolvedSkeleton {
-    solve_skeleton_for_species(pose, SpeciesAnatomy::Cat)
-}
-
-/// Solves a complete 3D skeleton using either `Cat` or `Shiba` species anatomy.
-pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> SolvedSkeleton {
-    let is_shiba = species == SpeciesAnatomy::Shiba;
-    let head_scale = if is_shiba {
-        SHIBA_HEAD_SCALE
-    } else {
-        HEAD_SCALE
-    };
     let mut xf = RootTransform::from_pose(pose);
     let pelvis_l = Vec3::new(pose.pelvis.x, pose.pelvis.y, pose.pelvis.z);
     let chest_l = Vec3::new(pose.chest.x, pose.chest.y, pose.chest.z);
@@ -541,12 +451,7 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     back_l = back_l
         .add_scaled(spine_dir, -back_l.dot(spine_dir))
         .norm_or(Vec3::new(0.0, 1.0, 0.0));
-    let arch = if is_shiba {
-        // Proud, straight Shiba back instead of a hunched feline spine arch.
-        clamp_f64(0.35 + (28.0 - spine_len) * 0.09, -1.2, 2.0)
-    } else {
-        clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0)
-    };
+    let arch = clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0);
     let mid_l = pelvis_l.lerp(chest_l, 0.5).add_scaled(back_l, arch);
 
     // Prevent pelvis/chest from dipping through ground during roll/fall
@@ -569,14 +474,10 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
         Vec3::new(rx * cy + pz * sy, py, -rx * sy + pz * cy)
     };
 
-    let hx = xf.vec(head_rot(head_scale, 0.0, 0.0));
-    let hy = xf.vec(head_rot(0.0, head_scale, 0.0));
-    let hz = xf.vec(head_rot(0.0, 0.0, head_scale));
+    let hx = xf.vec(head_rot(HEAD_SCALE, 0.0, 0.0));
+    let hy = xf.vec(head_rot(0.0, HEAD_SCALE, 0.0));
+    let hz = xf.vec(head_rot(0.0, 0.0, HEAD_SCALE));
     let mut head_w = xf.pt(chest_l.lerp(Vec3::new(h.x, h.y, h.z), HEAD_PULL));
-    if is_shiba {
-        // Proud, alert Mameshiba head carriage when sitting upright.
-        head_w.y += 2.2 * up;
-    }
     let skull_floor = ((hx.y * SKULL_RADII[0]).powi(2)
         + (hy.y * SKULL_RADII[1]).powi(2)
         + (hz.y * SKULL_RADII[2]).powi(2))
@@ -592,15 +493,12 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     };
 
     // Legs (FL, FR, BL, BR)
-    let leg_mul = if is_shiba { 0.90 } else { 1.0 };
-    let hip_w_extra = if is_shiba { 0.35 } else { 0.0 };
-    let toe_len = if is_shiba { 5.0 } else { 6.5 };
     let solve_one_leg = |side: f64, front: bool, lp: &LegPose| -> SolvedLeg {
         let hip_l = if front {
             hip_anchor(
                 chest_l,
                 side,
-                8.6 + hip_w_extra,
+                8.6,
                 5.0 + 1.0 * up,
                 1.0 + 9.5 * up,
                 pose.chest.roll,
@@ -609,7 +507,7 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
             hip_anchor(
                 pelvis_l,
                 side,
-                9.2 + hip_w_extra + 2.0 * up,
+                9.2 + 2.0 * up,
                 5.0 - 4.0 * up,
                 2.5 * up,
                 pose.pelvis.roll,
@@ -637,21 +535,9 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
             )
             .add_scaled(side_flat, 0.28 * side);
         let (knee_l, paw_l) = if front {
-            solve_leg_ik(
-                hip_l,
-                paw_target,
-                UPPER_LEN * leg_mul,
-                FORE_LEN * leg_mul,
-                pole,
-            )
+            solve_leg_ik(hip_l, paw_target, UPPER_LEN, FORE_LEN, pole)
         } else {
-            solve_leg_ik(
-                hip_l,
-                paw_target,
-                THIGH_LEN * leg_mul,
-                SHIN_LEN * leg_mul,
-                pole,
-            )
+            solve_leg_ik(hip_l, paw_target, THIGH_LEN, SHIN_LEN, pole)
         };
         let shin_dir = paw_l
             .sub(knee_l)
@@ -669,7 +555,7 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
             knee: xf.pt(knee_l),
             paw: xf.pt(paw_l),
             foot: xf.pt(foot_l),
-            toe: xf.pt(foot_l.add_scaled(foot_dir, toe_len)),
+            toe: xf.pt(foot_l.add_scaled(foot_dir, 6.5)),
             dir: foot_dir,
             side,
             front,
@@ -684,100 +570,41 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     ];
 
     // 12-segment 3D articulated tail with real-time floor collision
-    // For Shiba anatomy, shape a plush curled ring tail arching over the back with lively wag.
     let tail_pose = &pose.tail;
-    let total_tail_len = if is_shiba { SHIBA_TAIL_LEN } else { TAIL_LEN };
-    let seg_len = total_tail_len / TAIL_SEGMENTS as f64;
-    let sleep_relax = if is_shiba {
-        clamp_f64(pose.fx.zzz, 0.0, 1.0)
-    } else {
-        0.0
-    };
-    let happy_energy = if is_shiba {
-        (pose.fx.purr.max(pose.fx.hearts) + pose.fx.meow * 0.85 + pose.eyes.happy * 0.5)
-            .clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let wag_amp = if is_shiba {
-        (tail_pose.wave.abs() * 0.95 + 0.14 + 0.34 * happy_energy) * (1.0 - 0.85 * sleep_relax)
-    } else {
-        tail_pose.wave
-    };
-    let wag_phase = if is_shiba {
-        tail_pose.phase * (1.35 + 0.9 * happy_energy)
-    } else {
-        tail_pose.phase
-    };
-    let tail_lift = if is_shiba {
-        // High, proud Shiba tail base rising boldly upward from rump, relaxing slightly when asleep.
-        mix_f64(1.68, 0.95, sleep_relax) + clamp_f64(tail_pose.lift - 0.8, -0.35, 0.4) * 0.35
-    } else {
-        tail_pose.lift
-    };
-    let tail_side = if is_shiba {
-        // Slight charming off-center Shiba curl tilt plus lively whole-tail wag!
-        let wag_base = wag_amp * wag_phase.sin() * 0.55;
-        0.26 * (1.0 - 0.5 * sleep_relax) + clamp_f64(tail_pose.side, -0.7, 0.7) * 0.25 + wag_base
-    } else {
-        tail_pose.side
-    };
-    let tail_curl_up = if is_shiba {
-        // Tight fluffy cinnamon-roll curl arching cleanly over the back (~4.65 rad).
-        mix_f64(4.65, 2.85, sleep_relax) + happy_energy * 0.25
-    } else {
-        tail_pose.curl_up
-    };
-    let tail_curl_side = if is_shiba {
-        // Slight sideways tuck so the donut silhouette reads clearly from front, 3/4, and back!
-        0.65 + clamp_f64(tail_pose.curl_side, -0.6, 0.6) * 0.22
-    } else {
-        tail_pose.curl_side
-    };
-
+    let seg_len = TAIL_LEN / TAIL_SEGMENTS as f64;
     let mut t_tan = Vec3::new(
-        -fwd_flat.x * tail_lift.cos(),
-        tail_lift.sin(),
-        -fwd_flat.z * tail_lift.cos(),
+        -fwd_flat.x * tail_pose.lift.cos(),
+        tail_pose.lift.sin(),
+        -fwd_flat.z * tail_pose.lift.cos(),
     );
     let mut t_up = Vec3::new(
-        fwd_flat.x * tail_lift.sin(),
-        tail_lift.cos(),
-        fwd_flat.z * tail_lift.sin(),
+        fwd_flat.x * tail_pose.lift.sin(),
+        tail_pose.lift.cos(),
+        fwd_flat.z * tail_pose.lift.sin(),
     );
-    t_tan = t_tan.rotate_axis(Vec3::new(0.0, 1.0, 0.0), -tail_side);
-    t_up = t_up.rotate_axis(Vec3::new(0.0, 1.0, 0.0), -tail_side);
+    t_tan = t_tan.rotate_axis(Vec3::new(0.0, 1.0, 0.0), -tail_pose.side);
+    t_up = t_up.rotate_axis(Vec3::new(0.0, 1.0, 0.0), -tail_pose.side);
 
-    let tail_base_l = if is_shiba {
-        pelvis_l
-            .add_scaled(spine_dir, -8.4 - 0.8 * up)
-            .add_scaled(fwd_flat, -2.8 - 6.0 * up)
-            .add_scaled(back_l, 8.0 * (1.0 - up) + 3.8 * up)
-    } else {
-        pelvis_l
-            .add_scaled(spine_dir, -9.0 - 1.0 * up)
-            .add_scaled(fwd_flat, -3.0 - 7.0 * up)
-            .add_scaled(back_l, 3.0 * (1.0 - up))
-    };
+    let tail_base_l = pelvis_l
+        .add_scaled(spine_dir, -9.0 - 1.0 * up)
+        .add_scaled(fwd_flat, -3.0 - 7.0 * up)
+        .add_scaled(back_l, 3.0 * (1.0 - up));
     t_tan = xf.dir(t_tan);
     t_up = xf.dir(t_up);
 
     let mut tail = [Vec3::default(); TAIL_SEGMENTS + 1];
     tail[0] = xf.pt(tail_base_l);
     let root_y = pose.root.y;
-    let ground_w = if is_shiba {
-        clamp_f64(tail_pose.ground * 0.35, 0.0, 1.0)
-    } else {
-        clamp_f64(tail_pose.ground, 0.0, 1.0)
-    };
+    let ground_w = clamp_f64(tail_pose.ground, 0.0, 1.0);
     if ground_w > 0.0 {
-        let floor0 = root_y + tail_radius_for_species(0.0, species);
+        let floor0 = root_y + tail_radius(0.0);
         tail[0].y = tail[0].y.max(mix_f64(tail[0].y, floor0, ground_w));
     }
 
     let mut prev_wave = 0.0;
     let init_horiz = xf.dir(
-        Vec3::new(-fwd_flat.x, 0.0, -fwd_flat.z).rotate_axis(Vec3::new(0.0, 1.0, 0.0), -tail_side),
+        Vec3::new(-fwd_flat.x, 0.0, -fwd_flat.z)
+            .rotate_axis(Vec3::new(0.0, 1.0, 0.0), -tail_pose.side),
     );
     let ih_len = init_horiz.x.hypot(init_horiz.z);
     let (mut hx_dir, mut hz_dir) = if ih_len > 0.05 {
@@ -789,18 +616,9 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     for idx in 1..=TAIL_SEGMENTS {
         let side_ax = t_up.cross(t_tan);
         let u = idx as f64 / TAIL_SEGMENTS as f64;
-        let wv = if is_shiba {
-            wag_amp * (wag_phase - 1.5 * u).sin() * (0.25 + 0.55 * u)
-        } else {
-            wag_amp * (wag_phase - 3.6 * u).sin() * (0.15 + 0.85 * u)
-        };
-        let d_side = tail_curl_side / TAIL_SEGMENTS as f64 + (wv - prev_wave);
-        let d_up = if is_shiba {
-            // Tighten curl progressively toward the tip like a real Shiba cinnamon-roll tail.
-            (tail_curl_up / TAIL_SEGMENTS as f64) * (0.65 + 0.72 * u)
-        } else {
-            tail_curl_up / TAIL_SEGMENTS as f64
-        };
+        let wv = tail_pose.wave * (tail_pose.phase - 3.6 * u).sin() * (0.15 + 0.85 * u);
+        let d_side = tail_pose.curl_side / TAIL_SEGMENTS as f64 + (wv - prev_wave);
+        let d_up = tail_pose.curl_up / TAIL_SEGMENTS as f64;
         prev_wave = wv;
 
         let bent = t_tan
@@ -819,7 +637,7 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
 
         let prev_pt = tail[idx - 1];
         let mut cur_pt = prev_pt.add_scaled(t_tan, seg_len);
-        let floor_y = root_y + tail_radius_for_species(idx as f64, species);
+        let floor_y = root_y + tail_radius(idx as f64);
         if ground_w > 0.0 && cur_pt.y < floor_y {
             let raw_pt = cur_pt;
             let raw_up = t_up;
@@ -860,10 +678,9 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     let neck_ctl_l = chest_l.add_scaled(spine_dir, 6.0);
     let neck_ctl = xf.pt(neck_ctl_l);
     let neck = neck_ctl.lerp(head_w, 0.45);
-    let ear_h = ear_height_for_species(species);
     let ear_pair = |side: f64, ep: &EarPose| -> SolvedEar {
-        let tip = eval_ear_slice_for_species(side, ep, 0.0, species);
-        let base = eval_ear_slice_for_species(side, ep, ear_h, species);
+        let tip = eval_ear_slice(side, ep, 0.0);
+        let base = eval_ear_slice(side, ep, EAR_HEIGHT);
         SolvedEar {
             base: head_pt(base.x, base.y, base.z),
             tip: head_pt(tip.x, tip.y, tip.z),
@@ -875,7 +692,6 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     let spine_w = xf.pt(pelvis_l.lerp(chest_l, 0.5).lerp(mid_l, 0.5));
 
     SolvedSkeleton {
-        species,
         root: Vec3::new(pose.root.x, pose.root.y, pose.root.z),
         pelvis: pelvis_w,
         spine: spine_w,

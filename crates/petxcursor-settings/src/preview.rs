@@ -1,4 +1,4 @@
-use crate::i18n::{clip_label_for_coat, direction_short_label, Lang};
+use crate::i18n::{clip_label, direction_short_label, Lang};
 use crate::theme::palette;
 use crate::widgets::{
     icon_circle_button, paint_chevron_icon, paint_direction_arrow_icon, paint_play_pause_icon,
@@ -520,7 +520,6 @@ impl PetPreviewState {
                     shadow: config.shadow_enabled,
                     fx: config.effects_enabled,
                     debug_bones: self.show_bones,
-                    bubble_zh: lang.is_zh(),
                     cursor_overlay,
                     distant_hotspot,
                     click_ripples: out.click_ripples,
@@ -563,7 +562,6 @@ impl PetPreviewState {
                     shadow: config.shadow_enabled,
                     fx: config.effects_enabled,
                     debug_bones: self.show_bones,
-                    bubble_zh: lang.is_zh(),
                     cursor_overlay,
                     distant_hotspot: None,
                     click_ripples: Vec::new(),
@@ -669,14 +667,13 @@ impl PetPreviewState {
     ) -> Option<PetAction> {
         let mut emitted = None;
         let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
-        let is_shiba = ProceduralCoat::from_pack_id(pack.id()) == Some(ProceduralCoat::Pidan);
 
         // 1. All 16 Action Pills in a clean wrapping cloud (matching `06-spritesheet-player.png`).
         ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 6.0);
         ui.horizontal_wrapped(|ui| {
             for clip in STUDIO_CLIPS {
                 let selected = self.clip == clip;
-                let label = clip_label_for_coat(clip, lang, is_shiba);
+                let label = clip_label(clip, lang);
                 if pill_button(ui, label, selected).clicked() {
                     self.select_clip(clip);
                     emitted = Some(clip.to_pet_action());
@@ -840,28 +837,17 @@ impl PetPreviewState {
 /// for circular coat avatar buttons and pack tiles.
 pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<ColorImage> {
     let mut comp = Compositor::new();
-    let is_pidan = coat == ProceduralCoat::Pidan;
-    let mut pose = eval_clip(ClipId::Sit, 0.0, if is_pidan { -0.18 } else { -0.35 });
-    pose.root.yaw = if is_pidan { -0.16 } else { -0.30 };
-    pose.head.yaw = if is_pidan { 0.14 } else { 0.24 };
+    let mut pose = eval_clip(ClipId::Sit, 0.0, -0.35);
+    pose.root.yaw = -0.30;
+    pose.head.yaw = 0.24;
     pose.head.roll = 0.05;
-    if is_pidan {
-        // Show 皮蛋's sweet smiling Shiba face, bean eyebrows, glossy dark eyes, and slim red scarf
-        pose.eyes.open = 1.05;
-        pose.eyes.happy = 0.0;
-        pose.mouth.open = 0.56;
-        pose.fx.zzz = 0.0;
-    }
 
     let logical = (size_px / 2).clamp(40, 128);
-    let scale = (logical as f32) / if is_pidan { 64.0 } else { 68.0 };
+    let scale = (logical as f32) / 68.0;
     let req = ProceduralRenderRequest {
         logical_size: (logical, logical),
         dpi_scale: 2.0,
-        pet_pos: Vec2::new(
-            (logical as f32) * 0.50,
-            (logical as f32) * if is_pidan { 1.15 } else { 1.07 },
-        ),
+        pet_pos: Vec2::new((logical as f32) * 0.50, (logical as f32) * 1.07),
         pet_scale: scale,
         coat,
         outline: false,
@@ -869,7 +855,6 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
         shadow: false,
         fx: false,
         debug_bones: false,
-        bubble_zh: false,
         cursor_overlay: None,
         distant_hotspot: None,
         click_ripples: Vec::new(),
@@ -1102,7 +1087,5 @@ mod tests {
 
         let avatar = render_coat_avatar_image(ProceduralCoat::Orange, 96);
         assert!(avatar.is_some());
-        let pidan_avatar = render_coat_avatar_image(ProceduralCoat::Pidan, 128);
-        assert!(pidan_avatar.is_some());
     }
 }
