@@ -1,0 +1,1711 @@
+use petxcursor_core::blacklist::{evaluate_auto_pause, AutoPauseReason, ForegroundApp};
+use petxcursor_core::config::{AppConfig, CursorMode};
+use petxcursor_core::controller::{CatController, ClickRipple, ControllerTiming, PawSide};
+use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
+use petxcursor_core::motion::{MotionConfig, MotionStep, MotionTracker};
+use petxcursor_core::pose::CatPose;
+use petxcursor_core::recovery::CursorRecoveryGuard;
+use petxcursor_core::state_machine::{
+    OverlayEffect, PetAction, PetStateMachine, StateMachineConfig, StateOutput,
+};
+use petxcursor_core::{InputSnapshot, Vec2, VolumeEvent};
+use petxcursor_pack::{builtin_pack, load_with_fallback, LoadedPetPack, PackCache, PackError};
+use petxcursor_platform::{
+    CursorController, PlatformError, PlatformLifecycleEvents, PlatformOverlay, ScreenInfo,
+};
+use petxcursor_render::{
+    Compositor, CursorDrawParams, PositionedEffect, ProceduralCoat, ProceduralRenderRequest,
+    RenderRequest, MAX_LOGICAL_CANVAS_SIZE,
+};
+use std::path::{Path, PathBuf};
+
+/// Result of a single simulation tick across Companion and Replace modes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompanionTickOutcome {
+    /// Recommended delay until the next tick (e.g. 16 ms active, 50 ms idle, 100 ms paused).
+    pub next_interval_ms: u32,
+    /// Whether a new frame was rendered and presented to the OS overlay surface.
+    pub presented: bool,
+    /// Current semantic pet action.
+    pub action: PetAction,
+    /// Whether the engine is currently in low-power resting mode.
+    pub is_low_power: bool,
+    /// `true` when Replace mode failed/was unsupported on this tick and gracefully degraded to Companion.
+    pub mode_degraded: bool,
+    /// Newly triggered interaction action eligible for on-demand sound playback.
+    pub triggered_sound_action: Option<PetAction>,
+    /// Newly triggered meow loudness (`0.0..=1.0`) when the procedural cat meows.
+    pub meow_loud: Option<f32>,
+    /// Newly started drag-grab stretch gesture.
+    pub grab_started: bool,
+    /// Newly released drag-grab stretch gesture.
+    pub grab_dropped: bool,
+    /// Whether the continuous purring audio loop should be active.
+    pub purr_loop: bool,
+    /// Whether the continuous rolling audio loop should be active.
+    pub roll_loop: bool,
+    /// Whether the continuous sleepy breathing loop should be active.
+    pub sleep_loop: bool,
+}
+
+impl CompanionTickOutcome {
+    fn idle_hidden(action: PetAction, mode_degraded: bool) -> Self {
+        Self {
+            next_interval_ms: 100,
+            presented: false,
+            action,
+            is_low_power: true,
+            mode_degraded,
+            triggered_sound_action: None,
+            meow_loud: None,
+            grab_started: false,
+            grab_dropped: false,
+            purr_loop: false,
+            roll_loop: false,
+            sleep_loop: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PresentedFrameKey {
+    pack_id: String,
+    action: PetAction,
+    frame_index: usize,
+    flip_x: bool,
+    origin_x: i32,
+    origin_y: i32,
+    pet_local_x2: i32,
+    pet_local_y2: i32,
+    logical_size: (u32, u32),
+    dpi_bits: u32,
+    pet_scale_bits: u32,
+    shadow_enabled: bool,
+    effect_signature: u64,
+    draw_self_cursor: bool,
+    cursor_local_x2: i32,
+    cursor_local_y2: i32,
+    morph_bucket: u16,
+    cursor_shape_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProceduralFrameKey {
+    coat: ProceduralCoat,
+    pose_hash: u64,
+    origin_x: i32,
+    origin_y: i32,
+    pet_local_x2: i32,
+    pet_local_y2: i32,
+    logical_size: (u32, u32),
+    dpi_bits: u32,
+    pet_scale_bits: u32,
+    shadow_enabled: bool,
+    effects_enabled: bool,
+    ripple_hash: u64,
+    distant_alpha_bucket: u8,
+    draw_self_cursor: bool,
+    cursor_local_x2: i32,
+    cursor_local_y2: i32,
+    morph_bucket: u16,
+    cursor_shape_hash: u64,
+}
+
+/// Platform-agnostic pet engine combining the real-time 60 FPS procedural 3D cat engine
+/// (for built-in coats) and legacy `PetPack v1` sprite-pack compatibility (for user-imported
+/// packs), tight local overlay bounding boxes, optional cursor replacement with hotspot
+/// morphing & safety recovery, and zero-redraw idle culling.
+pub struct CompanionEngine {
+    config: AppConfig,
+    pack_cache: PackCache,
+    // Real-time 3D procedural engine (used whenever the active pack is a built-in coat)
+    cat_controller: CatController,
+    procedural_coat: Option<ProceduralCoat>,
+    elapsed_ms: f64,
+    drag_origin: Option<Vec2>,
+    last_procedural_key: Option<ProceduralFrameKey>,
+    // Legacy sprite-pack simulation (used for custom user-imported PetPack v1 packs)
+    motion: MotionTracker,
+    state_machine: PetStateMachine,
+    last_presented: Option<PresentedFrameKey>,
+    // Shared cursor morph, safety guard, compositor & counters
+    cursor_morph: CursorMorph,
+    recovery: CursorRecoveryGuard,
+    compositor: Compositor,
+    auto_paused_reason: Option<AutoPauseReason>,
+    last_action: PetAction,
+    last_state_elapsed: f32,
+    frames_presented: u64,
+    frames_skipped: u64,
+}
+
+impl CompanionEngine {
+    pub fn new(mut config: AppConfig, packs_dir: Option<&Path>, initial_cursor: Vec2) -> Self {
+        config.sanitize();
+        let (pack, fallback_err) = load_pack_by_id(&config.active_pack_id, packs_dir);
+        if let Some(err) = fallback_err {
+            tracing::warn!(
+                requested_pack = %config.active_pack_id,
+                fallback_pack = %pack.id(),
+                error = %err,
+                "failed to load configured pet pack, fell back to built-in pack"
+            );
+        }
+        config.active_pack_id = pack.id().to_string();
+
+        let procedural_coat = ProceduralCoat::from_pack_id(pack.id());
+        let motion_cfg = motion_config_from(&pack, &config);
+        let sm_cfg = state_machine_config_from(&pack, &config);
+        let dot_radius = pack.manifest.cursor.dot_radius;
+        let initial_mode = config.cursor_mode;
+        let pet_scale = (pack.manifest.display.scale * config.scale).clamp(0.3, 4.0) as f64;
+
+        let mut pack_cache = PackCache::new();
+        pack_cache.set_active(pack);
+
+        let mut cat_controller = CatController::new(initial_cursor, pet_scale);
+        cat_controller.set_timing(ControllerTiming::default());
+
+        let target_initial = apply_offset(initial_cursor, config.offset);
+        let motion = MotionTracker::new(motion_cfg, target_initial);
+        let state_machine = PetStateMachine::new(sm_cfg);
+
+        Self {
+            config,
+            pack_cache,
+            cat_controller,
+            procedural_coat,
+            elapsed_ms: 0.0,
+            drag_origin: None,
+            last_procedural_key: None,
+            motion,
+            state_machine,
+            last_presented: None,
+            cursor_morph: CursorMorph::new(dot_radius),
+            recovery: CursorRecoveryGuard::new(initial_mode),
+            compositor: Compositor::new(),
+            auto_paused_reason: None,
+            last_action: PetAction::Idle,
+            last_state_elapsed: 0.0,
+            frames_presented: 0,
+            frames_skipped: 0,
+        }
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn active_pack(&self) -> Option<&LoadedPetPack> {
+        self.pack_cache.active()
+    }
+
+    pub fn active_pack_id(&self) -> &str {
+        self.pack_cache
+            .active_id()
+            .unwrap_or(&self.config.active_pack_id)
+    }
+
+    #[cfg(test)]
+    pub fn is_procedural(&self) -> bool {
+        self.procedural_coat.is_some()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.recovery.is_paused()
+    }
+
+    #[cfg(test)]
+    pub fn is_auto_paused(&self) -> bool {
+        self.recovery.is_auto_paused()
+    }
+
+    pub fn auto_paused_reason(&self) -> Option<&AutoPauseReason> {
+        self.auto_paused_reason.as_ref()
+    }
+
+    /// Updates `sound_enabled` in config (e.g. toggled from tray menu).
+    pub fn set_sound_enabled(&mut self, enabled: bool) {
+        self.config.sound_enabled = enabled;
+    }
+
+    pub fn cursor_mode(&self) -> CursorMode {
+        self.recovery.effective_mode()
+    }
+
+    pub fn degraded_reason(&self) -> Option<&str> {
+        self.recovery.degraded_reason()
+    }
+
+    #[cfg(test)]
+    pub fn is_system_cursor_hidden(&self) -> bool {
+        self.recovery.is_system_cursor_hidden()
+    }
+
+    pub fn frames_presented(&self) -> u64 {
+        self.frames_presented
+    }
+
+    pub fn frames_skipped(&self) -> u64 {
+        self.frames_skipped
+    }
+
+    pub fn compositor_reallocations(&self) -> usize {
+        self.compositor.reallocations()
+    }
+
+    fn invalidate_frame_cache(&mut self) {
+        self.last_presented = None;
+        self.last_procedural_key = None;
+    }
+
+    /// Switches between safe `Companion` mode and opt-in `Replace` mode, immediately reconciling
+    /// the OS cursor state. If the platform cannot hide the cursor, gracefully degrades back to
+    /// `Companion` and returns `CursorMode::Companion`.
+    pub fn set_cursor_mode<C: CursorController>(
+        &mut self,
+        mode: CursorMode,
+        cursor_ctrl: &mut C,
+    ) -> CursorMode {
+        self.recovery.set_desired_mode(mode);
+        self.config.cursor_mode = mode;
+        self.invalidate_frame_cache();
+        let _ = self.reconcile_cursor_visibility(cursor_ctrl);
+        self.config.cursor_mode = self.recovery.effective_mode();
+        self.recovery.effective_mode()
+    }
+
+    /// Toggles paused state, immediately hiding/showing the overlay and restoring the system cursor when paused.
+    pub fn set_paused<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        paused: bool,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) -> Result<(), PlatformError> {
+        self.recovery.set_paused(paused);
+        self.invalidate_frame_cache();
+        let _ = self.reconcile_cursor_visibility(cursor_ctrl);
+        if paused {
+            overlay.hide()?;
+        } else {
+            overlay.show()?;
+        }
+        Ok(())
+    }
+
+    /// Applies OS sleep/wake, session switch, Space change, and termination lifecycle events.
+    pub fn apply_lifecycle_events<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        events: &PlatformLifecycleEvents,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) {
+        if events.will_sleep {
+            self.recovery.set_system_sleeping(true);
+        }
+        if events.did_wake {
+            self.recovery.set_system_sleeping(false);
+        }
+        if events.session_resigned {
+            self.recovery.set_session_inactive(true);
+        }
+        if events.session_became_active {
+            self.recovery.set_session_inactive(false);
+        }
+        if events.active_space_changed {
+            self.recovery
+                .set_on_active_space(overlay.is_on_active_space());
+        }
+        if events.terminating {
+            self.recovery.mark_terminating();
+        }
+        if events.any() {
+            self.invalidate_frame_cache();
+            let _ = self.reconcile_cursor_visibility(cursor_ctrl);
+            if !self.recovery.evaluate().should_show_overlay && overlay.is_visible() {
+                let _ = overlay.hide();
+            }
+        }
+    }
+
+    /// Evaluates the current foreground application against `blacklist_apps` and `pause_on_fullscreen`.
+    /// Immediately hides the overlay and restores the native OS cursor when entering an auto-paused app,
+    /// and smoothly resumes when focus leaves. Returns `true` if the auto-pause status changed.
+    pub fn update_foreground_app<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        app: &ForegroundApp,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) -> bool {
+        let next_reason = evaluate_auto_pause(
+            app,
+            &self.config.blacklist_apps,
+            self.config.pause_on_fullscreen,
+        );
+        if next_reason == self.auto_paused_reason {
+            return false;
+        }
+
+        let now_auto_paused = next_reason.is_some();
+        self.auto_paused_reason = next_reason;
+        self.recovery.set_auto_paused(now_auto_paused);
+        self.invalidate_frame_cache();
+
+        let _ = self.reconcile_cursor_visibility(cursor_ctrl);
+        let directive = self.recovery.evaluate();
+        if !directive.should_show_overlay {
+            if overlay.is_visible() {
+                let _ = overlay.hide();
+            }
+        } else if !overlay.is_visible() {
+            let _ = overlay.show();
+        }
+        true
+    }
+
+    /// Cleanly tears down the runtime, restoring the OS cursor and hiding the overlay surface.
+    pub fn shutdown<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) {
+        self.recovery.mark_terminating();
+        let _ = cursor_ctrl.restore_system_cursor();
+        self.recovery.on_restored();
+        let _ = overlay.hide();
+    }
+
+    /// Switches the active pet pack immediately, dropping the previous decoded atlas from RAM.
+    pub fn select_pack(&mut self, pack_id: &str, packs_dir: Option<&Path>) -> String {
+        let (pack, fallback_err) = load_pack_by_id(pack_id, packs_dir);
+        if let Some(err) = fallback_err {
+            tracing::warn!(
+                requested_pack = %pack_id,
+                fallback_pack = %pack.id(),
+                error = %err,
+                "failed to switch to requested pet pack, fell back to built-in pack"
+            );
+        }
+        let actual_id = pack.id().to_string();
+        self.config.active_pack_id = actual_id.clone();
+
+        self.procedural_coat = ProceduralCoat::from_pack_id(&actual_id);
+        let pet_scale = (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0) as f64;
+        self.cat_controller.set_scale(pet_scale);
+
+        let motion_cfg = motion_config_from(&pack, &self.config);
+        let sm_cfg = state_machine_config_from(&pack, &self.config);
+        self.cursor_morph
+            .set_dot_radius(pack.manifest.cursor.dot_radius);
+        self.motion.set_config(motion_cfg);
+        self.state_machine.set_config(sm_cfg);
+
+        self.pack_cache.set_active(pack);
+        self.invalidate_frame_cache();
+        actual_id
+    }
+
+    /// Hot-applies an updated `AppConfig` (e.g. received live from `--settings` IPC).
+    /// Returns `true` if `CursorMode::Replace` degraded back to `Companion` on this host.
+    pub fn apply_config<C: CursorController>(
+        &mut self,
+        mut new_config: AppConfig,
+        packs_dir: Option<&Path>,
+        cursor_ctrl: &mut C,
+    ) -> bool {
+        new_config.sanitize();
+
+        let pack_changed = new_config.active_pack_id != self.active_pack_id();
+        let requested_mode = new_config.cursor_mode;
+        let mode_changed = requested_mode != self.cursor_mode();
+
+        let requested_pack = new_config.active_pack_id.clone();
+        self.config = new_config;
+
+        if pack_changed {
+            let _ = self.select_pack(&requested_pack, packs_dir);
+        } else if let Some(pack) = self.pack_cache.active() {
+            let pet_scale =
+                (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0) as f64;
+            self.cat_controller.set_scale(pet_scale);
+            let motion_cfg = motion_config_from(pack, &self.config);
+            let sm_cfg = state_machine_config_from(pack, &self.config);
+            self.motion.set_config(motion_cfg);
+            self.state_machine.set_config(sm_cfg);
+        }
+
+        let mut degraded = false;
+        if mode_changed {
+            let actual = self.set_cursor_mode(requested_mode, cursor_ctrl);
+            degraded = actual != requested_mode;
+        }
+
+        self.invalidate_frame_cache();
+        degraded
+    }
+
+    /// Triggers an immediate semantic pet action on the live overlay (e.g. from settings preview).
+    pub fn trigger_preview_action(&mut self, action: PetAction) {
+        if self.procedural_coat.is_some() {
+            self.cat_controller.trigger(action);
+        } else {
+            self.state_machine.trigger_action(action);
+        }
+        self.invalidate_frame_cache();
+    }
+
+    fn reconcile_cursor_visibility<C: CursorController>(&mut self, cursor_ctrl: &mut C) -> bool {
+        let directive = self.recovery.evaluate();
+        if directive.needs_restore_call {
+            if let Err(err) = cursor_ctrl.restore_system_cursor() {
+                tracing::warn!(error = %err, "failed to restore native system cursor");
+            }
+            self.recovery.on_restored();
+            return false;
+        }
+
+        if directive.needs_hide_call {
+            if !cursor_ctrl.supports_hide() {
+                let reason = "system cursor hiding is unsupported on this host".to_string();
+                tracing::warn!("{reason}; degrading to Companion mode");
+                self.recovery.on_hide_failed(reason);
+                self.config.cursor_mode = CursorMode::Companion;
+                return true;
+            }
+            match cursor_ctrl.hide_system_cursor() {
+                Ok(()) => {
+                    self.recovery.on_hide_succeeded();
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    tracing::warn!(error = %reason, "cursor hiding failed; degrading to Companion mode");
+                    let _ = cursor_ctrl.restore_system_cursor();
+                    self.recovery.on_hide_failed(reason);
+                    self.config.cursor_mode = CursorMode::Companion;
+                    return true;
+                }
+            }
+        } else if directive.should_hide_system_cursor {
+            if let Err(err) = cursor_ctrl.ensure_hidden_state() {
+                let reason = err.to_string();
+                tracing::warn!(error = %reason, "cursor hiding lost/refused; degrading to Companion mode");
+                let _ = cursor_ctrl.restore_system_cursor();
+                self.recovery.on_hide_failed(reason);
+                self.config.cursor_mode = CursorMode::Companion;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Advances simulation by `dt` seconds and updates the native overlay only when pixels or position changed.
+    pub fn tick<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        input: InputSnapshot,
+        screen: ScreenInfo,
+        cursor_in_bounds: bool,
+        dt: f32,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) -> Result<CompanionTickOutcome, PlatformError> {
+        self.recovery
+            .set_on_active_space(overlay.is_on_active_space());
+        self.recovery.set_cursor_in_bounds(cursor_in_bounds);
+
+        if self.recovery.effective_mode() == CursorMode::Replace {
+            cursor_ctrl.poll_cursor_state();
+            self.recovery
+                .set_native_cursor_showing(cursor_ctrl.is_native_cursor_showing());
+        } else {
+            self.recovery.set_native_cursor_showing(true);
+        }
+
+        let mode_degraded = self.reconcile_cursor_visibility(cursor_ctrl);
+        let directive = self.recovery.evaluate();
+
+        if !directive.should_show_overlay {
+            if overlay.is_visible() {
+                overlay.hide()?;
+            }
+            return Ok(CompanionTickOutcome::idle_hidden(
+                self.last_action,
+                mode_degraded,
+            ));
+        }
+
+        if let Some(coat) = self.procedural_coat {
+            return self.tick_procedural(
+                coat,
+                input,
+                screen,
+                dt,
+                directive.should_draw_self_cursor,
+                mode_degraded,
+                overlay,
+                cursor_ctrl,
+            );
+        }
+
+        self.tick_sprite_pack(
+            input,
+            screen,
+            dt,
+            directive.should_draw_self_cursor,
+            mode_degraded,
+            overlay,
+            cursor_ctrl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_procedural<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        coat: ProceduralCoat,
+        input: InputSnapshot,
+        screen: ScreenInfo,
+        dt: f32,
+        should_draw_self_cursor: bool,
+        mode_degraded: bool,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) -> Result<CompanionTickOutcome, PlatformError> {
+        let dt_clamped = dt.clamp(1.0 / 240.0, 0.1);
+        self.elapsed_ms += (dt_clamped as f64) * 1000.0;
+        let now_ms = self.elapsed_ms;
+
+        // Keep OS cursor wait mapped to procedural `loading` spinner.
+        let os_kind = cursor_ctrl.current_cursor_kind();
+        self.cat_controller
+            .set_loading(matches!(os_kind, CursorKind::Wait));
+
+        if screen.size.x > 64.0 && screen.size.y > 64.0 {
+            self.cat_controller.set_bounds(
+                (screen.origin.x + screen.size.x) as f64,
+                (screen.origin.y + screen.size.y) as f64,
+            );
+        }
+
+        // Feed pointer, clicks, scroll, drag-stretch, and volume-key meow events.
+        self.cat_controller.pointer_move(
+            input.cursor_pos.x as f64,
+            input.cursor_pos.y as f64,
+            Some(now_ms),
+        );
+
+        if input.just_pressed.left && input.just_pressed.right {
+            self.cat_controller
+                .press(PawSide::Both, Some(input.cursor_pos), Some(now_ms));
+        } else {
+            if input.just_pressed.left {
+                self.cat_controller
+                    .press(PawSide::Left, Some(input.cursor_pos), Some(now_ms));
+                self.drag_origin = Some(input.cursor_pos);
+            }
+            if input.just_pressed.right {
+                self.cat_controller
+                    .press(PawSide::Right, Some(input.cursor_pos), Some(now_ms));
+            }
+            if input.just_pressed.middle {
+                self.cat_controller
+                    .press(PawSide::Both, Some(input.cursor_pos), Some(now_ms));
+            }
+        }
+
+        // Drag-to-stretch (`grab`) when left button is held and dragged away from initial press.
+        if input.buttons.left {
+            if let Some(origin) = self.drag_origin {
+                let delta = input.cursor_pos - origin;
+                if delta.length() > 14.0 || self.cat_controller.is_grabbing() {
+                    let lift = (-delta.y / 85.0).clamp(0.0, 1.0) as f64;
+                    let _ = self.cat_controller.grab(lift, delta.y as f64, None);
+                }
+            }
+        } else {
+            self.drag_origin = None;
+            if self.cat_controller.is_grabbing() {
+                self.cat_controller.drop_grab();
+            }
+        }
+
+        if input.scroll_delta.abs() > 1e-3 || input.scroll_delta_x.abs() > 1e-3 {
+            self.cat_controller.scroll(
+                input.scroll_delta_x as f64,
+                input.scroll_delta as f64,
+                Some(now_ms),
+            );
+        }
+
+        if let Some(vol) = input.volume_event {
+            let loud = match vol {
+                VolumeEvent::Up => 1.0,
+                VolumeEvent::Down => 0.55,
+                VolumeEvent::Mute => 0.35,
+            };
+            self.cat_controller.meow(loud);
+        }
+
+        if should_draw_self_cursor {
+            let shape = cursor_ctrl.capture_current_cursor_shape();
+            self.cursor_morph.set_target(os_kind, shape);
+            self.cursor_morph.update(input.buttons.left, dt_clamped);
+        }
+
+        let tick_out = self.cat_controller.update(dt_clamped as f64, Some(now_ms));
+        self.last_action = tick_out.state;
+
+        let triggered_sound_action = if let Some((_, next)) = tick_out.state_changed {
+            if crate::audio::SoundCue::from_action(next).is_some() {
+                Some(next)
+            } else {
+                None
+            }
+        } else if tick_out.paw_hit.is_some() {
+            Some(PetAction::PawLeft)
+        } else {
+            None
+        };
+
+        let is_low_power = tick_out.is_low_power && self.config.low_power_idle;
+        let morph_animating =
+            should_draw_self_cursor && self.cursor_morph.is_animating(input.buttons.left);
+        let next_interval_ms = if is_low_power && !morph_animating {
+            50
+        } else {
+            16
+        };
+
+        let (pack_scale, dot_radius, dot_rim) = self
+            .pack_cache
+            .active()
+            .map(|p| {
+                (
+                    p.manifest.display.scale,
+                    p.manifest.cursor.dot_radius,
+                    p.manifest.cursor.dot_rim,
+                )
+            })
+            .unwrap_or((1.0, 5.0, 1.5));
+
+        let pet_scale = (pack_scale * self.config.scale).clamp(0.3, 4.0);
+        let distant_alpha = if should_draw_self_cursor && tick_out.away_px > 24.0 {
+            ((tick_out.away_px - 24.0) / 38.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let (screen_origin, logical_size) = compute_procedural_canvas_rect(
+            tick_out.root_screen_pos,
+            input.cursor_pos,
+            pet_scale,
+            should_draw_self_cursor,
+            &tick_out.click_ripples,
+        );
+
+        let dpi_scale = if screen.dpi_scale.is_finite() && screen.dpi_scale > 0.25 {
+            screen.dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+
+        let pet_local = tick_out.root_screen_pos - screen_origin;
+        let cursor_local = input.cursor_pos - screen_origin;
+        let morph_progress = self.cursor_morph.progress();
+        let morph_bucket = if should_draw_self_cursor {
+            (morph_progress * 1000.0).round() as u16
+        } else {
+            0
+        };
+
+        let local_ripples: Vec<ClickRipple> = tick_out
+            .click_ripples
+            .iter()
+            .map(|r| ClickRipple {
+                screen_pos: r.screen_pos - screen_origin,
+                progress: r.progress,
+            })
+            .collect();
+
+        let key = ProceduralFrameKey {
+            coat,
+            pose_hash: hash_procedural_pose(&tick_out.pose),
+            origin_x: screen_origin.x as i32,
+            origin_y: screen_origin.y as i32,
+            pet_local_x2: (pet_local.x * 2.0).round() as i32,
+            pet_local_y2: (pet_local.y * 2.0).round() as i32,
+            logical_size,
+            dpi_bits: dpi_scale.to_bits(),
+            pet_scale_bits: pet_scale.to_bits(),
+            shadow_enabled: self.config.shadow_enabled,
+            effects_enabled: self.config.effects_enabled,
+            ripple_hash: hash_ripples(&local_ripples),
+            distant_alpha_bucket: (distant_alpha * 50.0).round() as u8,
+            draw_self_cursor: should_draw_self_cursor,
+            cursor_local_x2: if should_draw_self_cursor {
+                (cursor_local.x * 2.0).round() as i32
+            } else {
+                0
+            },
+            cursor_local_y2: if should_draw_self_cursor {
+                (cursor_local.y * 2.0).round() as i32
+            } else {
+                0
+            },
+            morph_bucket,
+            cursor_shape_hash: if should_draw_self_cursor {
+                self.cursor_morph.target_shape_hash()
+            } else {
+                0
+            },
+        };
+
+        if self.last_procedural_key.as_ref() == Some(&key) && overlay.is_visible() {
+            self.frames_skipped += 1;
+            return Ok(CompanionTickOutcome {
+                next_interval_ms,
+                presented: false,
+                action: tick_out.state,
+                is_low_power,
+                mode_degraded,
+                triggered_sound_action,
+                meow_loud: tick_out.meow_loud,
+                grab_started: tick_out.grab_started,
+                grab_dropped: tick_out.grab_dropped,
+                purr_loop: tick_out.purr_active,
+                roll_loop: tick_out.roll_active,
+                sleep_loop: tick_out.sleep_active,
+            });
+        }
+
+        let cursor_overlay = should_draw_self_cursor.then(|| CursorDrawParams {
+            hotspot_pos: cursor_local,
+            dot_radius,
+            dot_rim,
+            morph_t: morph_progress,
+            shape_rows: self.cursor_morph.sample_rows(),
+        });
+
+        let req = ProceduralRenderRequest {
+            logical_size,
+            dpi_scale,
+            pet_pos: pet_local,
+            pet_scale,
+            coat,
+            outline: true,
+            rim: true,
+            shadow: self.config.shadow_enabled,
+            fx: self.config.effects_enabled,
+            debug_bones: false,
+            cursor_overlay,
+            distant_hotspot: (distant_alpha > 0.02).then_some((cursor_local, distant_alpha)),
+            click_ripples: local_ripples,
+        };
+
+        let pixmap = self
+            .compositor
+            .render_procedural(&tick_out.pose, &req)
+            .map_err(|e| PlatformError::OsFailure(format!("procedural render failed: {e}")))?;
+
+        if !overlay.is_visible() {
+            overlay.show()?;
+        }
+        overlay.present(screen_origin, logical_size, dpi_scale, pixmap.data())?;
+
+        self.last_procedural_key = Some(key);
+        self.frames_presented += 1;
+
+        Ok(CompanionTickOutcome {
+            next_interval_ms,
+            presented: true,
+            action: tick_out.state,
+            is_low_power,
+            mode_degraded,
+            triggered_sound_action,
+            meow_loud: tick_out.meow_loud,
+            grab_started: tick_out.grab_started,
+            grab_dropped: tick_out.grab_dropped,
+            purr_loop: tick_out.purr_active,
+            roll_loop: tick_out.roll_active,
+            sleep_loop: tick_out.sleep_active,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_sprite_pack<O: PlatformOverlay, C: CursorController>(
+        &mut self,
+        input: InputSnapshot,
+        screen: ScreenInfo,
+        dt: f32,
+        should_draw_self_cursor: bool,
+        mode_degraded: bool,
+        overlay: &mut O,
+        cursor_ctrl: &mut C,
+    ) -> Result<CompanionTickOutcome, PlatformError> {
+        let target_cursor = apply_offset(input.cursor_pos, self.config.offset);
+        let motion_step: MotionStep = self.motion.update(target_cursor, dt);
+        let state_out: StateOutput = self.state_machine.update(&input, &motion_step, dt);
+
+        let triggered_sound_action = {
+            let entered_new = state_out.action != self.last_action
+                || state_out.state_elapsed + 1e-4 < self.last_state_elapsed;
+            self.last_action = state_out.action;
+            self.last_state_elapsed = state_out.state_elapsed;
+            if entered_new && crate::audio::SoundCue::from_action(state_out.action).is_some() {
+                Some(state_out.action)
+            } else {
+                None
+            }
+        };
+
+        if should_draw_self_cursor {
+            let kind = cursor_ctrl.current_cursor_kind();
+            let shape = cursor_ctrl.capture_current_cursor_shape();
+            self.cursor_morph.set_target(kind, shape);
+            self.cursor_morph.update(input.buttons.left, dt);
+        }
+
+        let morph_animating =
+            should_draw_self_cursor && self.cursor_morph.is_animating(input.buttons.left);
+        let mut next_interval_ms = (1000.0 / state_out.target_fps.max(1.0)).round() as u32;
+        if morph_animating {
+            next_interval_ms = next_interval_ms.min(16);
+        }
+
+        let Some(pack) = self.pack_cache.active() else {
+            return Ok(CompanionTickOutcome {
+                next_interval_ms,
+                presented: false,
+                action: state_out.action,
+                is_low_power: state_out.is_low_power,
+                mode_degraded,
+                triggered_sound_action,
+                meow_loud: None,
+                grab_started: false,
+                grab_dropped: false,
+                purr_loop: false,
+                roll_loop: false,
+                sleep_loop: false,
+            });
+        };
+
+        let sampled = pack.sample_frame(
+            state_out.action,
+            motion_step.facing_dir,
+            motion_step.facing_left,
+            state_out.state_elapsed,
+        );
+
+        let pet_scale = (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0);
+        let (screen_origin, logical_size) = if should_draw_self_cursor {
+            compute_replace_canvas_rect(
+                motion_step.pet_pos,
+                input.cursor_pos,
+                sampled.frame.width,
+                sampled.frame.height,
+                pet_scale,
+            )
+        } else {
+            let size =
+                compute_tight_canvas_size(sampled.frame.width, sampled.frame.height, pet_scale);
+            let pet_center_local = Vec2::new((size.0 as f32) * 0.5, (size.1 as f32) * 0.72);
+            let origin = Vec2::new(
+                (motion_step.pet_pos.x - pet_center_local.x).floor(),
+                (motion_step.pet_pos.y - pet_center_local.y).floor(),
+            );
+            (origin, size)
+        };
+
+        let dpi_scale = if screen.dpi_scale.is_finite() && screen.dpi_scale > 0.25 {
+            screen.dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+
+        let pet_local = motion_step.pet_pos - screen_origin;
+        let cursor_local = input.cursor_pos - screen_origin;
+        let morph_progress = self.cursor_morph.progress();
+        let morph_bucket = if should_draw_self_cursor {
+            (morph_progress * 1000.0).round() as u16
+        } else {
+            0
+        };
+
+        let active_effects = if self.config.effects_enabled {
+            state_out.effects.as_slice()
+        } else {
+            &[]
+        };
+
+        let key = PresentedFrameKey {
+            pack_id: pack.id().to_string(),
+            action: sampled.resolved_action,
+            frame_index: sampled.frame_index,
+            flip_x: sampled.flip_x,
+            origin_x: screen_origin.x as i32,
+            origin_y: screen_origin.y as i32,
+            pet_local_x2: (pet_local.x * 2.0).round() as i32,
+            pet_local_y2: (pet_local.y * 2.0).round() as i32,
+            logical_size,
+            dpi_bits: dpi_scale.to_bits(),
+            pet_scale_bits: pet_scale.to_bits(),
+            shadow_enabled: self.config.shadow_enabled,
+            effect_signature: effect_signature(active_effects),
+            draw_self_cursor: should_draw_self_cursor,
+            cursor_local_x2: if should_draw_self_cursor {
+                (cursor_local.x * 2.0).round() as i32
+            } else {
+                0
+            },
+            cursor_local_y2: if should_draw_self_cursor {
+                (cursor_local.y * 2.0).round() as i32
+            } else {
+                0
+            },
+            morph_bucket,
+            cursor_shape_hash: if should_draw_self_cursor {
+                self.cursor_morph.target_shape_hash()
+            } else {
+                0
+            },
+        };
+
+        if self.last_presented.as_ref() == Some(&key) && overlay.is_visible() {
+            self.frames_skipped += 1;
+            return Ok(CompanionTickOutcome {
+                next_interval_ms,
+                presented: false,
+                action: state_out.action,
+                is_low_power: state_out.is_low_power,
+                mode_degraded,
+                triggered_sound_action,
+                meow_loud: None,
+                grab_started: false,
+                grab_dropped: false,
+                purr_loop: false,
+                roll_loop: false,
+                sleep_loop: false,
+            });
+        }
+
+        let effects: Vec<PositionedEffect> = active_effects
+            .iter()
+            .map(|&effect| PositionedEffect {
+                origin: effect_origin(effect, pet_local, cursor_local, pet_scale),
+                effect,
+            })
+            .collect();
+
+        let mut shadow = pack.manifest.display.shadow;
+        if !self.config.shadow_enabled {
+            shadow.enabled = false;
+        }
+
+        let cursor_overlay = should_draw_self_cursor.then(|| CursorDrawParams {
+            hotspot_pos: cursor_local,
+            dot_radius: pack.manifest.cursor.dot_radius,
+            dot_rim: pack.manifest.cursor.dot_rim,
+            morph_t: morph_progress,
+            shape_rows: self.cursor_morph.sample_rows(),
+        });
+
+        let req = RenderRequest {
+            logical_size,
+            dpi_scale,
+            pet_pos: pet_local,
+            pet_scale,
+            flip_x: sampled.flip_x,
+            filter: pack.manifest.display.filter,
+            anchor: pack.manifest.display.anchor,
+            shadow,
+            cursor_overlay,
+            effects,
+        };
+
+        let pixmap = self
+            .compositor
+            .render(sampled.frame, &req)
+            .map_err(|e| PlatformError::OsFailure(format!("compositor render failed: {e}")))?;
+
+        if !overlay.is_visible() {
+            overlay.show()?;
+        }
+        overlay.present(screen_origin, logical_size, dpi_scale, pixmap.data())?;
+
+        self.last_presented = Some(key);
+        self.frames_presented += 1;
+
+        Ok(CompanionTickOutcome {
+            next_interval_ms,
+            presented: true,
+            action: state_out.action,
+            is_low_power: state_out.is_low_power,
+            mode_degraded,
+            triggered_sound_action,
+            meow_loud: None,
+            grab_started: false,
+            grab_dropped: false,
+            purr_loop: false,
+            roll_loop: false,
+            sleep_loop: false,
+        })
+    }
+}
+
+/// Computes a tight local logical bounding box for the real-time 3D procedural cat,
+/// accommodating orbiting stars, hearts, `"MEOW!"` speech clouds, click ripples, and
+/// optional Replace-mode cursor hotspot.
+pub fn compute_procedural_canvas_rect(
+    root_pos: Vec2,
+    cursor_pos: Vec2,
+    pet_scale: f32,
+    include_cursor: bool,
+    ripples: &[ClickRipple],
+) -> (Vec2, (u32, u32)) {
+    let s = pet_scale.clamp(0.3, 4.0);
+    let half_w = 110.0 * s;
+    let top_h = 138.0 * s;
+    let bot_h = 62.0 * s;
+
+    let mut min_x = root_pos.x - half_w;
+    let mut max_x = root_pos.x + half_w;
+    let mut min_y = root_pos.y - top_h;
+    let mut max_y = root_pos.y + bot_h;
+
+    for r in ripples {
+        min_x = min_x.min(r.screen_pos.x - 24.0);
+        max_x = max_x.max(r.screen_pos.x + 24.0);
+        min_y = min_y.min(r.screen_pos.y - 24.0);
+        max_y = max_y.max(r.screen_pos.y + 24.0);
+    }
+
+    const CURSOR_MARGIN: f32 = 40.0;
+    if include_cursor {
+        min_x = min_x.min(cursor_pos.x - CURSOR_MARGIN);
+        max_x = max_x.max(cursor_pos.x + CURSOR_MARGIN);
+        min_y = min_y.min(cursor_pos.y - CURSOR_MARGIN);
+        max_y = max_y.max(cursor_pos.y + CURSOR_MARGIN);
+    }
+
+    let base_w = round_up_64((half_w * 2.0).ceil() as u32).clamp(256, MAX_LOGICAL_CANVAS_SIZE);
+    let base_h = round_up_64((top_h + bot_h).ceil() as u32).clamp(256, MAX_LOGICAL_CANVAS_SIZE);
+    let needed_w = (max_x - min_x).ceil() as u32;
+    let needed_h = (max_y - min_y).ceil() as u32;
+    let w = round_up_64(needed_w).clamp(base_w, MAX_LOGICAL_CANVAS_SIZE);
+    let h = round_up_64(needed_h).clamp(base_h, MAX_LOGICAL_CANVAS_SIZE);
+
+    let mut origin_x = ((min_x + max_x) * 0.5 - (w as f32) * 0.5).floor();
+    let mut origin_y = ((min_y + max_y) * 0.5 - (h as f32) * 0.5).floor();
+
+    if include_cursor {
+        let max_origin_x = (cursor_pos.x - CURSOR_MARGIN).floor();
+        let min_origin_x = (cursor_pos.x + CURSOR_MARGIN - w as f32).ceil();
+        origin_x = origin_x.clamp(min_origin_x, max_origin_x);
+
+        let max_origin_y = (cursor_pos.y - CURSOR_MARGIN).floor();
+        let min_origin_y = (cursor_pos.y + CURSOR_MARGIN - h as f32).ceil();
+        origin_y = origin_y.clamp(min_origin_y, max_origin_y);
+    }
+
+    (Vec2::new(origin_x, origin_y), (w, h))
+}
+
+fn hash_procedural_pose(pose: &CatPose) -> u64 {
+    let mut h = 14_695_981_039_346_656_037u64;
+    for v in pose.to_array() {
+        let q = (v * 40.0).round() as i64 as u64;
+        h ^= q;
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    h
+}
+
+fn hash_ripples(ripples: &[ClickRipple]) -> u64 {
+    let mut h = ripples.len() as u64;
+    for r in ripples {
+        h = h
+            .wrapping_mul(31)
+            .wrapping_add((r.screen_pos.x.round() as i32 as u64) << 16)
+            .wrapping_add((r.screen_pos.y.round() as i32 as u64) << 8)
+            .wrapping_add((r.progress * 60.0).round() as u64);
+    }
+    h
+}
+
+/// Computes a compact local logical bounding box around the pet sprite, rounded to 16 px
+/// increments so the backing `Pixmap` / `DIBSection` stays fixed-size with zero reallocations.
+pub fn compute_tight_canvas_size(frame_w: u32, frame_h: u32, pet_scale: f32) -> (u32, u32) {
+    let scaled_w = ((frame_w as f32) * pet_scale).ceil() as u32;
+    let scaled_h = ((frame_h as f32) * pet_scale).ceil() as u32;
+    let pad = (64.0 * pet_scale.clamp(0.75, 2.0)).ceil() as u32;
+    let w = round_up_16(scaled_w.saturating_add(pad)).clamp(160, MAX_LOGICAL_CANVAS_SIZE);
+    let h = round_up_16(scaled_h.saturating_add(pad)).clamp(160, MAX_LOGICAL_CANVAS_SIZE);
+    (w, h)
+}
+
+/// Computes the local overlay origin and quantized size in Replace mode covering the union of
+/// the pet bounding box and the hotspot cursor silhouette (capped at `MAX_LOGICAL_CANVAS_SIZE`,
+/// always prioritizing keeping the cursor hotspot strictly inside the canvas with full margin).
+pub fn compute_replace_canvas_rect(
+    pet_pos: Vec2,
+    cursor_pos: Vec2,
+    frame_w: u32,
+    frame_h: u32,
+    pet_scale: f32,
+) -> (Vec2, (u32, u32)) {
+    let (pet_w, pet_h) = compute_tight_canvas_size(frame_w, frame_h, pet_scale);
+    let pet_min_x = pet_pos.x - (pet_w as f32) * 0.5;
+    let pet_max_x = pet_pos.x + (pet_w as f32) * 0.5;
+    let pet_min_y = pet_pos.y - (pet_h as f32) * 0.72;
+    let pet_max_y = pet_pos.y + (pet_h as f32) * 0.28;
+
+    const CURSOR_MARGIN: f32 = 40.0;
+    let cur_min_x = cursor_pos.x - CURSOR_MARGIN;
+    let cur_max_x = cursor_pos.x + CURSOR_MARGIN;
+    let cur_min_y = cursor_pos.y - CURSOR_MARGIN;
+    let cur_max_y = cursor_pos.y + CURSOR_MARGIN;
+
+    let min_x = pet_min_x.min(cur_min_x);
+    let max_x = pet_max_x.max(cur_max_x);
+    let min_y = pet_min_y.min(cur_min_y);
+    let max_y = pet_max_y.max(cur_max_y);
+
+    let needed_w = (max_x - min_x).ceil().max(pet_w as f32) as u32;
+    let needed_h = (max_y - min_y).ceil().max(pet_h as f32) as u32;
+    let w = round_up_64(needed_w).clamp(pet_w.max(256), MAX_LOGICAL_CANVAS_SIZE);
+    let h = round_up_64(needed_h).clamp(pet_h.max(256), MAX_LOGICAL_CANVAS_SIZE);
+
+    let mut origin_x = ((min_x + max_x) * 0.5 - (w as f32) * 0.5).floor();
+    let mut origin_y = ((min_y + max_y) * 0.5 - (h as f32) * 0.5).floor();
+
+    let max_origin_x = (cursor_pos.x - CURSOR_MARGIN).floor();
+    let min_origin_x = (cursor_pos.x + CURSOR_MARGIN - w as f32).ceil();
+    origin_x = origin_x.clamp(min_origin_x, max_origin_x);
+
+    let max_origin_y = (cursor_pos.y - CURSOR_MARGIN).floor();
+    let min_origin_y = (cursor_pos.y + CURSOR_MARGIN - h as f32).ceil();
+    origin_y = origin_y.clamp(min_origin_y, max_origin_y);
+
+    (Vec2::new(origin_x, origin_y), (w, h))
+}
+
+#[inline]
+fn round_up_16(v: u32) -> u32 {
+    (v.saturating_add(15)) & !15
+}
+
+#[inline]
+fn round_up_64(v: u32) -> u32 {
+    (v.saturating_add(63)) & !63
+}
+
+#[inline]
+fn apply_offset(pos: Vec2, offset: [f32; 2]) -> Vec2 {
+    Vec2::new(pos.x + offset[0], pos.y + offset[1])
+}
+
+fn motion_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> MotionConfig {
+    let speed = cfg.follow_speed.clamp(0.25, 3.0);
+    let dist_mult = cfg.follow_distance.clamp(0.3, 3.0);
+    MotionConfig {
+        paw_reach: pack.manifest.follow.paw_reach * cfg.scale.clamp(0.5, 2.5) * dist_mult,
+        walk_speed_threshold: pack.manifest.follow.walk_speed_threshold,
+        run_speed_threshold: pack.manifest.follow.run_speed_threshold,
+        follow_stiffness: 11.0 * speed,
+        turn_stiffness: 14.0 * speed.sqrt(),
+        ..MotionConfig::default()
+    }
+}
+
+fn state_machine_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> StateMachineConfig {
+    StateMachineConfig {
+        sit_after_secs: pack.manifest.follow.sit_after_secs,
+        sleep_after_secs: pack.manifest.follow.sleep_after_secs,
+        low_power_idle: cfg.low_power_idle,
+        ..StateMachineConfig::default()
+    }
+}
+
+fn effect_origin(effect: OverlayEffect, pet_pos: Vec2, cursor_local: Vec2, pet_scale: f32) -> Vec2 {
+    match effect {
+        OverlayEffect::SleepZzz { .. } => {
+            Vec2::new(pet_pos.x + 26.0 * pet_scale, pet_pos.y - 44.0 * pet_scale)
+        }
+        OverlayEffect::PurrHearts { .. } => {
+            Vec2::new(pet_pos.x + 14.0 * pet_scale, pet_pos.y - 72.0 * pet_scale)
+        }
+        OverlayEffect::DizzyStars { .. } => {
+            Vec2::new(pet_pos.x + 16.0 * pet_scale, pet_pos.y - 68.0 * pet_scale)
+        }
+        OverlayEffect::PawImpact { .. } => {
+            let delta = cursor_local - pet_pos;
+            let max_reach = 56.0 * pet_scale;
+            let dist = delta.length();
+            if dist > max_reach && dist > 1e-3 {
+                pet_pos + delta * (max_reach / dist)
+            } else {
+                cursor_local
+            }
+        }
+        OverlayEffect::MeowBubble { .. } => {
+            Vec2::new(pet_pos.x + 28.0 * pet_scale, pet_pos.y - 70.0 * pet_scale)
+        }
+    }
+}
+
+fn load_pack_by_id(pack_id: &str, packs_dir: Option<&Path>) -> (LoadedPetPack, Option<PackError>) {
+    if let Some(pack) = builtin_pack(pack_id) {
+        return (pack, None);
+    }
+
+    let preferred: Option<PathBuf> = packs_dir.map(|dir| {
+        let dir_candidate = dir.join(pack_id);
+        if dir_candidate.is_dir() {
+            return dir_candidate;
+        }
+        let petpack_candidate = dir.join(format!("{pack_id}.petpack"));
+        if petpack_candidate.is_file() {
+            return petpack_candidate;
+        }
+        let zip_candidate = dir.join(format!("{pack_id}.zip"));
+        if zip_candidate.is_file() {
+            return zip_candidate;
+        }
+        dir_candidate
+    });
+
+    load_with_fallback(preferred.as_deref(), pack_id)
+}
+
+fn effect_signature(effects: &[OverlayEffect]) -> u64 {
+    let mut sig = effects.len() as u64;
+    for e in effects {
+        let (tag, phase) = match *e {
+            OverlayEffect::SleepZzz { phase } => (1u64, phase),
+            OverlayEffect::PurrHearts { phase } => (2u64, phase),
+            OverlayEffect::DizzyStars { phase } => (3u64, phase),
+            OverlayEffect::PawImpact { phase } => (4u64, phase),
+            OverlayEffect::MeowBubble { phase } => (5u64, phase),
+        };
+        let bucket = (phase.max(0.0) * 20.0).floor() as u64;
+        sig = sig.wrapping_mul(31).wrapping_add((tag << 32) ^ bucket);
+    }
+    sig
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petxcursor_core::cursor_morph::CursorKind;
+    use petxcursor_pack::{
+        export_pack_template, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
+        BUILTIN_TUXEDO_CAT_ID,
+    };
+    use petxcursor_platform::{CursorController, StubCursorController, StubOverlay};
+
+    #[test]
+    fn tight_canvas_is_compact_and_not_fullscreen() {
+        let size = compute_tight_canvas_size(128, 128, 1.0);
+        assert_eq!(size, (192, 192));
+        assert!(size.0 <= 256 && size.1 <= 256);
+
+        let scaled = compute_tight_canvas_size(128, 128, 2.0);
+        assert!(scaled.0 <= MAX_LOGICAL_CANVAS_SIZE && scaled.1 <= MAX_LOGICAL_CANVAS_SIZE);
+
+        let (_, proc_size) = compute_procedural_canvas_rect(
+            Vec2::new(400.0, 400.0),
+            Vec2::new(420.0, 400.0),
+            1.0,
+            false,
+            &[],
+        );
+        assert_eq!(proc_size, (256, 256));
+    }
+
+    #[test]
+    fn replace_canvas_always_contains_cursor_hotspot_with_margin() {
+        let pet = Vec2::new(100.0, 200.0);
+        let cursor = Vec2::new(900.0, 200.0); // huge sudden jump across screen
+        let (origin, (w, h)) = compute_replace_canvas_rect(pet, cursor, 128, 128, 1.0);
+        assert!(w <= MAX_LOGICAL_CANVAS_SIZE && h <= MAX_LOGICAL_CANVAS_SIZE);
+        assert!(cursor.x - origin.x >= 39.0);
+        assert!((origin.x + w as f32) - cursor.x >= 39.0);
+        assert!(cursor.y - origin.y >= 39.0);
+        assert!((origin.y + h as f32) - cursor.y >= 39.0);
+    }
+
+    #[test]
+    fn procedural_companion_engine_follows_switches_coats_and_triggers_interactions() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo {
+            origin: Vec2::ZERO,
+            size: Vec2::new(1440.0, 900.0),
+            dpi_scale: 2.0,
+            is_primary: true,
+        };
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, Vec2::new(400.0, 400.0));
+        assert_eq!(engine.active_pack_id(), BUILTIN_BLACK_CAT_ID);
+        assert!(engine.is_procedural());
+        assert_eq!(engine.cursor_mode(), CursorMode::Companion);
+
+        for i in 1..=25 {
+            let input = InputSnapshot {
+                cursor_pos: Vec2::new(400.0 + i as f32 * 8.0, 400.0),
+                ..Default::default()
+            };
+            let out = engine
+                .tick(
+                    input,
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("tick");
+            assert!(out.presented);
+            assert!(overlay.is_visible());
+            assert_eq!(overlay.last_logical_size(), (256, 256));
+            assert_eq!(overlay.last_dpi_scale(), 2.0);
+            assert!(!cursor_ctrl.is_system_cursor_hidden());
+        }
+        assert_eq!(engine.compositor_reallocations(), 1);
+
+        // Volume key triggers overlay meow + audio signal.
+        let meow_out = engine
+            .tick(
+                InputSnapshot {
+                    cursor_pos: Vec2::new(600.0, 400.0),
+                    volume_event: Some(VolumeEvent::Up),
+                    ..Default::default()
+                },
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("meow tick");
+        assert!(meow_out.presented);
+        assert!(meow_out.meow_loud.is_some_and(|l| l >= 0.9));
+
+        // Switch across all 4 built-in procedural coats cleanly.
+        for coat_id in [
+            BUILTIN_ORANGE_CAT_ID,
+            BUILTIN_TUXEDO_CAT_ID,
+            BUILTIN_CALICO_CAT_ID,
+        ] {
+            let before_present = engine.frames_presented();
+            let selected = engine.select_pack(coat_id, None);
+            assert_eq!(selected, coat_id);
+            assert!(engine.is_procedural());
+            let out = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: Vec2::new(600.0, 400.0),
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("coat switch tick");
+            assert!(out.presented);
+            assert_eq!(engine.frames_presented(), before_present + 1);
+        }
+
+        engine
+            .set_paused(true, &mut overlay, &mut cursor_ctrl)
+            .expect("pause");
+        assert!(!overlay.is_visible());
+        let paused_out = engine
+            .tick(
+                InputSnapshot {
+                    cursor_pos: Vec2::new(600.0, 400.0),
+                    ..Default::default()
+                },
+                screen,
+                true,
+                0.1,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("paused tick");
+        assert!(!paused_out.presented);
+        assert_eq!(paused_out.next_interval_ms, 100);
+    }
+
+    #[test]
+    fn custom_petpack_v1_uses_sprite_pipeline_and_culls_stationary_idle_frames() {
+        let tmp = std::env::temp_dir().join(format!(
+            "petxcursor-custom-sprite-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let custom_dir = tmp.join("my-custom-cat");
+        let exported =
+            export_pack_template(BUILTIN_BLACK_CAT_ID, &custom_dir).expect("export template");
+        // Rename pack id in manifest so it is treated as a custom user PetPack v1.
+        let toml_text = std::fs::read_to_string(&exported.manifest_path)
+            .expect("read manifest")
+            .replace(BUILTIN_BLACK_CAT_ID, "my-custom-cat");
+        std::fs::write(&exported.manifest_path, toml_text).expect("rewrite manifest");
+
+        let cfg = AppConfig {
+            active_pack_id: "my-custom-cat".to_string(),
+            ..Default::default()
+        };
+        let mut engine = CompanionEngine::new(cfg, Some(&tmp), Vec2::new(400.0, 400.0));
+        assert_eq!(engine.active_pack_id(), "my-custom-cat");
+        assert!(
+            !engine.is_procedural(),
+            "custom user PetPack v1 must preserve sprite rendering pipeline"
+        );
+
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let rest_input = InputSnapshot {
+            cursor_pos: Vec2::new(400.0, 400.0),
+            ..Default::default()
+        };
+        for _ in 0..80 {
+            let _ = engine
+                .tick(
+                    rest_input,
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("sprite tick");
+        }
+        assert!(
+            engine.frames_skipped() > 10,
+            "expected stationary sprite idle frames to be culled, skipped={}",
+            engine.frames_skipped()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replace_mode_toggles_morphs_ibeam_degrades_on_failure_and_restores_on_sleep_or_shutdown() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo {
+            origin: Vec2::ZERO,
+            size: Vec2::new(1440.0, 900.0),
+            dpi_scale: 1.0,
+            is_primary: true,
+        };
+        let pos = Vec2::new(500.0, 400.0);
+        let input = InputSnapshot {
+            cursor_pos: pos,
+            ..Default::default()
+        };
+
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, pos);
+        assert_eq!(
+            engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl),
+            CursorMode::Replace
+        );
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+        assert!(engine.is_system_cursor_hidden());
+
+        // Hover over text -> IBeam triggers morph animation frames.
+        cursor_ctrl.set_cursor_kind(CursorKind::IBeam);
+        let mut morphed_frames = 0;
+        for _ in 0..12 {
+            let out = engine
+                .tick(
+                    input,
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("replace tick");
+            if out.presented {
+                morphed_frames += 1;
+            }
+        }
+        assert!(
+            morphed_frames >= 5,
+            "expected smooth morph animation frames"
+        );
+        assert!(cursor_ctrl.heartbeat_calls() >= 12);
+
+        // Sleep immediately restores native cursor and hides overlay.
+        engine.apply_lifecycle_events(
+            &PlatformLifecycleEvents {
+                will_sleep: true,
+                ..Default::default()
+            },
+            &mut overlay,
+            &mut cursor_ctrl,
+        );
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+        assert!(!overlay.is_visible());
+
+        // Wake resumes replace mode and re-hides cursor.
+        engine.apply_lifecycle_events(
+            &PlatformLifecycleEvents {
+                did_wake: true,
+                ..Default::default()
+            },
+            &mut overlay,
+            &mut cursor_ctrl,
+        );
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        // Shutdown restores cursor cleanly.
+        engine.shutdown(&mut overlay, &mut cursor_ctrl);
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+        assert!(!overlay.is_visible());
+
+        // Unsupported platform degrades gracefully to Companion without crashing.
+        let mut unsupported = StubCursorController::new(false);
+        let mut engine2 = CompanionEngine::new(AppConfig::default(), None, pos);
+        assert_eq!(
+            engine2.set_cursor_mode(CursorMode::Replace, &mut unsupported),
+            CursorMode::Companion
+        );
+        assert_eq!(engine2.config().cursor_mode, CursorMode::Companion);
+        assert!(engine2.degraded_reason().is_some());
+    }
+
+    #[test]
+    fn apply_config_hot_reloads_pack_scale_mode_and_effects_immediately() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let pos = Vec2::new(320.0, 240.0);
+        let input = InputSnapshot {
+            cursor_pos: pos,
+            ..Default::default()
+        };
+
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, pos);
+        let _ = engine
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("initial tick");
+        let before_count = engine.frames_presented();
+
+        let next_cfg = AppConfig {
+            active_pack_id: BUILTIN_ORANGE_CAT_ID.to_string(),
+            cursor_mode: CursorMode::Replace,
+            scale: 1.75,
+            offset: [18.0, -12.0],
+            follow_distance: 1.5,
+            follow_speed: 2.0,
+            shadow_enabled: false,
+            effects_enabled: false,
+            ..Default::default()
+        };
+        let degraded = engine.apply_config(next_cfg, None, &mut cursor_ctrl);
+        assert!(!degraded);
+        assert_eq!(engine.active_pack_id(), BUILTIN_ORANGE_CAT_ID);
+        assert_eq!(engine.cursor_mode(), CursorMode::Replace);
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        engine.trigger_preview_action(PetAction::Purr);
+        let out = engine
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("post-apply tick");
+        assert!(out.presented);
+        assert_eq!(out.action, PetAction::Purr);
+        assert_eq!(out.triggered_sound_action, Some(PetAction::Purr));
+        assert!(out.purr_loop);
+        assert_eq!(engine.frames_presented(), before_count + 1);
+    }
+
+    #[test]
+    fn blacklist_and_fullscreen_auto_pause_hide_overlay_restore_cursor_and_resume() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let pos = Vec2::new(400.0, 300.0);
+        let input = InputSnapshot {
+            cursor_pos: pos,
+            ..Default::default()
+        };
+
+        let cfg = AppConfig {
+            cursor_mode: CursorMode::Replace,
+            blacklist_apps: vec!["TextEdit".to_string()],
+            pause_on_fullscreen: true,
+            ..Default::default()
+        };
+        let mut engine = CompanionEngine::new(cfg, None, pos);
+        assert_eq!(
+            engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl),
+            CursorMode::Replace
+        );
+        let _ = engine
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("initial active tick");
+        assert!(overlay.is_visible());
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        let textedit = ForegroundApp {
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+            app_name: Some("TextEdit".to_string()),
+            executable_name: Some("TextEdit".to_string()),
+            is_fullscreen: false,
+            pid: Some(500),
+        };
+        assert!(engine.update_foreground_app(&textedit, &mut overlay, &mut cursor_ctrl));
+        assert!(engine.is_auto_paused());
+        assert!(!engine.is_paused());
+        assert!(!overlay.is_visible());
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+
+        let finder = ForegroundApp {
+            bundle_id: Some("com.apple.finder".to_string()),
+            app_name: Some("Finder".to_string()),
+            executable_name: Some("Finder".to_string()),
+            is_fullscreen: false,
+            pid: Some(501),
+        };
+        assert!(engine.update_foreground_app(&finder, &mut overlay, &mut cursor_ctrl));
+        assert!(!engine.is_auto_paused());
+        assert!(overlay.is_visible());
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+
+        let game = ForegroundApp {
+            bundle_id: None,
+            app_name: Some("Hades".to_string()),
+            executable_name: Some("Hades.exe".to_string()),
+            is_fullscreen: true,
+            pid: Some(502),
+        };
+        assert!(engine.update_foreground_app(&game, &mut overlay, &mut cursor_ctrl));
+        assert!(engine.is_auto_paused());
+        assert!(!overlay.is_visible());
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+    }
+}

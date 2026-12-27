@@ -1,26 +1,26 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/petcursor-core",
-    "crates/petcursor-pack",
-    "crates/petcursor-render",
-    "crates/petcursor-platform",
-    "crates/petcursor-settings",
-    "crates/petcursor-app",
+    "crates/petxcursor-core",
+    "crates/petxcursor-pack",
+    "crates/petxcursor-render",
+    "crates/petxcursor-platform",
+    "crates/petxcursor-settings",
+    "crates/petxcursor-app",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["PetCursor Contributors"]
+authors = ["petxcursor Contributors"]
 
 [workspace.dependencies]
-petcursor-core = { path = "crates/petcursor-core" }
-petcursor-pack = { path = "crates/petcursor-pack" }
-petcursor-render = { path = "crates/petcursor-render" }
-petcursor-platform = { path = "crates/petcursor-platform" }
-petcursor-settings = { path = "crates/petcursor-settings" }
+petxcursor-core = { path = "crates/petxcursor-core" }
+petxcursor-pack = { path = "crates/petxcursor-pack" }
+petxcursor-render = { path = "crates/petxcursor-render" }
+petxcursor-platform = { path = "crates/petxcursor-platform" }
+petxcursor-settings = { path = "crates/petxcursor-settings" }
 
 directories = "5.0.1"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

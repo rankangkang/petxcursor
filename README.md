@@ -1,15 +1,17 @@
-# PetCursor
+# petxcursor
+
+Repository: <https://github.com/rankangkang/petxcursor>
 
 Cross-platform, low-memory desktop pet cursor for **macOS** and **Windows**, built with a hybrid Rust architecture: pure-Rust behavioral & sprite-pack core, zero-GPU CPU local compositing (`tiny-skia`), ultra-thin native click-through transparent overlays, on-demand `egui` settings subprocess, and on-demand audio with automatic idle stream release.
 
 ## Key Architecture Highlights
 
-- **Single binary, multi-mode architecture (`petcursor-app`)**:
+- **Single binary, multi-mode architecture (`petxcursor`)**:
   - **Resident overlay mode (default)**: Launches only the lightweight native overlay (`NSPanel` + `CALayer` on macOS with `LSUIElement = true`; Win32 `UpdateLayeredWindow` + Per-Monitor DPI V2 on Windows), system tray (`tray-icon` + `muda`), global pause hotkey, foreground app monitor, and on-demand audio worker. Never initializes `eframe`, GPU contexts, or CJK fonts.
   - **On-demand Settings & Live Preview (`--settings`)**: Spawned as a separate single-instance `eframe + egui` subprocess communicating over bidirectional JSON-Lines stdio IPC. Closing the window terminates the subprocess so the OS immediately reclaims 100% of UI & font memory.
   - **Windows cursor recovery watchdog (`--watchdog <pid>`)**: Minimal early-intercept Win32 helper spawned only while Replace mode is active on Windows; automatically restores all system cursors via `SPI_SETCURSORS` within 3 seconds if the main process crashes or is force-terminated.
-- **Zero-GPU CPU compositing (`petcursor-render`)**: Reuses a compact local `tiny_skia::Pixmap` around the pet (and hotspot cursor in Replace mode), dynamically throttles idle FPS, and skips redundant frame uploads when nothing changes.
-- **On-demand audio with 5-second idle release (`crates/petcursor-app/src/audio.rs`)**: Plays interaction cues (paw tap, purr, meow, roll, fall), preferring custom sound files inside the active `PetPack` and falling back to zero-copyright pure-Rust synthesized soft cues. When idle for 5 seconds or muted, drops the `rodio::OutputStream` and exits the worker thread completely (zero background audio threads or device holds).
+- **Zero-GPU CPU compositing (`petxcursor-render`)**: Reuses a compact local `tiny_skia::Pixmap` around the pet (and hotspot cursor in Replace mode), dynamically throttles idle FPS, and skips redundant frame uploads when nothing changes.
+- **On-demand audio with 5-second idle release (`crates/petxcursor-app/src/audio.rs`)**: Plays interaction cues (paw tap, purr, meow, roll, fall), preferring custom sound files inside the active `PetPack` and falling back to zero-copyright pure-Rust synthesized soft cues. When idle for 5 seconds or muted, drops the `rodio::OutputStream` and exits the worker thread completely (zero background audio threads or device holds).
 - **Focus protection (App Blacklist & Fullscreen Auto-Pause)**: Monitors the foreground application (macOS `NSWorkspace.frontmostApplication` + `CGWindowList` fullscreen check; Windows `GetForegroundWindow` + `QueryFullProcessImageNameW` + monitor rect fullscreen check). Matching a blacklisted app (case-insensitive across Bundle ID, app name, or executable filename) or entering fullscreen immediately hides the pet overlay **and restores the native system cursor**, then smoothly resumes when focus leaves.
 - **Full Bilingual Localization (简体中文 / English)**: System tray menu, tooltips, status badges, validation errors, and `egui` settings UI synchronize in real time with `AppConfig.language` (`Auto` / `ZhCn` / `EnUs`).
 
@@ -31,7 +33,7 @@ You can customize the shortcut in **Settings -> System & Hotkey** (`config.toml`
 
 ## Custom PetPack v1 Format
 
-PetCursor ships with 4 built-in SDF-baked cat packs (`builtin-black-cat`, `builtin-orange-cat`, `builtin-tuxedo-cat`, `builtin-calico-cat`) and loads custom packs from unpacked directories or `.petpack` / `.zip` archives (via drag-and-drop or file picker in **Settings -> Pet Library**).
+petxcursor ships with 4 built-in SDF-baked cat packs (`builtin-black-cat`, `builtin-orange-cat`, `builtin-tuxedo-cat`, `builtin-calico-cat`) and loads custom packs from unpacked directories or `.petpack` / `.zip` archives (via drag-and-drop or file picker in **Settings -> Pet Library**).
 
 ```text
 my-cat-pack/
@@ -54,17 +56,17 @@ my-cat-pack/
 Export a ready-to-edit starter template at any time:
 
 ```bash
-cargo run -p petcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
+cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
 ```
 
 ## Workspace Layout
 
-- `crates/petcursor-core`: Following dynamics, 16-action behavioral state machine, scanline `CursorShape` & `CursorMorph`, cursor recovery guard, foreground blacklist/fullscreen policy, atomic TOML `AppConfig`, and JSON-Lines IPC protocol.
-- `crates/petcursor-pack`: `PetPack v1` manifest/archive loader with security guards, premultiplied-alpha sprite atlas cache, 4 built-in SDF-baked cats, high-resolution app icon renderer (`.png` & `.ico`), and creator template exporter.
-- `crates/petcursor-render`: Pure-CPU `tiny-skia` local canvas compositor with reusable `Pixmap`, soft ground shadow, anti-aliased morphed cursor, and procedural overlay effects.
-- `crates/petcursor-platform`: Cross-platform traits (`PlatformOverlay`, `CursorController`, `InputSampler`, `ForegroundMonitor`, `Autostart`) with native macOS (`objc2`), native Windows (`windows`), and headless `stub` implementations.
-- `crates/petcursor-settings`: On-demand `eframe + egui` settings & live preview UI (Pet Library & drag-and-drop import, Mode & Behavior, Audio & Focus blacklist/fullscreen management, System & Hotkey).
-- `crates/petcursor-app`: Single-binary CLI & runtime coordinator (`resident`, `companion`, `audio`, `tray`, `hotkey`, `settings_proc`, `smoke`, `watchdog_win`).
+- `crates/petxcursor-core`: Following dynamics, 16-action behavioral state machine, scanline `CursorShape` & `CursorMorph`, cursor recovery guard, foreground blacklist/fullscreen policy, atomic TOML `AppConfig`, and JSON-Lines IPC protocol.
+- `crates/petxcursor-pack`: `PetPack v1` manifest/archive loader with security guards, premultiplied-alpha sprite atlas cache, 4 built-in SDF-baked cats, high-resolution app icon renderer (`.png` & `.ico`), and creator template exporter.
+- `crates/petxcursor-render`: Pure-CPU `tiny-skia` local canvas compositor with reusable `Pixmap`, soft ground shadow, anti-aliased morphed cursor, and procedural overlay effects.
+- `crates/petxcursor-platform`: Cross-platform traits (`PlatformOverlay`, `CursorController`, `InputSampler`, `ForegroundMonitor`, `Autostart`) with native macOS (`objc2`), native Windows (`windows`), and headless `stub` implementations.
+- `crates/petxcursor-settings`: On-demand `eframe + egui` settings & live preview UI (Pet Library & drag-and-drop import, Mode & Behavior, Audio & Focus blacklist/fullscreen management, System & Hotkey).
+- `crates/petxcursor-app`: Single-binary CLI & runtime coordinator (`resident`, `companion`, `audio`, `tray`, `hotkey`, `settings_proc`, `smoke`, `watchdog_win`).
 
 ## Build, Test & Packaging Commands
 
@@ -83,13 +85,13 @@ cargo check --workspace --target x86_64-pc-windows-gnu
 cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings
 
 # Run offline smoke check and generate showcase PNGs
-cargo run -p petcursor-app -- --smoke-check ./smoke-output
+cargo run -p petxcursor-app -- --smoke-check ./smoke-output
 
 # Launch resident desktop pet overlay + system tray (macOS / Windows)
-cargo run -p petcursor-app
+cargo run -p petxcursor-app
 
 # Launch standalone settings & live preview window
-cargo run -p petcursor-app -- --settings
+cargo run -p petxcursor-app -- --settings
 ```
 
 ### Desktop Packaging
@@ -99,9 +101,9 @@ cargo run -p petcursor-app -- --settings
 ```bash
 bash scripts/package-macos.sh
 # Outputs:
-#   dist/macos/PetCursor.app
-#   dist/macos/PetCursor-<version>-macos-<arch>.zip
-#   dist/macos/PetCursor-<version>-macos-<arch>.zip.sha256
+#   dist/macos/petxcursor.app
+#   dist/macos/petxcursor-<version>-macos-<arch>.zip
+#   dist/macos/petxcursor-<version>-macos-<arch>.zip.sha256
 ```
 
 #### Windows (Portable `.zip` with Per-Monitor DPI V2 manifest, `.ico`, and README)
@@ -109,7 +111,7 @@ bash scripts/package-macos.sh
 ```powershell
 pwsh -File scripts/package-windows.ps1
 # Outputs:
-#   dist\windows\PetCursor-<version>-windows-x64\
-#   dist\windows\PetCursor-<version>-windows-x64.zip
-#   dist\windows\PetCursor-<version>-windows-x64.zip.sha256
+#   dist\windows\petxcursor-<version>-windows-x64\
+#   dist\windows\petxcursor-<version>-windows-x64.zip
+#   dist\windows\petxcursor-<version>-windows-x64.zip.sha256
 ```

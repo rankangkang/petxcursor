@@ -1,0 +1,718 @@
+use crate::audio::AudioController;
+use crate::companion::CompanionEngine;
+use crate::hotkey::HotkeyController;
+use crate::settings_proc::SettingsProcessManager;
+use crate::tray::{TrayCommand, TrayController, TrayStateSnapshot};
+use directories::ProjectDirs;
+use petxcursor_core::config::{AppConfig, CursorMode};
+use petxcursor_core::ipc::SettingsToMain;
+use petxcursor_pack::export_pack_template;
+use petxcursor_platform::{
+    detect_system_language_is_zh, CursorController, ForegroundMonitor, InputSampler,
+    PlatformLifecycleEvents, PlatformOverlay, TickControl,
+};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
+
+/// Polling cadence for foreground application & fullscreen checks (immediate on app-switch notifications).
+const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(160);
+
+/// Optional CLI overrides for launching the resident companion/replace runtime.
+#[derive(Debug, Clone, Default)]
+pub struct ResidentOptions {
+    pub initial_pack_override: Option<String>,
+    pub initial_mode_override: Option<CursorMode>,
+    pub scale_override: Option<f32>,
+}
+
+pub fn default_logs_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Logs/petxcursor");
+    }
+
+    ProjectDirs::from("io", "petxcursor", "petxcursor")
+        .map(|d| d.data_local_dir().join("logs"))
+        .unwrap_or_else(|| std::env::temp_dir().join("petxcursor-logs"))
+}
+
+fn append_log_entry(logs_dir: &Path, message: &str) {
+    if fs::create_dir_all(logs_dir).is_err() {
+        return;
+    }
+    let log_file = logs_dir.join("petxcursor.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_file) {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+fn open_directory_in_file_manager(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(dir).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer").arg(dir).spawn();
+}
+
+struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMonitor>
+{
+    overlay: O,
+    sampler: S,
+    cursor_ctrl: C,
+    foreground: F,
+    engine: CompanionEngine,
+    audio: AudioController,
+    tray: TrayController,
+    hotkey: HotkeyController,
+    settings_proc: SettingsProcessManager,
+    config_path: Option<PathBuf>,
+    packs_dir: Option<PathBuf>,
+    logs_dir: PathBuf,
+    last_tick: Instant,
+    last_foreground_poll: Instant,
+}
+
+impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMonitor>
+    ResidentState<O, S, C, F>
+{
+    fn step(&mut self, lifecycle: PlatformLifecycleEvents) -> TickControl {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .min(Duration::from_millis(250))
+            .as_secs_f32()
+            .max(1.0 / 240.0);
+        self.last_tick = now;
+
+        if lifecycle.any() {
+            self.engine.apply_lifecycle_events(
+                &lifecycle,
+                &mut self.overlay,
+                &mut self.cursor_ctrl,
+            );
+            if lifecycle.terminating {
+                self.audio.release_now();
+                self.settings_proc.shutdown();
+                self.engine
+                    .shutdown(&mut self.overlay, &mut self.cursor_ctrl);
+                self.save_config();
+                return TickControl::exit();
+            }
+        }
+
+        // 1. Poll global pause/show hotkey (also immediately restores system cursor when pausing).
+        if self.hotkey.poll_triggered() {
+            let next_paused = !self.engine.is_paused();
+            if let Err(err) =
+                self.engine
+                    .set_paused(next_paused, &mut self.overlay, &mut self.cursor_ctrl)
+            {
+                warn!(error = %err, "failed to toggle pause state from hotkey");
+            } else {
+                info!(
+                    paused = next_paused,
+                    cursor_mode = ?self.engine.cursor_mode(),
+                    "toggled pet visibility via global hotkey"
+                );
+                self.sync_tray();
+                self.sync_settings_subprocess();
+            }
+        }
+
+        // 2. Poll tray menu actions (and tray double-click).
+        for cmd in self.tray.poll_commands() {
+            match cmd {
+                TrayCommand::OpenSettings => {
+                    let auto_reason = self.localized_auto_pause_reason();
+                    match self.settings_proc.open_or_focus(
+                        self.engine.config(),
+                        self.engine.active_pack_id(),
+                        self.engine.cursor_mode(),
+                        self.engine.is_paused(),
+                        auto_reason,
+                    ) {
+                        Ok(pid) => {
+                            append_log_entry(
+                                &self.logs_dir,
+                                &format!("[info] settings window opened/focused (pid={pid})"),
+                            );
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed to open --settings subprocess");
+                            append_log_entry(
+                                &self.logs_dir,
+                                &format!("[warn] failed to launch --settings subprocess: {err}"),
+                            );
+                        }
+                    }
+                }
+                TrayCommand::ToggleCursorMode => {
+                    let target = match self.engine.cursor_mode() {
+                        CursorMode::Companion => CursorMode::Replace,
+                        CursorMode::Replace => CursorMode::Companion,
+                    };
+                    let actual = self.engine.set_cursor_mode(target, &mut self.cursor_ctrl);
+                    if actual != target {
+                        let reason = self
+                            .engine
+                            .degraded_reason()
+                            .unwrap_or("unsupported on this host");
+                        warn!(
+                            requested = ?target,
+                            actual = ?actual,
+                            reason = %reason,
+                            "cursor mode switch degraded safely back to Companion"
+                        );
+                        append_log_entry(
+                            &self.logs_dir,
+                            &format!(
+                                "[warn] cursor mode switch to {target:?} degraded to {actual:?}: {reason}"
+                            ),
+                        );
+                    } else {
+                        info!(cursor_mode = ?actual, "switched cursor mode via tray menu");
+                        append_log_entry(
+                            &self.logs_dir,
+                            &format!("[info] switched cursor mode -> {actual:?}"),
+                        );
+                    }
+                    self.sync_tray();
+                    self.sync_settings_subprocess();
+                    self.save_config();
+                }
+                TrayCommand::TogglePaused => {
+                    let next_paused = !self.engine.is_paused();
+                    if let Err(err) = self.engine.set_paused(
+                        next_paused,
+                        &mut self.overlay,
+                        &mut self.cursor_ctrl,
+                    ) {
+                        warn!(error = %err, "failed to toggle pause state from tray");
+                    } else {
+                        info!(paused = next_paused, "toggled pet visibility via tray menu");
+                        self.sync_tray();
+                        self.sync_settings_subprocess();
+                    }
+                }
+                TrayCommand::ToggleSound => {
+                    let next_sound = !self.engine.config().sound_enabled;
+                    self.engine.set_sound_enabled(next_sound);
+                    self.audio
+                        .update_settings(next_sound, self.engine.config().sound_volume);
+                    info!(
+                        sound_enabled = next_sound,
+                        "toggled interaction audio via tray menu"
+                    );
+                    self.sync_tray();
+                    self.sync_settings_subprocess();
+                    self.save_config();
+                }
+                TrayCommand::SelectPack(pack_id) => {
+                    let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
+                    info!(pack_id = %actual, "switched active pet pack");
+                    self.sync_tray();
+                    self.sync_settings_subprocess();
+                    self.save_config();
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!("[info] switched active pet pack -> {actual}"),
+                    );
+                }
+                TrayCommand::ExportTemplate => {
+                    self.export_active_template();
+                }
+                TrayCommand::OpenLogsDir => {
+                    info!(dir = %self.logs_dir.display(), "opening logs directory");
+                    open_directory_in_file_manager(&self.logs_dir);
+                }
+                TrayCommand::Quit => {
+                    info!(
+                        frames_presented = self.engine.frames_presented(),
+                        frames_skipped = self.engine.frames_skipped(),
+                        pixmap_allocations = self.engine.compositor_reallocations(),
+                        "quit requested from tray menu"
+                    );
+                    self.audio.release_now();
+                    self.settings_proc.shutdown();
+                    self.engine
+                        .shutdown(&mut self.overlay, &mut self.cursor_ctrl);
+                    self.save_config();
+                    return TickControl::exit();
+                }
+            }
+        }
+
+        // 2.5. Poll live IPC messages from the on-demand `--settings` subprocess.
+        let mut force_foreground_recheck =
+            lifecycle.foreground_app_changed || lifecycle.active_space_changed;
+        for msg in self.settings_proc.poll_messages() {
+            match msg {
+                SettingsToMain::ApplyConfig { config } => {
+                    let prev_hotkey = self.engine.config().pause_hotkey.clone();
+                    let prev_language = self.engine.config().language;
+                    let next_hotkey = config.pause_hotkey.clone();
+                    let next_language = config.language;
+                    let next_sound_enabled = config.sound_enabled;
+                    let next_sound_volume = config.sound_volume;
+
+                    let degraded = self.engine.apply_config(
+                        config,
+                        self.packs_dir.as_deref(),
+                        &mut self.cursor_ctrl,
+                    );
+                    self.audio
+                        .update_settings(next_sound_enabled, next_sound_volume);
+                    force_foreground_recheck = true;
+
+                    if prev_hotkey != next_hotkey {
+                        self.hotkey = HotkeyController::register(&next_hotkey);
+                    }
+                    if prev_hotkey != next_hotkey || prev_language != next_language {
+                        self.refresh_tray_menu();
+                    }
+                    if degraded {
+                        let reason = self
+                            .engine
+                            .degraded_reason()
+                            .unwrap_or("cursor hiding unsupported");
+                        warn!(reason = %reason, "settings requested Replace mode but host degraded to Companion");
+                        self.sync_settings_subprocess();
+                    }
+                    self.sync_tray();
+                    self.save_config();
+                }
+                SettingsToMain::ReloadPacks { select } => {
+                    if let Some(pack_id) = select {
+                        let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
+                        info!(pack_id = %actual, "reloaded packs and activated imported pack");
+                    }
+                    self.refresh_tray_menu();
+                    self.save_config();
+                }
+                SettingsToMain::PreviewAction { action } => {
+                    self.engine.trigger_preview_action(action);
+                }
+                SettingsToMain::TestSound { action } => {
+                    self.audio
+                        .audition_action(action, self.engine.active_pack());
+                }
+                SettingsToMain::Closing => {
+                    info!("received Closing IPC from --settings subprocess");
+                    append_log_entry(
+                        &self.logs_dir,
+                        "[info] --settings subprocess closed cleanly; UI memory reclaimed",
+                    );
+                }
+            }
+        }
+
+        // 2.75. Poll foreground application & fullscreen state for blacklist/fullscreen auto-pause.
+        if force_foreground_recheck
+            || now.saturating_duration_since(self.last_foreground_poll) >= FOREGROUND_POLL_INTERVAL
+        {
+            self.last_foreground_poll = now;
+            let fg = self.foreground.poll_foreground();
+            if self
+                .engine
+                .update_foreground_app(&fg, &mut self.overlay, &mut self.cursor_ctrl)
+            {
+                if let Some(reason) = self.engine.auto_paused_reason() {
+                    info!(
+                        reason = ?reason,
+                        app = %fg.display_label(),
+                        bundle_id = ?fg.bundle_id,
+                        fullscreen = fg.is_fullscreen,
+                        "auto-paused pet overlay and restored native cursor"
+                    );
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!(
+                            "[info] auto-paused: {reason:?} (app={})",
+                            fg.display_label()
+                        ),
+                    );
+                } else {
+                    info!(
+                        app = %fg.display_label(),
+                        "resumed pet overlay after leaving auto-paused app"
+                    );
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!(
+                            "[info] resumed after leaving auto-paused app (focus={})",
+                            fg.display_label()
+                        ),
+                    );
+                }
+                self.sync_tray();
+                self.sync_settings_subprocess();
+            }
+        }
+
+        // 3. Sample global input and drive simulation + tight overlay frame.
+        let input = self.sampler.sample();
+        let screen = self.sampler.screen_at(input.cursor_pos);
+        let cursor_in_bounds = self.sampler.is_point_on_screen(input.cursor_pos);
+
+        match self.engine.tick(
+            input,
+            screen,
+            cursor_in_bounds,
+            dt,
+            &mut self.overlay,
+            &mut self.cursor_ctrl,
+        ) {
+            Ok(outcome) => {
+                let pack = self.engine.active_pack();
+                if let Some(loud) = outcome.meow_loud {
+                    self.audio.play_meow(loud, pack);
+                }
+                if outcome.grab_started {
+                    self.audio.play_named_cue(crate::audio::SoundCue::Rub, pack);
+                }
+                if outcome.grab_dropped {
+                    self.audio
+                        .play_named_cue(crate::audio::SoundCue::Drop, pack);
+                }
+                if let Some(sound_action) = outcome.triggered_sound_action {
+                    if sound_action != petxcursor_core::state_machine::PetAction::Meow
+                        && sound_action != petxcursor_core::state_machine::PetAction::Drag
+                    {
+                        self.audio.play_for_action(sound_action, pack);
+                    }
+                }
+                self.audio.sync_loops(
+                    outcome.purr_loop,
+                    outcome.roll_loop,
+                    outcome.sleep_loop,
+                    pack,
+                );
+                if outcome.mode_degraded {
+                    let reason = self
+                        .engine
+                        .degraded_reason()
+                        .unwrap_or("cursor hiding lost");
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!("[warn] Replace mode degraded to Companion: {reason}"),
+                    );
+                    self.sync_tray();
+                    self.save_config();
+                }
+                TickControl::continue_after(outcome.next_interval_ms)
+            }
+            Err(err) => {
+                error!(error = %err, "companion tick error");
+                TickControl::continue_after(50)
+            }
+        }
+    }
+
+    fn tray_snapshot(&self) -> TrayStateSnapshot<'_> {
+        TrayStateSnapshot {
+            active_pack_id: self.engine.active_pack_id(),
+            cursor_mode: self.engine.cursor_mode(),
+            paused: self.engine.is_paused(),
+            auto_paused_reason: self.engine.auto_paused_reason(),
+            sound_enabled: self.engine.config().sound_enabled,
+            hotkey_label: self.hotkey.label(),
+            language: self.engine.config().language,
+        }
+    }
+
+    fn localized_auto_pause_reason(&self) -> Option<String> {
+        let lang = self
+            .engine
+            .config()
+            .language
+            .resolve_with_system(detect_system_language_is_zh());
+        self.engine
+            .auto_paused_reason()
+            .map(|r| r.format_localized(lang.is_zh()))
+    }
+
+    fn sync_tray(&self) {
+        let snap = self.tray_snapshot();
+        self.tray.sync_state(&snap);
+    }
+
+    fn refresh_tray_menu(&mut self) {
+        let snap = TrayStateSnapshot {
+            active_pack_id: self.engine.active_pack_id(),
+            cursor_mode: self.engine.cursor_mode(),
+            paused: self.engine.is_paused(),
+            auto_paused_reason: self.engine.auto_paused_reason(),
+            sound_enabled: self.engine.config().sound_enabled,
+            hotkey_label: self.hotkey.label(),
+            language: self.engine.config().language,
+        };
+        if let Err(err) = self.tray.refresh_menu(&snap, self.packs_dir.as_deref()) {
+            warn!(error = %err, "failed to refresh tray menu");
+        }
+    }
+
+    fn sync_settings_subprocess(&mut self) {
+        let auto_reason = self.localized_auto_pause_reason();
+        self.settings_proc.send_sync(
+            self.engine.config(),
+            self.engine.active_pack_id(),
+            self.engine.cursor_mode(),
+            self.engine.is_paused(),
+            auto_reason,
+        );
+    }
+
+    fn export_active_template(&self) {
+        let pack_id = self.engine.active_pack_id().to_string();
+        let base_dir = self
+            .packs_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("petxcursor-packs"));
+        let dest = base_dir.join(format!("template-{pack_id}"));
+        match export_pack_template(&pack_id, &dest) {
+            Ok(exported) => {
+                info!(
+                    dest = %exported.root_dir.display(),
+                    pack_id = %pack_id,
+                    "exported editable PetPack v1 template"
+                );
+                append_log_entry(
+                    &self.logs_dir,
+                    &format!(
+                        "[info] exported template '{pack_id}' to {}",
+                        exported.root_dir.display()
+                    ),
+                );
+                open_directory_in_file_manager(&exported.root_dir);
+            }
+            Err(err) => {
+                warn!(error = %err, pack_id = %pack_id, "failed to export template");
+            }
+        }
+    }
+
+    fn save_config(&self) {
+        if let Some(path) = &self.config_path {
+            if let Err(err) = self.engine.config().save_atomic(path) {
+                warn!(path = %path.display(), error = %err, "failed to save config.toml");
+            }
+        }
+    }
+}
+
+fn load_config(opts: &ResidentOptions) -> (AppConfig, Option<PathBuf>, Option<PathBuf>) {
+    let config_path = AppConfig::default_config_path();
+    let packs_dir = AppConfig::default_packs_dir();
+    let mut config = config_path
+        .as_deref()
+        .and_then(|p| match AppConfig::load_from_path(p) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                warn!(path = %p.display(), error = %err, "failed to load config.toml, using defaults");
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    if let Some(pack_id) = &opts.initial_pack_override {
+        config.active_pack_id = pack_id.clone();
+    }
+    if let Some(mode) = opts.initial_mode_override {
+        config.cursor_mode = mode;
+    }
+    if let Some(scale) = opts.scale_override {
+        config.scale = scale;
+    }
+    config.sanitize();
+    (config, config_path, packs_dir)
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
+    use petxcursor_platform::macos::{
+        init_accessory_app, run_event_loop, MacCursorController, MacForegroundMonitor,
+        MacInputSampler, MacLifecycleMonitor, MacOverlay,
+    };
+
+    let (mtm, app) = init_accessory_app().map_err(|e| e.to_string())?;
+    let (config, config_path, packs_dir) = load_config(&opts);
+    let logs_dir = default_logs_dir();
+
+    let mut overlay = MacOverlay::new(mtm).map_err(|e| e.to_string())?;
+    overlay.show().map_err(|e| e.to_string())?;
+    let mut sampler = MacInputSampler::new(mtm);
+    let initial_input = sampler.sample();
+    let mut cursor_ctrl = MacCursorController::new();
+    let mut foreground = MacForegroundMonitor::new(mtm);
+    let lifecycle = MacLifecycleMonitor::new();
+
+    let hotkey = HotkeyController::register(&config.pause_hotkey);
+    let audio = AudioController::new(config.sound_enabled, config.sound_volume);
+    let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    let initial_mode = engine.config().cursor_mode;
+    if initial_mode == CursorMode::Replace {
+        let actual = engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl);
+        if actual != CursorMode::Replace {
+            warn!("persisted Replace mode degraded to Companion on startup");
+        }
+    }
+
+    // Evaluate initial foreground app immediately on startup.
+    let initial_fg = foreground.poll_foreground();
+    engine.update_foreground_app(&initial_fg, &mut overlay, &mut cursor_ctrl);
+
+    let initial_tray_state = TrayStateSnapshot {
+        active_pack_id: engine.active_pack_id(),
+        cursor_mode: engine.cursor_mode(),
+        paused: engine.is_paused(),
+        auto_paused_reason: engine.auto_paused_reason(),
+        sound_enabled: engine.config().sound_enabled,
+        hotkey_label: hotkey.label(),
+        language: engine.config().language,
+    };
+    let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
+
+    info!(
+        pack = %engine.active_pack_id(),
+        cursor_mode = ?engine.cursor_mode(),
+        supports_hide = cursor_ctrl.supports_hide(),
+        sound_enabled = engine.config().sound_enabled,
+        blacklist_count = engine.config().blacklist_apps.len(),
+        pause_on_fullscreen = engine.config().pause_on_fullscreen,
+        hotkey = %hotkey.label(),
+        logs = %logs_dir.display(),
+        "petxcursor macOS runtime started (Accessory menu bar mode)"
+    );
+    append_log_entry(
+        &logs_dir,
+        &format!(
+            "[info] petxcursor started on macOS (pack={}, mode={:?}, sound={}, blacklist={}, hotkey={})",
+            engine.active_pack_id(),
+            engine.cursor_mode(),
+            engine.config().sound_enabled,
+            engine.config().blacklist_apps.len(),
+            hotkey.label()
+        ),
+    );
+
+    let now = Instant::now();
+    let mut state = ResidentState {
+        overlay,
+        sampler,
+        cursor_ctrl,
+        foreground,
+        engine,
+        audio,
+        tray,
+        hotkey,
+        settings_proc: SettingsProcessManager::new(),
+        config_path,
+        packs_dir,
+        logs_dir,
+        last_tick: now,
+        last_foreground_poll: now,
+    };
+
+    run_event_loop(&app, 16, move || {
+        let events = lifecycle.take_events();
+        state.step(events)
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
+    use petxcursor_platform::windows::{
+        enable_per_monitor_dpi_v2, run_event_loop, WindowsCursorController,
+        WindowsForegroundMonitor, WindowsInputSampler, WindowsOverlay,
+    };
+
+    enable_per_monitor_dpi_v2();
+    let (config, config_path, packs_dir) = load_config(&opts);
+    let logs_dir = default_logs_dir();
+
+    let mut overlay = WindowsOverlay::new().map_err(|e| e.to_string())?;
+    overlay.show().map_err(|e| e.to_string())?;
+    let mut sampler = WindowsInputSampler::new();
+    let initial_input = sampler.sample();
+    let mut cursor_ctrl = WindowsCursorController::new();
+    let mut foreground = WindowsForegroundMonitor::new();
+
+    let hotkey = HotkeyController::register(&config.pause_hotkey);
+    let audio = AudioController::new(config.sound_enabled, config.sound_volume);
+    let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
+    let initial_mode = engine.config().cursor_mode;
+    if initial_mode == CursorMode::Replace {
+        let actual = engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl);
+        if actual != CursorMode::Replace {
+            warn!("persisted Replace mode degraded to Companion on startup");
+        }
+    }
+
+    let initial_fg = foreground.poll_foreground();
+    engine.update_foreground_app(&initial_fg, &mut overlay, &mut cursor_ctrl);
+
+    let initial_tray_state = TrayStateSnapshot {
+        active_pack_id: engine.active_pack_id(),
+        cursor_mode: engine.cursor_mode(),
+        paused: engine.is_paused(),
+        auto_paused_reason: engine.auto_paused_reason(),
+        sound_enabled: engine.config().sound_enabled,
+        hotkey_label: hotkey.label(),
+        language: engine.config().language,
+    };
+    let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
+
+    info!(
+        pack = %engine.active_pack_id(),
+        cursor_mode = ?engine.cursor_mode(),
+        sound_enabled = engine.config().sound_enabled,
+        blacklist_count = engine.config().blacklist_apps.len(),
+        pause_on_fullscreen = engine.config().pause_on_fullscreen,
+        hotkey = %hotkey.label(),
+        logs = %logs_dir.display(),
+        "petxcursor Windows runtime started (LayeredWindow + Per-Monitor DPI V2 + Watchdog)"
+    );
+    append_log_entry(
+        &logs_dir,
+        &format!(
+            "[info] petxcursor started on Windows (pack={}, mode={:?}, sound={}, blacklist={}, hotkey={})",
+            engine.active_pack_id(),
+            engine.cursor_mode(),
+            engine.config().sound_enabled,
+            engine.config().blacklist_apps.len(),
+            hotkey.label()
+        ),
+    );
+
+    let now = Instant::now();
+    let mut state = ResidentState {
+        overlay,
+        sampler,
+        cursor_ctrl,
+        foreground,
+        engine,
+        audio,
+        tray,
+        hotkey,
+        settings_proc: SettingsProcessManager::new(),
+        config_path,
+        packs_dir,
+        logs_dir,
+        last_tick: now,
+        last_foreground_poll: now,
+    };
+
+    run_event_loop(16, move |events| {
+        if events.display_changed {
+            state.overlay.refresh_monitors();
+            state.sampler.refresh_monitors();
+        }
+        state.step(events)
+    })
+    .map_err(|e| e.to_string())
+}

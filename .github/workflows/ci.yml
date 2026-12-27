@@ -31,9 +31,9 @@ jobs:
 
       - name: Smoke check & icon export
         run: |
-          cargo run -p petcursor-app -- --smoke-check ./smoke-output
-          cargo run -p petcursor-app -- --export-icon ./smoke-output/PetCursor.png --size 256
-          cargo run -p petcursor-app -- --export-icon ./smoke-output/PetCursor.ico
+          cargo run -p petxcursor-app -- --smoke-check ./smoke-output
+          cargo run -p petxcursor-app -- --export-icon ./smoke-output/petxcursor.png --size 256
+          cargo run -p petxcursor-app -- --export-icon ./smoke-output/petxcursor.ico
 
       - name: Cross-check Windows target (x86_64-pc-windows-gnu)
         run: |
@@ -56,21 +56,21 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Package PetCursor.app & .zip
+      - name: Package petxcursor.app & .zip
         run: bash scripts/package-macos.sh
 
       - name: Verify packaged macOS bundle
         run: |
-          test -d dist/macos/PetCursor.app
-          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' dist/macos/PetCursor.app/Contents/Info.plist)" = "true"
-          test -f dist/macos/PetCursor.app/Contents/Resources/PetCursor.icns
-          codesign --verify --deep --strict dist/macos/PetCursor.app
-          dist/macos/PetCursor.app/Contents/MacOS/petcursor-app --smoke-check ./smoke-macos-bundle
+          test -d dist/macos/petxcursor.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' dist/macos/petxcursor.app/Contents/Info.plist)" = "true"
+          test -f dist/macos/petxcursor.app/Contents/Resources/petxcursor.icns
+          codesign --verify --deep --strict dist/macos/petxcursor.app
+          dist/macos/petxcursor.app/Contents/MacOS/petxcursor --smoke-check ./smoke-macos-bundle
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PetCursor-macos
+          name: petxcursor-macos
           path: |
             dist/macos/*.zip
             dist/macos/*.sha256
@@ -98,21 +98,21 @@ jobs:
       - name: Verify packaged Windows portable bundle
         shell: pwsh
         run: |
-          $dir = Get-ChildItem -Directory dist/windows/PetCursor-*-windows-x64 | Select-Object -First 1
+          $dir = Get-ChildItem -Directory dist/windows/petxcursor-*-windows-x64 | Select-Object -First 1
           if (-not $dir) { throw "Missing portable folder" }
-          $exe = Join-Path $dir.FullName "PetCursor.exe"
-          $manifest = Join-Path $dir.FullName "PetCursor.exe.manifest"
-          $ico = Join-Path $dir.FullName "PetCursor.ico"
-          if (-not (Test-Path $exe)) { throw "Missing PetCursor.exe" }
+          $exe = Join-Path $dir.FullName "petxcursor.exe"
+          $manifest = Join-Path $dir.FullName "petxcursor.exe.manifest"
+          $ico = Join-Path $dir.FullName "petxcursor.ico"
+          if (-not (Test-Path $exe)) { throw "Missing petxcursor.exe" }
           if (-not (Test-Path $manifest)) { throw "Missing PerMonitorV2 manifest" }
-          if (-not (Test-Path $ico)) { throw "Missing PetCursor.ico" }
+          if (-not (Test-Path $ico)) { throw "Missing petxcursor.ico" }
           Select-String -Path $manifest -Pattern "PerMonitorV2" -Quiet | ForEach-Object { if (-not $_) { throw "Manifest missing PerMonitorV2" } }
           & $exe --smoke-check ./smoke-win-bundle
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PetCursor-windows-x64
+          name: petxcursor-windows-x64
           path: |
             dist/windows/*.zip
             dist/windows/*.sha256

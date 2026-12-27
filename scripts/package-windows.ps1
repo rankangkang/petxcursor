@@ -10,15 +10,15 @@ $VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
 $Version = if ($VersionMatch.Success) { $VersionMatch.Groups[1].Value } else { '0.1.0' }
 
 $OutRoot = Join-Path $RepoRoot 'dist\windows'
-$PackageName = "PetCursor-$Version-windows-x64"
+$PackageName = "petxcursor-$Version-windows-x64"
 $StageDir = Join-Path $OutRoot $PackageName
 $ZipPath = Join-Path $OutRoot "$PackageName.zip"
 $ShaPath = "$ZipPath.sha256"
 
-Write-Host "==> Building release binary (petcursor-app v$Version, Windows x64)..."
-cargo build --release -p petcursor-app
+Write-Host "==> Building release binary (petxcursor v$Version, Windows x64)..."
+cargo build --release -p petxcursor-app
 
-$BinSrc = Join-Path $RepoRoot 'target\release\petcursor-app.exe'
+$BinSrc = Join-Path $RepoRoot 'target\release\petxcursor.exe'
 if (-not (Test-Path $BinSrc)) {
     throw "Release binary not found at $BinSrc"
 }
@@ -29,24 +29,24 @@ if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 if (Test-Path $ShaPath) { Remove-Item -Force $ShaPath }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-$ExeDst = Join-Path $StageDir 'PetCursor.exe'
+$ExeDst = Join-Path $StageDir 'petxcursor.exe'
 Copy-Item $BinSrc $ExeDst -Force
 
-$IcoDst = Join-Path $StageDir 'PetCursor.ico'
-Write-Host "==> Rendering multi-resolution PetCursor.ico from built-in cat art..."
+$IcoDst = Join-Path $StageDir 'petxcursor.ico'
+Write-Host "==> Rendering multi-resolution petxcursor.ico from built-in cat art..."
 & $ExeDst --export-icon $IcoDst --pack builtin-black-cat
 
-$ManifestPath = Join-Path $StageDir 'PetCursor.exe.manifest'
+$ManifestPath = Join-Path $StageDir 'petxcursor.exe.manifest'
 $ManifestXml = @'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
     version="1.0.0.0"
     processorArchitecture="amd64"
-    name="PetCursor"
+    name="petxcursor"
     type="win32"
   />
-  <description>PetCursor Desktop Pet Cursor</description>
+  <description>petxcursor Desktop Pet Cursor</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -72,13 +72,13 @@ Set-Content -Path $ManifestPath -Value $ManifestXml -Encoding UTF8
 
 $ReadmePath = Join-Path $StageDir 'README.txt'
 $ReadmeText = @"
-PetCursor v$Version (Windows x64 Portable)
+petxcursor v$Version (Windows x64 Portable)
 ==========================================
 
 Quick Start / 快速开始
 ----------------------
-1. Double-click PetCursor.exe to start the low-memory desktop pet overlay in the system tray.
-   双击 PetCursor.exe 启动常驻低内存桌面宠物（运行于系统托盘，默认伴随模式）。
+1. Double-click petxcursor.exe to start the low-memory desktop pet overlay in the system tray.
+   双击 petxcursor.exe 启动常驻低内存桌面宠物（运行于系统托盘，默认伴随模式）。
 2. Right-click or double-click the cat tray icon to open Settings & Live Preview (--settings).
    右键或双击系统托盘小猫图标打开“设置与实时预览”窗口（关闭即退出子进程并 100% 释放 UI 内存）。
 3. Press Ctrl+Alt+Shift+P at any time to pause/show the pet and immediately restore the native Windows cursor.
@@ -88,7 +88,7 @@ Cursor Modes & Watchdog / 伴随与替换双模式
 ------------------------------------------
 - Companion Mode (default): Keeps your native Windows cursor untouched while the cat follows alongside.
 - Replace Mode (opt-in): Hides standard cursors with smooth hotspot morphing and spawns a tiny
-  `PetCursor.exe --watchdog <pid>` recovery helper that restores all system cursors within 3 seconds
+  `petxcursor.exe --watchdog <pid>` recovery helper that restores all system cursors within 3 seconds
   if the main process ever exits unexpectedly.
 
 Audio, Blacklist & Fullscreen Pause / 音效与防打扰
@@ -100,7 +100,7 @@ Audio, Blacklist & Fullscreen Pause / 音效与防打扰
 Custom PetPacks / 自定义宠物包
 ------------------------------
 - Import folders or .petpack/.zip archives via drag-and-drop in Settings -> Pet Library,
-  or export a starter template via: PetCursor.exe --export-template .\my-cat-pack
+  or export a starter template via: petxcursor.exe --export-template .\my-cat-pack
 "@
 Set-Content -Path $ReadmePath -Value $ReadmeText -Encoding UTF8
 
