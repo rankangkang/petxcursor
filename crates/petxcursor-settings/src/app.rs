@@ -20,7 +20,8 @@ use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
     builtin_pack, export_pack_template, format_pack_error, import_pack_to_dir,
     list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack, PackSummary,
-    BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_PIDAN_ID,
+    BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{Autostart, PlatformAutostart};
 use petxcursor_render::ProceduralCoat;
@@ -410,8 +411,14 @@ impl SettingsApp {
 
                 ui.add_space(4.0);
 
-                // Circular built-in coat avatars (ordered right-to-left so left-to-right reads Black, Orange, Tuxedo, Calico).
-                let coats: [(&str, &str, &str, Color32); 4] = [
+                // Circular built-in avatars (ordered right-to-left so left-to-right reads Black, Orange, Tuxedo, Calico, Pidan).
+                let coats: [(&str, &str, &str, Color32); 5] = [
+                    (
+                        BUILTIN_PIDAN_ID,
+                        "皮蛋",
+                        "Pidan",
+                        Color32::from_rgb(0xC8, 0x1E, 0x44),
+                    ),
                     (
                         BUILTIN_CALICO_CAT_ID,
                         "三花猫",
@@ -705,10 +712,19 @@ impl SettingsApp {
                                             .color(palette::INK_MUTED),
                                     );
                                     ui.add_space(4.0);
+                                    let is_pidan = self.config.active_pack_id == BUILTIN_PIDAN_ID;
                                     for (action, zh, en) in [
                                         (PetAction::PawLeft, "拍爪", "Pat"),
-                                        (PetAction::Purr, "呼噜", "Purr"),
-                                        (PetAction::Meow, "喵叫", "Meow"),
+                                        (
+                                            PetAction::Purr,
+                                            if is_pidan { "喘气" } else { "呼噜" },
+                                            if is_pidan { "Pant" } else { "Purr" },
+                                        ),
+                                        (
+                                            PetAction::Meow,
+                                            if is_pidan { "汪叫" } else { "喵叫" },
+                                            if is_pidan { "Woof" } else { "Meow" },
+                                        ),
                                         (PetAction::Roll, "翻滚", "Roll"),
                                         (PetAction::Fall, "摔倒", "Fall"),
                                     ] {

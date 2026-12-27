@@ -102,6 +102,7 @@ struct ProceduralFrameKey {
     pet_scale_bits: u32,
     shadow_enabled: bool,
     effects_enabled: bool,
+    bubble_zh: bool,
     ripple_hash: u64,
     distant_alpha_bucket: u8,
     draw_self_cursor: bool,
@@ -725,6 +726,11 @@ impl CompanionEngine {
             })
             .collect();
 
+        let bubble_zh = self
+            .config
+            .language
+            .resolve_with_system(petxcursor_platform::detect_system_language_is_zh())
+            .is_zh();
         let key = ProceduralFrameKey {
             coat,
             pose_hash: hash_procedural_pose(&tick_out.pose),
@@ -737,6 +743,7 @@ impl CompanionEngine {
             pet_scale_bits: pet_scale.to_bits(),
             shadow_enabled: self.config.shadow_enabled,
             effects_enabled: self.config.effects_enabled,
+            bubble_zh,
             ripple_hash: hash_ripples(&local_ripples),
             distant_alpha_bucket: (distant_alpha * 50.0).round() as u8,
             draw_self_cursor: should_draw_self_cursor,
@@ -795,6 +802,7 @@ impl CompanionEngine {
             shadow: self.config.shadow_enabled,
             fx: self.config.effects_enabled,
             debug_bones: false,
+            bubble_zh,
             cursor_overlay,
             distant_hotspot: (distant_alpha > 0.02).then_some((cursor_local, distant_alpha)),
             click_ripples: local_ripples,
@@ -1297,7 +1305,7 @@ mod tests {
     use petxcursor_core::cursor_morph::CursorKind;
     use petxcursor_pack::{
         export_pack_template, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-        BUILTIN_TUXEDO_CAT_ID,
+        BUILTIN_PIDAN_ID, BUILTIN_TUXEDO_CAT_ID,
     };
     use petxcursor_platform::{CursorController, StubCursorController, StubOverlay};
 
@@ -1388,11 +1396,12 @@ mod tests {
         assert!(meow_out.presented);
         assert!(meow_out.meow_loud.is_some_and(|l| l >= 0.9));
 
-        // Switch across all 4 built-in procedural coats cleanly.
+        // Switch across all 5 built-in procedural coats cleanly (4 cats + 皮蛋).
         for coat_id in [
             BUILTIN_ORANGE_CAT_ID,
             BUILTIN_TUXEDO_CAT_ID,
             BUILTIN_CALICO_CAT_ID,
+            BUILTIN_PIDAN_ID,
         ] {
             let before_present = engine.frames_presented();
             let selected = engine.select_pack(coat_id, None);

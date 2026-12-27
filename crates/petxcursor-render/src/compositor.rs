@@ -61,6 +61,8 @@ pub struct ProceduralRenderRequest {
     pub shadow: bool,
     pub fx: bool,
     pub debug_bones: bool,
+    /// When `true`, Shiba bark speech bubble uses `"汪!"` instead of `"WOOF!"`.
+    pub bubble_zh: bool,
     /// Optional hotspot cursor overlay in Replace mode.
     pub cursor_overlay: Option<CursorDrawParams>,
     /// Optional distant 3-ring hotspot cue dot `(logical_pos, alpha)` when cat lags cursor.
@@ -249,6 +251,7 @@ impl Compositor {
             shadow: req.shadow,
             fx: req.fx,
             debug_bones: req.debug_bones,
+            bubble_zh: req.bubble_zh,
             view_bounds: Some([0.0, 0.0, lw as f32, lh as f32]),
         };
         let skel_debug = self.rig3d.draw(pixmap, pose, &opts);
@@ -413,6 +416,7 @@ mod tests {
             ProceduralCoat::Orange,
             ProceduralCoat::Tuxedo,
             ProceduralCoat::Calico,
+            ProceduralCoat::Pidan,
         ] {
             let mut pose = eval_clip(ClipId::Meow, 0.45, DEFAULT_PAW_YAW);
             pose.root.yaw = DEFAULT_PAW_YAW;
@@ -427,6 +431,7 @@ mod tests {
                 shadow: true,
                 fx: true,
                 debug_bones: coat == ProceduralCoat::Black,
+                bubble_zh: coat == ProceduralCoat::Pidan,
                 cursor_overlay: None,
                 distant_hotspot: Some((Vec2::new(190.0, 140.0), 0.8)),
                 click_ripples: vec![ClickRipple {

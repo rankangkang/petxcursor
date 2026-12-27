@@ -12,6 +12,7 @@ pub const BUILTIN_BLACK_CAT_ID: &str = "builtin-black-cat";
 pub const BUILTIN_ORANGE_CAT_ID: &str = "builtin-orange-cat";
 pub const BUILTIN_TUXEDO_CAT_ID: &str = "builtin-tuxedo-cat";
 pub const BUILTIN_CALICO_CAT_ID: &str = "builtin-calico-cat";
+pub const BUILTIN_PIDAN_ID: &str = "builtin-pidan";
 
 const FRAME_SIZE: u32 = 128;
 const SHEET_COLS: u32 = 8;
@@ -118,6 +119,7 @@ pub fn builtin_pack_ids() -> &'static [&'static str] {
         BUILTIN_ORANGE_CAT_ID,
         BUILTIN_TUXEDO_CAT_ID,
         BUILTIN_CALICO_CAT_ID,
+        BUILTIN_PIDAN_ID,
     ]
 }
 
@@ -167,6 +169,14 @@ pub fn builtin_manifest(id: &str) -> Option<PackManifest> {
             id: BUILTIN_CALICO_CAT_ID.to_string(),
             name: "Calico Cat".to_string(),
             name_zh: Some("三花猫".to_string()),
+            author: "petxcursor".to_string(),
+            version: "1.0.0".to_string(),
+            license: "MIT".to_string(),
+        },
+        BUILTIN_PIDAN_ID => PackMeta {
+            id: BUILTIN_PIDAN_ID.to_string(),
+            name: "Pidan".to_string(),
+            name_zh: Some("皮蛋".to_string()),
             author: "petxcursor".to_string(),
             version: "1.0.0".to_string(),
             license: "MIT".to_string(),
@@ -438,6 +448,7 @@ fn style_for_id(id: &str) -> Option<CatStyle> {
         BUILTIN_ORANGE_CAT_ID => Some(CatStyle::marmalade_orange()),
         BUILTIN_TUXEDO_CAT_ID => Some(CatStyle::tuxedo()),
         BUILTIN_CALICO_CAT_ID => Some(CatStyle::calico()),
+        BUILTIN_PIDAN_ID => Some(CatStyle::pidan()),
         _ => None,
     }
 }
@@ -449,7 +460,7 @@ mod tests {
 
     #[test]
     fn all_builtin_cats_validate_and_preserve_premul_invariants() {
-        assert_eq!(builtin_pack_ids().len(), 4);
+        assert_eq!(builtin_pack_ids().len(), 5);
         for &id in builtin_pack_ids() {
             let pack = builtin_pack(id).expect("builtin pack builds");
             let issues = validate_manifest(&pack.manifest);

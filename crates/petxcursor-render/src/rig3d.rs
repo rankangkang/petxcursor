@@ -11,10 +11,13 @@ use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
 use tiny_skia::{Color, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::rig3d_fx::{draw_face_decals, draw_fx_layer, draw_skeleton_debug, FxLayer};
+use crate::rig3d_fx::{
+    draw_face_decals, draw_fx_layer, draw_shiba_face_decals, draw_skeleton_debug, FxLayer,
+};
 use crate::skeleton3d::{
-    eval_ear_slice, project_22, solve_skeleton, tail_radius, SkeletonDebug, SolvedSkeleton, Vec3,
-    EAR_HEIGHT, SKULL_RADII, TAIL_SEGMENTS, TWO_PI,
+    ear_height_for_species, eval_ear_slice_for_species, project_22, solve_skeleton_for_species,
+    tail_radius, tail_radius_for_species, SkeletonDebug, SolvedSkeleton, SpeciesAnatomy, Vec3,
+    SKULL_RADII, TAIL_SEGMENTS, TWO_PI,
 };
 
 pub const PART_BODY: u8 = 0;
@@ -47,13 +50,14 @@ pub fn rgba_alpha(c: [u8; 4], alpha: f32) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], a)
 }
 
-/// Built-in procedural 3D cat coat styles.
+/// Built-in procedural 3D pet coat styles (4 cats + black-and-tan Mameshiba 皮蛋).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProceduralCoat {
     Black,
     Orange,
     Tuxedo,
     Calico,
+    Pidan,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,7 +83,17 @@ impl ProceduralCoat {
             "builtin-orange-cat" => Some(Self::Orange),
             "builtin-tuxedo-cat" => Some(Self::Tuxedo),
             "builtin-calico-cat" => Some(Self::Calico),
+            "builtin-pidan" => Some(Self::Pidan),
             _ => None,
+        }
+    }
+
+    /// Returns the species anatomy profile (`Cat` for built-in cats, `Shiba` for `Pidan`).
+    #[inline]
+    pub const fn species(self) -> SpeciesAnatomy {
+        match self {
+            Self::Pidan => SpeciesAnatomy::Shiba,
+            Self::Black | Self::Orange | Self::Tuxedo | Self::Calico => SpeciesAnatomy::Cat,
         }
     }
 
@@ -129,6 +143,17 @@ impl ProceduralCoat {
                 stripe: None,
                 mouth: [0xB5, 0x45, 0x52, 0xFF],
             },
+            Self::Pidan => CoatPalette {
+                fur: [0x16, 0x16, 0x1A, 0xFF],
+                rim: [0x3B, 0x3B, 0x42, 0xFF],
+                eye: [0xFF, 0xFF, 0xFF, 0xFF],
+                lid: [0x3B, 0x3B, 0x42, 0xFF],
+                pupil: Some([0x0D, 0x0C, 0x10, 0xFF]),
+                spin_hi: [255, 255, 255],
+                spin_lo: [82, 82, 92],
+                stripe: None,
+                mouth: [0x24, 0x10, 0x16, 0xFF],
+            },
         }
     }
 }
@@ -150,7 +175,9 @@ pub struct Rig3dOptions {
     pub shadow: bool,
     pub fx: bool,
     pub debug_bones: bool,
-    /// Optional logical canvas bounds `[min_x, min_y, max_x, max_y]` for clamping `"MEOW!"` bubble.
+    /// When `true`, Shiba bark speech bubble uses `"汪!"` instead of `"WOOF!"`.
+    pub bubble_zh: bool,
+    /// Optional logical canvas bounds `[min_x, min_y, max_x, max_y]` for clamping speech bubble.
     pub view_bounds: Option<[f32; 4]>,
 }
 
@@ -167,6 +194,7 @@ impl Default for Rig3dOptions {
             shadow: true,
             fx: true,
             debug_bones: false,
+            bubble_zh: false,
             view_bounds: None,
         }
     }
@@ -178,6 +206,78 @@ struct PartSpan {
     a: usize,
     b: usize,
     rim: u8,
+}
+
+/// Lightweight damped spring state for secondary physics sway on 皮蛋's crimson knitted scarf.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScarfPhysics {
+    initialized: bool,
+    last_x: f64,
+    last_y: f64,
+    last_yaw: f64,
+    last_pitch: f64,
+    last_roll: f64,
+    sway_x: f64,
+    sway_y: f64,
+    vel_x: f64,
+    vel_y: f64,
+    flap: f64,
+}
+
+impl ScarfPhysics {
+    fn step(&mut self, world_x: f64, world_y: f64, pose: &CatPose) {
+        let yaw = pose.root.yaw;
+        let pitch = pose.root.pitch;
+        let roll = pose.root.roll;
+        if !self.initialized || (world_x - self.last_x).hypot(world_y - self.last_y) > 90.0 {
+            self.initialized = true;
+            self.last_x = world_x;
+            self.last_y = world_y;
+            self.last_yaw = yaw;
+            self.last_pitch = pitch;
+            self.last_roll = roll;
+            self.sway_x = 0.0;
+            self.sway_y = 0.0;
+            self.vel_x = 0.0;
+            self.vel_y = 0.0;
+            self.flap = 0.0;
+            return;
+        }
+
+        let dx = world_x - self.last_x;
+        let dy = world_y - self.last_y;
+        let mut dyaw = yaw - self.last_yaw;
+        while dyaw > std::f64::consts::PI {
+            dyaw -= TWO_PI;
+        }
+        while dyaw < -std::f64::consts::PI {
+            dyaw += TWO_PI;
+        }
+        let dpitch = pitch - self.last_pitch;
+        let droll = roll - self.last_roll;
+
+        self.last_x = world_x;
+        self.last_y = world_y;
+        self.last_yaw = yaw;
+        self.last_pitch = pitch;
+        self.last_roll = roll;
+
+        // Impulse opposing linear velocity, hopping, turning, shaking, rolling, and dragging
+        let impulse_x = (-dx * 1.45 - dyaw * 26.0 - droll * 18.0).clamp(-18.0, 18.0);
+        let impulse_y = (-dy * 0.9 - dpitch.abs() * 10.0).clamp(-10.0, 12.0);
+        self.vel_x += impulse_x;
+        self.vel_y += impulse_y;
+
+        // Spring-damper relaxation (tuned for ~60 FPS calls, also pleasant on Inspect scrubbing)
+        let stiffness = 0.20;
+        let damping = 0.78;
+        self.vel_x = (self.vel_x - self.sway_x * stiffness) * damping;
+        self.vel_y = (self.vel_y - self.sway_y * stiffness) * damping;
+        self.sway_x = (self.sway_x + self.vel_x).clamp(-16.0, 16.0);
+        self.sway_y = (self.sway_y + self.vel_y).clamp(-10.0, 12.0);
+        let speed = dx.hypot(dy) + dyaw.abs() * 10.0 + droll.abs() * 8.0;
+        self.flap = (self.flap * 0.86 + speed * 0.25).clamp(0.0, 1.0);
+    }
 }
 
 /// Pre-allocated reusable 3D ellipsoid + SDF + Marching Squares rendering engine.
@@ -239,6 +339,9 @@ pub struct Rig3dRenderer {
 
     // Reusable fur clip mask
     clip_mask: Option<Mask>,
+
+    // Secondary physics spring for 皮蛋's red knitted scarf
+    scarf_phys: ScarfPhysics,
 }
 
 impl Default for Rig3dRenderer {
@@ -301,6 +404,7 @@ impl Rig3dRenderer {
             blur_tmp: Vec::new(),
             ms_edges: Vec::new(),
             clip_mask: None,
+            scarf_phys: ScarfPhysics::default(),
         }
     }
 
@@ -489,12 +593,15 @@ impl Rig3dRenderer {
         };
 
         // Torso & neck
+        let is_shiba = skel.species == SpeciesAnatomy::Shiba;
+        let body_mul = if is_shiba { 1.07 } else { 1.0 };
+        let leg_mul = if is_shiba { 1.09 } else { 1.0 };
         let body_start = self.count;
         let vol_scale = clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13);
-        let r_pelvis = mix_f64(14.8, 19.0, up) * vol_scale;
-        let r_mid = mix_f64(14.4, 19.0, up) * vol_scale;
-        let r_chest = mix_f64(14.6, 16.4, up) * vol_scale;
-        let r_neck = mix_f64(10.6, 12.6, up);
+        let r_pelvis = mix_f64(14.8, 19.0, up) * vol_scale * body_mul;
+        let r_mid = mix_f64(14.4, 19.0, up) * vol_scale * body_mul;
+        let r_chest = mix_f64(14.6, 16.4, up) * vol_scale * body_mul;
+        let r_neck = mix_f64(10.6, 12.6, up) * body_mul;
         let spine_steps = if hi_detail { 10 } else { 5 };
         let neck_steps = if hi_detail { 8 } else { 3 };
 
@@ -536,13 +643,13 @@ impl Rig3dRenderer {
                 7.4
             } else {
                 mix_f64(8.6, 12.0, up)
-            };
+            } * leg_mul;
             let r1 = if leg.front {
                 6.4
             } else {
                 mix_f64(7.2, 9.5, up)
-            };
-            let r2 = 5.1;
+            } * leg_mul;
+            let r2 = 5.1 * leg_mul;
             for j in 0..=leg_steps {
                 let u = j as f64 / leg_steps as f64;
                 let om = 1.0 - u;
@@ -580,7 +687,13 @@ impl Rig3dRenderer {
         // Tail
         let tail_start = self.count;
         for i in 0..=TAIL_SEGMENTS {
-            push_sphere(self, PART_TAIL, skel.tail[i], tail_radius(i as f64), None);
+            push_sphere(
+                self,
+                PART_TAIL,
+                skel.tail[i],
+                tail_radius_for_species(i as f64, skel.species),
+                None,
+            );
             if hi_detail && i < TAIL_SEGMENTS {
                 let p0 = skel.tail[i.saturating_sub(1)];
                 let p1 = skel.tail[i];
@@ -591,7 +704,13 @@ impl Rig3dRenderer {
                     (9.0 * (p1.y + p2.y) - p0.y - p3.y) / 16.0,
                     (9.0 * (p1.z + p2.z) - p0.z - p3.z) / 16.0,
                 );
-                push_sphere(self, PART_TAIL, mid, tail_radius(i as f64 + 0.5), None);
+                push_sphere(
+                    self,
+                    PART_TAIL,
+                    mid,
+                    tail_radius_for_species(i as f64 + 0.5, skel.species),
+                    None,
+                );
             }
         }
         self.spans.push(PartSpan {
@@ -614,6 +733,31 @@ impl Rig3dRenderer {
             SKULL_RADII[1],
             SKULL_RADII[2],
         );
+        if is_shiba {
+            // Protruding rounded Shiba muzzle/snout + fluffy cheek puffs for authentic silhouette
+            self.push_axis_ellipsoid(
+                PART_SKULL,
+                skel.head_pt(0.0, -4.5, 19.0),
+                ha.x,
+                ha.y,
+                ha.z,
+                12.2,
+                9.2,
+                13.8,
+            );
+            for side in [1.0_f64, -1.0] {
+                self.push_axis_ellipsoid(
+                    PART_SKULL,
+                    skel.head_pt(side * 12.6, -5.2, 10.2),
+                    ha.x,
+                    ha.y,
+                    ha.z,
+                    10.6,
+                    9.2,
+                    9.8,
+                );
+            }
+        }
         self.spans.push(PartSpan {
             part: PART_SKULL,
             a: skull_start,
@@ -623,6 +767,7 @@ impl Rig3dRenderer {
 
         // Sculpted 3D Ears (L and R)
         let ear_steps = if hi_detail { 12 } else { 6 };
+        let ear_h = ear_height_for_species(skel.species);
         for (part, side, ep) in [
             (PART_EAR_L, 1.0, &pose.ear_l),
             (PART_EAR_R, -1.0, &pose.ear_r),
@@ -630,8 +775,8 @@ impl Rig3dRenderer {
             let ear_start = self.count;
             for j in 0..ear_steps {
                 let u = j as f64 / (ear_steps - 1) as f64;
-                let d = EAR_HEIGHT * (0.4 * u + 0.6 * u * u);
-                let sl = eval_ear_slice(side, ep, d);
+                let d = ear_h * (0.4 * u + 0.6 * u * u);
+                let sl = eval_ear_slice_for_species(side, ep, d, skel.species);
                 let ca = sl.a.cos();
                 let sa = sl.a.sin();
                 let cb = sl.b.cos();
@@ -2002,6 +2147,580 @@ impl Rig3dRenderer {
         }
     }
 
+    /// 3D surface-projected black-and-tan Mameshiba Urajiro markings for `皮蛋` (`builtin-pidan`):
+    /// smooth teardrop warm cream inner ears (`#E9D6BA`), apricot-tan lower legs (`#D4A97E`)
+    /// transitioning to cream paws (`#EBDBC3`), creamy chest/throat front, thigh flank accent,
+    /// tail inner puff, and classic Shiba Urajiro cheeks + muzzle leaving a crisp black eye mask.
+    fn draw_pidan_markings(
+        &self,
+        pixmap: &mut Pixmap,
+        skel: &SolvedSkeleton,
+        xf: Transform,
+        mask: &Mask,
+    ) {
+        const CREAM: [u8; 4] = [0xEB, 0xDB, 0xC3, 0xFF];
+        const TAN: [u8; 4] = [0xD4, 0xA9, 0x7E, 0xFF];
+        const INNER_EAR: [u8; 4] = [0xE9, 0xD6, 0xBA, 0xFF];
+
+        let mut pb_tan = PathBuilder::new();
+        let mut pb_cream = PathBuilder::new();
+        let mut pb_ear = PathBuilder::new();
+
+        let add_spot = |pb: &mut PathBuilder, pt: Vec3, r: f32, excl: u32, bias: f64| {
+            let pr = project_22(pt);
+            if self.depth_at(pr.x, pr.y, excl) < pr.depth + bias {
+                pb.push_circle(pr.x as f32, pr.y as f32, r);
+            }
+        };
+
+        // 1. Smooth teardrop cream inner ears (only when facing camera)
+        let ha_x = skel.head_axes.x;
+        let ha_z = skel.head_axes.z;
+        let ear_front = ha_z.y * SIN_ELEV + ha_z.z * COS_ELEV;
+        if ear_front > -0.10 {
+            for (ear, side, part_bit) in [
+                (&skel.ear_l, 1.0_f64, 1u32 << PART_EAR_L),
+                (&skel.ear_r, -1.0_f64, 1u32 << PART_EAR_R),
+            ] {
+                let fwd_off = ha_z.scale(3.4);
+                let base_c = ear.base.lerp(ear.tip, 0.08).add(fwd_off);
+                let tip_p = ear.base.lerp(ear.tip, 0.78).add(fwd_off);
+                let excl = part_bit | (1u32 << PART_SKULL);
+                let bc = project_22(base_c);
+                if self.depth_at(bc.x, bc.y, excl) < bc.depth + 8.0 {
+                    let axis = ear.tip.sub(ear.base).norm_or(Vec3::new(0.0, 1.0, 0.0));
+                    let lat = axis.cross(ha_z).norm_or(ha_x.scale(side));
+                    let bl = project_22(base_c.add_scaled(lat, -5.2));
+                    let br = project_22(base_c.add_scaled(lat, 5.2));
+                    let ml = project_22(
+                        ear.base
+                            .lerp(ear.tip, 0.42)
+                            .add(fwd_off)
+                            .add_scaled(lat, -5.0),
+                    );
+                    let mr = project_22(
+                        ear.base
+                            .lerp(ear.tip, 0.42)
+                            .add(fwd_off)
+                            .add_scaled(lat, 5.0),
+                    );
+                    let tp = project_22(tip_p);
+                    pb_ear.move_to(bl.x as f32, bl.y as f32);
+                    pb_ear.quad_to(ml.x as f32, ml.y as f32, tp.x as f32, tp.y as f32);
+                    pb_ear.quad_to(mr.x as f32, mr.y as f32, br.x as f32, br.y as f32);
+                    pb_ear.quad_to(bc.x as f32, (bc.y + 3.0) as f32, bl.x as f32, bl.y as f32);
+                    pb_ear.close();
+                }
+            }
+        }
+
+        // 2. Plush Urajiro throat & front chest band right beneath the red scarf
+        let fwd_body = skel
+            .xf
+            .dir(Vec3::new(0.0, -0.1, 1.0))
+            .norm_or(Vec3::new(0.0, 0.0, 1.0));
+        if fwd_body.y * SIN_ELEV + fwd_body.z * COS_ELEV > -0.25 {
+            let chest_excl = 1u32 << PART_BODY;
+            let chest_f = skel.chest.add_scaled(fwd_body, 11.4);
+            let side_b = skel.xf.dir(Vec3::new(1.0, 0.0, 0.0));
+            add_spot(&mut pb_cream, chest_f, 10.6, chest_excl, 7.5);
+            add_spot(
+                &mut pb_cream,
+                chest_f.add_scaled(side_b, 5.4),
+                6.2,
+                chest_excl,
+                7.5,
+            );
+            add_spot(
+                &mut pb_cream,
+                chest_f.add_scaled(side_b, -5.4),
+                6.2,
+                chest_excl,
+                7.5,
+            );
+        }
+
+        // 3. Soft cream Urajiro underside/outer hind flank accents matching reference sitting photo
+        let side_ax = skel.xf.dir(Vec3::new(1.0, 0.0, 0.0));
+        let belly_mid = skel
+            .pelvis
+            .lerp(skel.chest, 0.45)
+            .add_scaled(skel.back, -9.8);
+        add_spot(&mut pb_cream, belly_mid, 9.5, 1 << PART_BODY, 5.5);
+        for side in [1.0_f64, -1.0] {
+            let thigh_accent = skel
+                .pelvis
+                .add_scaled(side_ax, side * 11.2)
+                .add_scaled(skel.back, -4.2)
+                .add_scaled(fwd_body, 4.2);
+            add_spot(&mut pb_cream, thigh_accent, 6.2, 1 << PART_BODY, 5.5);
+        }
+
+        // 4. Lower front & hind legs: warm tan/apricot transitioning into cream Shiba paws
+        for (li, leg) in skel.legs.iter().enumerate() {
+            let excl = (1u32 << (1 + li)) | (1u32 << PART_BODY);
+            let upper_tan = leg.knee.lerp(leg.paw, 0.24);
+            let mid_tan = leg.knee.lerp(leg.paw, 0.54);
+            let lower_tan = leg.knee.lerp(leg.paw, 0.82);
+            let fp = leg.foot;
+            let tp = leg.foot.lerp(leg.toe, 0.45);
+
+            add_spot(&mut pb_tan, upper_tan, 4.6, excl, 5.0);
+            add_spot(&mut pb_tan, mid_tan, 5.0, excl, 5.0);
+            add_spot(&mut pb_tan, lower_tan, 5.0, excl, 5.0);
+            add_spot(&mut pb_cream, fp, 5.4, excl, 4.5);
+            add_spot(&mut pb_cream, tp, 4.6, excl, 4.5);
+        }
+
+        // 5. Smooth plush cream inner/underside ribbon along the curled fluffy Shiba tail
+        let mut tpb = PathBuilder::new();
+        let mut t_down = false;
+        for &tpt in skel.tail.iter().skip(2) {
+            let off = tpt.add_scaled(fwd_body, -2.0).add_scaled(skel.back, -2.6);
+            let pr = project_22(off);
+            if self.depth_at(pr.x, pr.y, 1 << PART_TAIL) < pr.depth + 4.8 {
+                if !t_down {
+                    tpb.move_to(pr.x as f32, pr.y as f32);
+                    t_down = true;
+                } else {
+                    tpb.line_to(pr.x as f32, pr.y as f32);
+                }
+            } else {
+                t_down = false;
+            }
+        }
+        if let Some(tail_path) = tpb.finish() {
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
+            paint.set_color(rgba(CREAM));
+            let st = Stroke {
+                width: 6.8,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&tail_path, &paint, &st, xf, Some(mask));
+        }
+
+        // 6. Authentic Shiba Urajiro cheeks & muzzle BELOW the glossy black eye mask
+        let head_facing = ha_z.y * SIN_ELEV + ha_z.z * COS_ELEV;
+        let head_excl = (1u32 << PART_SKULL) | (1u32 << PART_BODY);
+        if head_facing > -0.25 {
+            for side in [1.0_f64, -1.0] {
+                // Soft warm apricot-tan cheek rim tucked cleanly beneath the black eye fur
+                add_spot(
+                    &mut pb_tan,
+                    skel.head_pt(side * 15.8, -8.2, 10.6),
+                    8.4,
+                    head_excl,
+                    12.0,
+                );
+                // Fluffy pale cream cheeks wrapping smoothly around lower jaw (staying BELOW eyes!)
+                add_spot(
+                    &mut pb_cream,
+                    skel.head_pt(side * 14.2, -10.4, 12.2),
+                    9.0,
+                    head_excl,
+                    12.5,
+                );
+                add_spot(
+                    &mut pb_cream,
+                    skel.head_pt(side * 8.2, -10.6, 17.8),
+                    8.6,
+                    head_excl,
+                    13.0,
+                );
+            }
+            // Bright cream rounded muzzle/snout & lower chin (black bridge stays cleanly above nose!)
+            add_spot(
+                &mut pb_cream,
+                skel.head_pt(0.0, -7.2, 23.0),
+                10.2,
+                head_excl,
+                14.5,
+            );
+            add_spot(
+                &mut pb_cream,
+                skel.head_pt(0.0, -10.0, 18.6),
+                10.2,
+                head_excl,
+                13.5,
+            );
+            add_spot(
+                &mut pb_cream,
+                skel.head_pt(0.0, -5.6, 28.0),
+                7.8,
+                head_excl,
+                14.5,
+            );
+        }
+
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        if let Some(p) = pb_ear.finish() {
+            paint.set_color(rgba(INNER_EAR));
+            pixmap.fill_path(&p, &paint, FillRule::Winding, xf, Some(mask));
+        }
+        if let Some(p) = pb_tan.finish() {
+            paint.set_color(rgba(TAN));
+            pixmap.fill_path(&p, &paint, FillRule::Winding, xf, Some(mask));
+        }
+        if let Some(p) = pb_cream.finish() {
+            paint.set_color(rgba(CREAM));
+            pixmap.fill_path(&p, &paint, FillRule::Winding, xf, Some(mask));
+        }
+    }
+
+    /// Signature crimson knitted scarf (`#C81E44`) with rib texture (`#9E1334` / `#DF355A`),
+    /// chunky front knot, and two hanging knitted ends driven by `ScarfPhysics`.
+    fn draw_pidan_scarf(
+        &self,
+        pixmap: &mut Pixmap,
+        skel: &SolvedSkeleton,
+        pose: &CatPose,
+        outline: bool,
+        xf: Transform,
+    ) {
+        const SCARF_MAIN: [u8; 4] = [0xC8, 0x1E, 0x44, 0xFF];
+        const SCARF_RIB_DARK: [u8; 4] = [0x9E, 0x13, 0x34, 0xFF];
+        const SCARF_RIB_HI: [u8; 4] = [0xDF, 0x35, 0x5A, 0xFF];
+        const SCARF_EDGE: [u8; 4] = [0x76, 0x0C, 0x24, 0xFF];
+
+        // Sit snugly horizontally around the neck base cleanly BELOW the Shiba's chin & cheeks
+        let upright = clamp_f64((skel.head.y - skel.chest.y) / 14.0, 0.0, 1.0);
+        let mut neck_c = skel
+            .chest
+            .lerp(skel.head, 0.14 * upright + 0.06 * (1.0 - upright));
+        neck_c.y -= 2.8 * upright + 2.0 * (1.0 - upright);
+        if upright > 0.35 {
+            neck_c.y = neck_c.y.min(skel.head.y - 11.6);
+        }
+        let head_to_chest = skel.head.sub(skel.chest).norm_or(Vec3::new(0.0, 1.0, 0.0));
+        let neck_axis = Vec3::new(0.0, 1.0, 0.0)
+            .lerp(head_to_chest, 0.08 * upright)
+            .norm_or(Vec3::new(0.0, 1.0, 0.0));
+        let fwd_raw = skel
+            .head_axes
+            .z
+            .lerp(skel.xf.dir(Vec3::new(0.0, 0.0, 1.0)), 0.50)
+            .norm_or(Vec3::new(0.0, 0.0, 1.0));
+        let front = fwd_raw
+            .add_scaled(neck_axis, -fwd_raw.dot(neck_axis))
+            .norm_or(Vec3::new(0.0, 0.0, 1.0));
+        let side = neck_axis.cross(front).norm_or(Vec3::new(1.0, 0.0, 0.0));
+
+        // Keep rz gentler than rx so the front collar rests horizontally instead of curling up
+        // over the cream cheeks when facing the camera.
+        let rx = 11.2;
+        let rz = 7.8;
+        let segs = 24usize;
+        let view_dir = Vec3::new(0.0, SIN_ELEV, COS_ELEV);
+        let cam_angle = view_dir.dot(side).atan2(view_dir.dot(front));
+        let only_skull = !(1u32 << PART_SKULL);
+
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+
+        // 1. Sample the continuous camera-facing collar arc around `cam_angle`, hiding any
+        // segment genuinely tucked behind the face/skull (e.g. lying down or curled asleep).
+        let half_span = std::f64::consts::PI * 0.48;
+        let mut arc_pb = PathBuilder::new();
+        let mut arc_samples: Vec<(f64, f64, f64, Vec3)> = Vec::with_capacity(segs + 1);
+        let mut pen_down = false;
+        for i in 0..=segs {
+            let t = (i as f64 / segs as f64) * 2.0 - 1.0;
+            let a = cam_angle + t * half_span;
+            let p = neck_c
+                .add_scaled(side, a.sin() * rx)
+                .add_scaled(front, a.cos() * rz);
+            let q = project_22(p);
+            let skull_d = self.depth_at(q.x, q.y, only_skull);
+            let covered_by_face = skull_d > q.depth + (2.4 + 4.0 * upright);
+            if !covered_by_face {
+                if !pen_down {
+                    arc_pb.move_to(q.x as f32, q.y as f32);
+                    pen_down = true;
+                } else {
+                    arc_pb.line_to(q.x as f32, q.y as f32);
+                }
+                arc_samples.push((q.x, q.y, a.cos(), p));
+            } else {
+                pen_down = false;
+            }
+        }
+        if let Some(arc_path) = arc_pb.finish() {
+            if outline {
+                paint.set_color(rgba(STICKER_RGBA));
+                let st_o = Stroke {
+                    width: 10.2,
+                    line_cap: tiny_skia::LineCap::Round,
+                    line_join: tiny_skia::LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&arc_path, &paint, &st_o, xf, None);
+            }
+            paint.set_color(rgba(SCARF_EDGE));
+            let st_e = Stroke {
+                width: 8.4,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&arc_path, &paint, &st_e, xf, None);
+
+            paint.set_color(rgba(SCARF_MAIN));
+            let st_m = Stroke {
+                width: 6.4,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&arc_path, &paint, &st_m, xf, None);
+        }
+
+        // Crisp subtle vertical knitted rib ticks along the continuous collar band
+        if arc_samples.len() >= 3 {
+            for idx in (1..arc_samples.len() - 1).step_by(2) {
+                let (cx, cy, _, wp) = arc_samples[idx];
+                let (px, py, _, _) = arc_samples[idx - 1];
+                let (nx, ny, _, _) = arc_samples[idx + 1];
+                let tx = nx - px;
+                let ty = ny - py;
+                let tlen = tx.hypot(ty).max(1e-5);
+                if tlen > 10.0 {
+                    continue;
+                }
+                let ox = (-ty / tlen) * 2.6;
+                let oy = (tx / tlen) * 2.6;
+                let mut tpb = PathBuilder::new();
+                tpb.move_to((cx - ox) as f32, (cy - oy) as f32);
+                tpb.line_to((cx + ox) as f32, (cy + oy) as f32);
+                if let Some(tpath) = tpb.finish() {
+                    let col = if (idx / 2) % 2 == 0 {
+                        SCARF_RIB_DARK
+                    } else {
+                        SCARF_RIB_HI
+                    };
+                    paint.set_color(rgba_alpha(col, 0.85));
+                    let st_t = Stroke {
+                        width: 1.2,
+                        line_cap: tiny_skia::LineCap::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&tpath, &paint, &st_t, xf, None);
+                }
+                let _ = wp;
+            }
+        }
+
+        // 2. Chunky front cross-knot + two hanging ribbed ends with secondary physics sway
+        let front_vis = front.y * SIN_ELEV + front.z * COS_ELEV;
+        if front_vis <= -0.38 {
+            return;
+        }
+
+        let knot_w = neck_c
+            .add_scaled(front, rz + 1.0)
+            .add_scaled(side, 0.9)
+            .add_scaled(neck_axis, -3.2);
+        let knot_p = project_22(knot_w);
+        if self.depth_at(knot_p.x, knot_p.y, only_skull) > knot_p.depth + (2.0 + 4.0 * upright) {
+            return;
+        }
+        if self.depth_at(knot_p.x, knot_p.y, (1 << PART_BODY) | (1 << PART_SKULL))
+            > knot_p.depth + 14.0
+        {
+            return;
+        }
+
+        let idle_flutter = (pose.tail.phase * 1.1).sin() * 1.1 + pose.fx.purr * 1.6;
+        let sway_x =
+            (self.scarf_phys.sway_x + idle_flutter + pose.root.roll * 5.0).clamp(-15.0, 15.0);
+        let sway_y = (self.scarf_phys.sway_y + self.scarf_phys.flap * -2.2).clamp(-8.0, 9.0);
+
+        let mut draw_ribbed_end = |pixmap: &mut Pixmap,
+                                   origin: (f64, f64),
+                                   dir_x: f64,
+                                   length: f64,
+                                   width: f64,
+                                   sway_mul: f64,
+                                   bend_phase: f64| {
+            let tip_x = origin.0 + dir_x * length * 0.34 + sway_x * sway_mul;
+            let tip_y = origin.1 + length + sway_y * 0.55;
+            let mid_x = origin.0
+                + dir_x * length * 0.14
+                + sway_x * sway_mul * 0.42
+                + (bend_phase.sin() * 0.9);
+            let mid_y = origin.1 + length * 0.52 + sway_y * 0.25;
+
+            let dx = tip_x - origin.0;
+            let dy = tip_y - origin.1;
+            let dlen = dx.hypot(dy).max(1e-5);
+            let nx = -dy / dlen;
+            let ny = dx / dlen;
+            let hw = width * 0.5;
+
+            let mut pb = PathBuilder::new();
+            pb.move_to(
+                (origin.0 + nx * hw * 0.85) as f32,
+                (origin.1 + ny * hw * 0.85) as f32,
+            );
+            pb.quad_to(
+                (mid_x + nx * hw) as f32,
+                (mid_y + ny * hw) as f32,
+                (tip_x + nx * hw * 1.04) as f32,
+                (tip_y + ny * hw * 1.04) as f32,
+            );
+            pb.quad_to(
+                (tip_x + dx / dlen * 2.6) as f32,
+                (tip_y + dy / dlen * 2.6) as f32,
+                (tip_x - nx * hw * 1.04) as f32,
+                (tip_y - ny * hw * 1.04) as f32,
+            );
+            pb.quad_to(
+                (mid_x - nx * hw) as f32,
+                (mid_y - ny * hw) as f32,
+                (origin.0 - nx * hw * 0.85) as f32,
+                (origin.1 - ny * hw * 0.85) as f32,
+            );
+            pb.close();
+
+            if let Some(path) = pb.finish() {
+                if outline {
+                    paint.set_color(rgba(STICKER_RGBA));
+                    let st_o = Stroke {
+                        width: 4.0,
+                        line_join: tiny_skia::LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&path, &paint, &st_o, xf, None);
+                }
+                paint.set_color(rgba(SCARF_EDGE));
+                let st_e = Stroke {
+                    width: 1.5,
+                    line_join: tiny_skia::LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &st_e, xf, None);
+
+                paint.set_color(rgba(SCARF_MAIN));
+                pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+            }
+
+            // Longitudinal knitted rib grooves & soft center highlights
+            for (rf, col, w) in [
+                (-0.56_f64, SCARF_RIB_DARK, 1.15_f32),
+                (-0.18, SCARF_RIB_HI, 1.05),
+                (0.20, SCARF_RIB_DARK, 1.15),
+                (0.56, SCARF_RIB_HI, 1.00),
+            ] {
+                let off = hw * rf;
+                let mut rpb = PathBuilder::new();
+                rpb.move_to(
+                    (origin.0 + nx * off * 0.85) as f32,
+                    (origin.1 + ny * off * 0.85) as f32,
+                );
+                rpb.quad_to(
+                    (mid_x + nx * off) as f32,
+                    (mid_y + ny * off) as f32,
+                    (tip_x + nx * off) as f32,
+                    (tip_y + ny * off) as f32,
+                );
+                if let Some(rpath) = rpb.finish() {
+                    paint.set_color(rgba(col));
+                    let st = Stroke {
+                        width: w,
+                        line_cap: tiny_skia::LineCap::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&rpath, &paint, &st, xf, None);
+                }
+            }
+        };
+
+        let kx = knot_p.x;
+        let ky = knot_p.y;
+        // Shorter peeking tail end behind/beside knot
+        draw_ribbed_end(
+            pixmap,
+            (kx + 2.6, ky + 1.8),
+            0.52,
+            13.0,
+            8.8,
+            0.78,
+            pose.tail.phase * 1.4 + 0.8,
+        );
+        // Longer hero knitted scarf flap draping down the front chest (matching sitting photo!)
+        draw_ribbed_end(
+            pixmap,
+            (kx - 1.2, ky + 2.2),
+            -0.30,
+            16.5,
+            9.8,
+            1.15,
+            pose.tail.phase * 1.2,
+        );
+
+        // Chunky knitted front knot resting snugly over the roots of both ends
+        let mut kpb = PathBuilder::new();
+        if let Some(rect) =
+            tiny_skia::Rect::from_xywh((kx - 7.6) as f32, (ky - 4.4) as f32, 15.2, 9.2)
+        {
+            let rx_k = 4.2_f32;
+            let x0 = rect.x();
+            let y0 = rect.y();
+            let x1 = rect.right();
+            let y1 = rect.bottom();
+            kpb.move_to(x0 + rx_k, y0);
+            kpb.line_to(x1 - rx_k, y0);
+            kpb.quad_to(x1, y0, x1, y0 + rx_k);
+            kpb.line_to(x1, y1 - rx_k);
+            kpb.quad_to(x1, y1, x1 - rx_k, y1);
+            kpb.line_to(x0 + rx_k, y1);
+            kpb.quad_to(x0, y1, x0, y1 - rx_k);
+            kpb.line_to(x0, y0 + rx_k);
+            kpb.quad_to(x0, y0, x0 + rx_k, y0);
+            kpb.close();
+        }
+        if let Some(kpath) = kpb.finish() {
+            paint.set_color(rgba(SCARF_EDGE));
+            let st_e = Stroke {
+                width: 1.6,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&kpath, &paint, &st_e, xf, None);
+            paint.set_color(rgba(SCARF_MAIN));
+            pixmap.fill_path(&kpath, &paint, FillRule::Winding, xf, None);
+
+            // Diagonal knit cross grooves on the chunky knot
+            for (dx0, dy0, dx1, dy1, col) in [
+                (-4.6_f32, -2.3_f32, 2.4_f32, 2.8_f32, SCARF_RIB_DARK),
+                (-1.1, -3.2, 5.0, 1.7, SCARF_RIB_HI),
+                (-5.2, 0.8, -0.5, 3.4, SCARF_RIB_HI),
+            ] {
+                let mut gpb = PathBuilder::new();
+                gpb.move_to(kx as f32 + dx0, ky as f32 + dy0);
+                gpb.line_to(kx as f32 + dx1, ky as f32 + dy1);
+                if let Some(gpath) = gpb.finish() {
+                    paint.set_color(rgba(col));
+                    let st = Stroke {
+                        width: 1.35,
+                        line_cap: tiny_skia::LineCap::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&gpath, &paint, &st, xf, None);
+                }
+            }
+        }
+    }
+
     fn ensure_clip_mask(&mut self, w: u32, h: u32) -> Option<&mut Mask> {
         let needs_new = match &self.clip_mask {
             Some(m) => m.width() != w || m.height() != h,
@@ -2032,8 +2751,17 @@ impl Rig3dRenderer {
         let hi_detail = eff_scale > 3.0;
         let dir_step = if hi_detail { 1 } else { 2 };
 
-        let skel = solve_skeleton(pose);
+        let species = opts.coat.species();
+        let skel = solve_skeleton_for_species(pose, species);
         let debug = skel.to_debug();
+
+        if opts.coat == ProceduralCoat::Pidan {
+            self.scarf_phys.step(
+                opts.x as f64 + pose.root.x,
+                opts.y as f64 + pose.root.z,
+                pose,
+            );
+        }
 
         // Physical transform: rig-space -> physical pixmap pixels
         let xf = Transform::from_translate(opts.x * dpi, opts.y * dpi)
@@ -2047,7 +2775,7 @@ impl Rig3dRenderer {
 
         // Back FX layer (back orbiting stars, purr arcs, rear paw impact)
         if opts.fx {
-            draw_fx_layer(pixmap, pose, &skel, FxLayer::Back, xf, None);
+            draw_fx_layer(pixmap, pose, &skel, FxLayer::Back, xf, None, None);
         }
 
         // Upgrade ellipsoid assembly for high-DPI LOD
@@ -2102,10 +2830,13 @@ impl Rig3dRenderer {
             pixmap.fill_path(path, &paint, FillRule::Winding, xf, None);
         }
 
-        // Clipped 3D surface coat patterns (Orange tabby stripes / Tuxedo bib / Calico patches)
+        // Clipped 3D surface coat patterns (Orange tabby stripes / Tuxedo bib / Calico patches / Pidan Urajiro)
         if let Some(path) = &fur_path {
             let needs_pattern = palette.stripe.is_some()
-                || matches!(opts.coat, ProceduralCoat::Tuxedo | ProceduralCoat::Calico);
+                || matches!(
+                    opts.coat,
+                    ProceduralCoat::Tuxedo | ProceduralCoat::Calico | ProceduralCoat::Pidan
+                );
             if needs_pattern {
                 let pw = pixmap.width();
                 let ph = pixmap.height();
@@ -2129,30 +2860,48 @@ impl Rig3dRenderer {
                         self.draw_tuxedo_markings(pixmap, &skel, xf, mask);
                     } else if opts.coat == ProceduralCoat::Calico {
                         self.draw_calico_patches(pixmap, &skel, xf, mask);
+                    } else if opts.coat == ProceduralCoat::Pidan {
+                        self.draw_pidan_markings(pixmap, &skel, xf, mask);
                     }
                 }
                 self.clip_mask = mask_opt;
             }
         }
 
-        // 3D skull facial decals (eyes, pupils, happy arcs, dizzy spirals, open mouth, loading spinner)
-        draw_face_decals(
-            pixmap,
-            &skel,
-            pose,
-            &palette,
-            eff_scale,
-            hi_detail,
-            xf,
-            |x, y, excl| self.depth_at(x, y, excl),
-        );
-
-        // Depth-tested tapered internal depth creases
-        if opts.rim {
-            self.draw_internal_creases(pixmap, eff_scale, &skel, palette.rim, xf);
+        // 3D skull facial decals (cats stay pixel-identical; Pidan adds creases/scarf beneath face)
+        if opts.coat == ProceduralCoat::Pidan {
+            if opts.rim {
+                self.draw_internal_creases(pixmap, eff_scale, &skel, palette.rim, xf);
+            }
+            self.draw_pidan_scarf(pixmap, &skel, pose, opts.outline, xf);
+            draw_shiba_face_decals(
+                pixmap,
+                &skel,
+                pose,
+                &palette,
+                eff_scale,
+                hi_detail,
+                xf,
+                |x, y, excl| self.depth_at(x, y, excl),
+            );
+        } else {
+            draw_face_decals(
+                pixmap,
+                &skel,
+                pose,
+                &palette,
+                eff_scale,
+                hi_detail,
+                xf,
+                |x, y, excl| self.depth_at(x, y, excl),
+            );
+            // Depth-tested tapered internal depth creases
+            if opts.rim {
+                self.draw_internal_creases(pixmap, eff_scale, &skel, palette.rim, xf);
+            }
         }
 
-        // Front FX layer (front orbiting stars, Zzz, amber hearts, front paw impact, boiling MEOW! bubble)
+        // Front FX layer (front orbiting stars, Zzz, amber hearts, front paw impact, boiling speech bubble)
         if opts.fx {
             let rig_view = opts.view_bounds.map(|[vx0, vy0, vx1, vy1]| {
                 [
@@ -2162,7 +2911,26 @@ impl Rig3dRenderer {
                     ((vy1 - opts.y) / opts.scale) as f64,
                 ]
             });
-            draw_fx_layer(pixmap, pose, &skel, FxLayer::Front, xf, rig_view);
+            let bubble_word = if opts.coat == ProceduralCoat::Pidan {
+                let loud = pose.fx.loud > 0.5;
+                Some(match (opts.bubble_zh, loud) {
+                    (true, true) => "汪!",
+                    (true, false) => "汪",
+                    (false, true) => "WOOF!",
+                    (false, false) => "WOOF",
+                })
+            } else {
+                None
+            };
+            draw_fx_layer(
+                pixmap,
+                pose,
+                &skel,
+                FxLayer::Front,
+                xf,
+                rig_view,
+                bubble_word,
+            );
         }
 
         // Optional color-coded skeleton debug (`Show bones`)

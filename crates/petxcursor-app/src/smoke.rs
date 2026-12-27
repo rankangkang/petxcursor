@@ -6,7 +6,7 @@ use petxcursor_core::state_machine::{
 use petxcursor_core::{Direction8, InputSnapshot, MouseButtons, Vec2};
 use petxcursor_pack::{
     builtin_pack, validate_manifest, LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
-    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_PIDAN_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{
     CursorController, InputSampler, PlatformOverlay, ScreenInfo, StubCursorController,
@@ -79,8 +79,10 @@ pub fn run_smoke_check(output_dir: &Path) -> Result<SmokeReport, String> {
         .ok_or_else(|| "missing built-in tuxedo cat pack".to_string())?;
     let calico_cat = builtin_pack(BUILTIN_CALICO_CAT_ID)
         .ok_or_else(|| "missing built-in calico cat pack".to_string())?;
+    let pidan =
+        builtin_pack(BUILTIN_PIDAN_ID).ok_or_else(|| "missing built-in pidan pack".to_string())?;
 
-    let all_cats = [&black_cat, &orange_cat, &tuxedo_cat, &calico_cat];
+    let all_cats = [&black_cat, &orange_cat, &tuxedo_cat, &calico_cat, &pidan];
     for pack in all_cats {
         let issues = validate_manifest(&pack.manifest);
         if !issues.is_empty() {
