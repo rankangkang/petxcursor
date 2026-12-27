@@ -270,6 +270,8 @@ where
             return;
         }
 
+        let tick_start = std::time::Instant::now();
+
         let control = {
             let Ok(mut f) = cb_clone.try_borrow_mut() else {
                 return;
@@ -284,8 +286,12 @@ where
             return;
         }
 
-        let delay_secs = (control.next_interval_ms.clamp(4, 1000) as f64) / 1000.0;
-        let next_fire = NSDate::dateWithTimeIntervalSinceNow(delay_secs);
+        let target =
+            std::time::Duration::from_millis(control.next_interval_ms.clamp(4, 1000) as u64);
+        let remaining = target
+            .saturating_sub(tick_start.elapsed())
+            .max(std::time::Duration::from_millis(1));
+        let next_fire = NSDate::dateWithTimeIntervalSinceNow(remaining.as_secs_f64());
         timer.setFireDate(&next_fire);
     });
 

@@ -262,6 +262,26 @@ impl MonitorLayout {
             .unwrap_or_default()
     }
 
+    /// Returns the union logical rectangle `(min, max)` enclosing all connected monitors.
+    pub fn virtual_desktop_bounds(&self) -> (Vec2, Vec2) {
+        let mut iter = self.monitors.iter();
+        let Some(first) = iter.next() else {
+            let def = ScreenInfo::default();
+            return (def.origin, def.origin + def.size);
+        };
+        let mut min_x = first.logical_origin.x;
+        let mut min_y = first.logical_origin.y;
+        let mut max_x = first.logical_origin.x + first.logical_size.x;
+        let mut max_y = first.logical_origin.y + first.logical_size.y;
+        for m in iter {
+            min_x = min_x.min(m.logical_origin.x);
+            min_y = min_y.min(m.logical_origin.y);
+            max_x = max_x.max(m.logical_origin.x + m.logical_size.x);
+            max_y = max_y.max(m.logical_origin.y + m.logical_size.y);
+        }
+        (Vec2::new(min_x, min_y), Vec2::new(max_x, max_y))
+    }
+
     fn monitor_at_phys(&self, px: i32, py: i32) -> Option<MappedMonitor> {
         self.monitors
             .iter()
@@ -426,5 +446,8 @@ mod tests {
         assert_eq!(left_screen.origin, Vec2::new(-1280.0, 0.0));
         assert_eq!(left_screen.size, Vec2::new(1280.0, 720.0));
         assert_eq!(left_screen.dpi_scale, 2.0);
+        let (vmin, vmax) = layout.virtual_desktop_bounds();
+        assert_eq!(vmin, Vec2::new(-1280.0, 0.0));
+        assert_eq!(vmax, Vec2::new(1920.0, 1080.0));
     }
 }

@@ -1,5 +1,9 @@
+use crate::companion::CompanionEngine;
+use petxcursor_core::config::AppConfig;
+use petxcursor_core::controller::CatController;
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
 use petxcursor_core::motion::{MotionConfig, MotionTracker};
+use petxcursor_core::pose::wrap_angle_f64;
 use petxcursor_core::state_machine::{
     OverlayEffect, PetAction, PetStateMachine, StateMachineConfig,
 };
@@ -19,6 +23,17 @@ use tiny_skia::{
     Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
 };
 
+/// Measured invariants from the procedural 3D `CompanionEngine` + `CatController` pass.
+#[derive(Debug, Clone)]
+pub struct ProceduralSmokeMetrics {
+    pub gait_switches: usize,
+    pub max_yaw_step_rad: f64,
+    pub min_abs_yaw_rad: f64,
+    pub drag_400px_max_y_err_px: f32,
+    pub neg_monitor_target: Vec2,
+    pub neg_monitor_overlay_center: Vec2,
+}
+
 /// Summary produced by `--smoke-check`.
 #[derive(Debug, Clone)]
 pub struct SmokeReport {
@@ -27,6 +42,7 @@ pub struct SmokeReport {
     pub overlay_frames_presented: usize,
     pub states_observed: Vec<PetAction>,
     pub compositor_reallocations: usize,
+    pub procedural_ux: ProceduralSmokeMetrics,
     pub showcase_png: PathBuf,
     pub black_cat_strip_png: PathBuf,
     pub orange_cat_strip_png: PathBuf,
@@ -96,6 +112,9 @@ pub fn run_smoke_check(output_dir: &Path) -> Result<SmokeReport, String> {
     let (simulation_steps, overlay_frames_presented, states_observed, compositor_reallocations) =
         run_simulation_verification(&black_cat)?;
 
+    // 1b. Run procedural 3D engine UX verification (yaw continuity, 400px left-drag, negative bounds).
+    let procedural_ux = run_procedural_ux_verification()?;
+
     // 2. Render transparent-background composite strips for both primary default cats.
     let black_cat_strip_png = output_dir.join("black-cat-frames.png");
     let orange_cat_strip_png = output_dir.join("orange-cat-frames.png");
@@ -130,10 +149,138 @@ pub fn run_smoke_check(output_dir: &Path) -> Result<SmokeReport, String> {
         overlay_frames_presented,
         states_observed,
         compositor_reallocations,
+        procedural_ux,
         showcase_png,
         black_cat_strip_png,
         orange_cat_strip_png,
         morph_strip_png,
+    })
+}
+
+fn run_procedural_ux_verification() -> Result<ProceduralSmokeMetrics, String> {
+    // (a) Eastward (yaw != 0) gait transitions: Idle -> Walk -> Run -> Walk -> Idle.
+    let mut ctrl = CatController::new(Vec2::new(400.0, 400.0), 1.0);
+    let mut t = 0.0;
+    let mut x = 400.0;
+    let mut last_out = ctrl.update(0.016, Some(t));
+    for _ in 0..30 {
+        t += 16.0;
+        x += 5.0;
+        ctrl.pointer_move(x, 400.0, Some(t));
+        last_out = ctrl.update(0.016, Some(t));
+    }
+    let mut prev_yaw = last_out.pose.root.yaw;
+    let mut prev_state = last_out.state;
+    let mut gait_switches = 0usize;
+    let mut max_yaw_step_rad = 0.0_f64;
+    let mut min_abs_yaw_rad = f64::INFINITY;
+    for (frames, dx) in [(25, 0.0), (20, 3.0), (30, 11.0), (20, 3.0), (25, 0.0)] {
+        for _ in 0..frames {
+            t += 16.0;
+            x += dx;
+            ctrl.pointer_move(x, 400.0, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            let step = wrap_angle_f64(out.pose.root.yaw - prev_yaw).abs();
+            max_yaw_step_rad = max_yaw_step_rad.max(step);
+            min_abs_yaw_rad = min_abs_yaw_rad.min(out.pose.root.yaw.abs());
+            if out.state != prev_state {
+                gait_switches += 1;
+                prev_state = out.state;
+            }
+            prev_yaw = out.pose.root.yaw;
+        }
+    }
+    if max_yaw_step_rad >= 0.35 || min_abs_yaw_rad <= 0.8 {
+        return Err(format!(
+            "procedural yaw discontinuity detected: max_step={max_yaw_step_rad:.3} rad, min_abs_yaw={min_abs_yaw_rad:.3} rad"
+        ));
+    }
+
+    // (b) 400px vertical left-button drag selection through full CompanionEngine.
+    let mut overlay = StubOverlay::new();
+    let mut cursor_ctrl = StubCursorController::new(true);
+    let screen = ScreenInfo::default();
+    let mut engine = CompanionEngine::new(AppConfig::default(), None, Vec2::new(500.0, 200.0));
+    let mut drag_400px_max_y_err_px = 0.0_f32;
+    for step in 0..=40 {
+        let cy = 200.0 + (step as f32) * 10.0;
+        let out = engine
+            .tick(
+                InputSnapshot {
+                    cursor_pos: Vec2::new(500.0, cy),
+                    buttons: MouseButtons {
+                        left: true,
+                        ..Default::default()
+                    },
+                    just_pressed: MouseButtons {
+                        left: step == 0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .map_err(|e| e.to_string())?;
+        if out.grab_started || out.action == PetAction::Stretch {
+            return Err("global left-drag unexpectedly triggered grab/stretch".to_string());
+        }
+        let pet_y = engine.last_root_screen_pos().y;
+        drag_400px_max_y_err_px = drag_400px_max_y_err_px.max((pet_y - cy).abs());
+    }
+    if drag_400px_max_y_err_px >= 60.0 {
+        return Err(format!(
+            "left-drag diverged from cursor: max_y_err={drag_400px_max_y_err_px:.1}px"
+        ));
+    }
+
+    // (c) Multi-monitor tracking into negative coordinates (-640, -300).
+    let neg_target = Vec2::new(-640.0, -300.0);
+    let neg_screen = ScreenInfo {
+        origin: Vec2::new(-1920.0, -1080.0),
+        size: Vec2::new(1920.0, 1080.0),
+        dpi_scale: 2.0,
+        is_primary: false,
+    };
+    engine.set_desktop_bounds(Vec2::new(-1920.0, -1080.0), Vec2::new(1920.0, 1080.0));
+    for i in 1..=90 {
+        let frac = i as f32 / 90.0;
+        let cur = Vec2::new(
+            500.0 + (neg_target.x - 500.0) * frac,
+            600.0 + (neg_target.y - 600.0) * frac,
+        );
+        let _ = engine
+            .tick(
+                InputSnapshot {
+                    cursor_pos: cur,
+                    ..Default::default()
+                },
+                neg_screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    let neg_center = engine.last_root_screen_pos();
+    if (neg_center.x - neg_target.x).abs() >= 60.0 || (neg_center.y - neg_target.y).abs() >= 60.0 {
+        return Err(format!(
+            "negative multi-monitor tracking failed: pet=({:.1}, {:.1}), target=({:.1}, {:.1})",
+            neg_center.x, neg_center.y, neg_target.x, neg_target.y
+        ));
+    }
+
+    Ok(ProceduralSmokeMetrics {
+        gait_switches,
+        max_yaw_step_rad,
+        min_abs_yaw_rad,
+        drag_400px_max_y_err_px,
+        neg_monitor_target: neg_target,
+        neg_monitor_overlay_center: neg_center,
     })
 }
 

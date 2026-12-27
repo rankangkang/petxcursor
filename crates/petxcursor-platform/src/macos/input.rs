@@ -197,6 +197,37 @@ impl InputSampler for MacInputSampler {
         fallback
     }
 
+    fn virtual_desktop_bounds(&self) -> (Vec2, Vec2) {
+        let screens = NSScreen::screens(self.mtm);
+        if screens.is_empty() {
+            let def = ScreenInfo::default();
+            return (def.origin, def.origin + def.size);
+        }
+        let primary_height = screens.objectAtIndex(0).frame().size.height;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for idx in 0..screens.count() {
+            let screen = screens.objectAtIndex(idx);
+            let frame = screen.frame();
+            let info = cocoa_screen_to_info(
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+                screen.backingScaleFactor() as f32,
+                idx == 0,
+                primary_height,
+            );
+            min_x = min_x.min(info.origin.x);
+            min_y = min_y.min(info.origin.y);
+            max_x = max_x.max(info.origin.x + info.size.x);
+            max_y = max_y.max(info.origin.y + info.size.y);
+        }
+        (Vec2::new(min_x, min_y), Vec2::new(max_x, max_y))
+    }
+
     fn is_point_on_screen(&self, pos: Vec2) -> bool {
         let screens = NSScreen::screens(self.mtm);
         if screens.is_empty() {

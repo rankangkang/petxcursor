@@ -695,8 +695,12 @@ pub struct ControllerTickOutput {
 pub struct CatController {
     scale: f64,
     reduced_motion: bool,
-    bounds_w: f64,
-    bounds_h: f64,
+    bounds_min_x: f64,
+    bounds_min_y: f64,
+    bounds_max_x: f64,
+    bounds_max_y: f64,
+    follow_distance_mult: f64,
+    follow_speed_mult: f64,
     timing: ControllerTiming,
 
     // Cursor history
@@ -801,12 +805,19 @@ impl CatController {
         let wz = cy / (sc * SIN_ELEV);
         let pos_x = wx - facts.reach * yaw.sin();
         let pos_z = wz - facts.reach * yaw.cos();
+        let initial_pose = eval_clip(ClipId::Idle, 0.0, yaw);
+        let mut blender = PoseBlender::new();
+        blender.seed(&initial_pose);
 
         Self {
             scale: sc,
             reduced_motion: false,
-            bounds_w: f64::INFINITY,
-            bounds_h: f64::INFINITY,
+            bounds_min_x: f64::NEG_INFINITY,
+            bounds_min_y: f64::NEG_INFINITY,
+            bounds_max_x: f64::INFINITY,
+            bounds_max_y: f64::INFINITY,
+            follow_distance_mult: 1.0,
+            follow_speed_mult: 1.0,
             timing: ControllerTiming::default(),
             cur_x: cx,
             cur_y: cy,
@@ -877,7 +888,7 @@ impl CatController {
             meow: None,
             grab: None,
             roll: ScrollRollState::default(),
-            blender: PoseBlender::new(),
+            blender,
             fx_phase: 0.0,
             dizzy_phase: 0.0,
             body_spring: BodySpring::default(),
@@ -888,12 +899,27 @@ impl CatController {
             pending_grab_started: false,
             pending_grab_dropped: false,
             ripples: Vec::new(),
-            last_pose: eval_clip(ClipId::Idle, 0.0, yaw),
+            last_pose: initial_pose,
         }
     }
 
     pub fn set_timing(&mut self, timing: ControllerTiming) {
         self.timing = timing;
+    }
+
+    /// Configures user follow distance (`0.3..=3.0`) and follow speed (`0.25..=3.0`) multipliers.
+    pub fn set_follow_tuning(&mut self, distance_mult: f64, speed_mult: f64) {
+        if distance_mult.is_finite() {
+            self.follow_distance_mult = clamp_f64(distance_mult, 0.3, 3.0);
+        }
+        if speed_mult.is_finite() {
+            self.follow_speed_mult = clamp_f64(speed_mult, 0.25, 3.0);
+        }
+    }
+
+    #[inline]
+    fn effective_reach(&self) -> f64 {
+        (clip_facts().reach * self.follow_distance_mult).max(8.0)
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
@@ -911,10 +937,45 @@ impl CatController {
     }
 
     pub fn set_bounds(&mut self, width: f64, height: f64) {
-        self.bounds_w = if width > 0.0 { width } else { f64::INFINITY };
-        self.bounds_h = if height > 0.0 { height } else { f64::INFINITY };
-        let nx = clamp_f64(self.cur_x, 0.0, self.bounds_w);
-        let ny = clamp_f64(self.cur_y, 0.0, self.bounds_h);
+        let max_x = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            f64::INFINITY
+        };
+        let max_y = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            f64::INFINITY
+        };
+        self.set_bounds_rect(0.0, 0.0, max_x, max_y);
+    }
+
+    /// Sets the logical virtual-desktop bounding rectangle `(min_x, min_y, max_x, max_y)`,
+    /// supporting negative coordinates on displays left of or above the primary monitor.
+    pub fn set_bounds_rect(&mut self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) {
+        if min_x.is_finite() && max_x.is_finite() && max_x > min_x {
+            self.bounds_min_x = min_x;
+            self.bounds_max_x = max_x;
+        } else if min_x.is_finite() && max_x == f64::INFINITY {
+            self.bounds_min_x = min_x;
+            self.bounds_max_x = f64::INFINITY;
+        } else {
+            self.bounds_min_x = f64::NEG_INFINITY;
+            self.bounds_max_x = f64::INFINITY;
+        }
+        if min_y.is_finite() && max_y.is_finite() && max_y > min_y {
+            self.bounds_min_y = min_y;
+            self.bounds_max_y = max_y;
+        } else if min_y.is_finite() && max_y == f64::INFINITY {
+            self.bounds_min_y = min_y;
+            self.bounds_max_y = f64::INFINITY;
+        } else {
+            self.bounds_min_y = f64::NEG_INFINITY;
+            self.bounds_max_y = f64::INFINITY;
+        }
+
+        let nx = clamp_f64(self.cur_x, self.bounds_min_x, self.bounds_max_x);
+        let ny = clamp_f64(self.cur_y, self.bounds_min_y, self.bounds_max_y);
         if (nx - self.cur_x).abs() > 1e-6 || (ny - self.cur_y).abs() > 1e-6 {
             self.cur_x = nx;
             self.cur_y = ny;
@@ -1000,12 +1061,12 @@ impl CatController {
     }
 
     fn begin_blend(&mut self, dur: f64) {
-        self.blender.begin(&self.last_pose, dur, false);
+        self.blender.schedule(dur);
     }
 
     fn switch_clip(&mut self, clip: ClipId, blend_dur: f64, start_t: f64) {
         if Self::is_spin_or_purr(self.clip_state.clip) || self.clip_state.clip == ClipId::LieDown {
-            let extra_yaw = self.last_pose.root.yaw - self.yaw;
+            let extra_yaw = self.blender.absorb_root_yaw();
             if extra_yaw.is_finite() {
                 self.yaw = wrap_angle_f64(self.yaw + extra_yaw);
                 self.target_yaw = wrap_angle_f64(self.target_yaw + extra_yaw);
@@ -1015,17 +1076,18 @@ impl CatController {
         self.clip_state.clip = clip;
         self.clip_state.t = start_t;
         self.clip_state.full = false;
-        self.blender.begin(&self.last_pose, blend_dur, true);
+        self.blender.schedule(blend_dur);
     }
 
     fn start_dash(&mut self) {
-        let reach = clip_facts().reach;
+        let reach = self.effective_reach();
+        let dash_dur = (0.3 / self.follow_speed_mult).clamp(0.1, 1.2);
         let dist = (self.px_to_wx(self.cur_x) - self.pos_x)
             .hypot(self.py_to_wz(self.cur_y) - self.pos_z)
             - reach;
         self.dash = Some(DashState {
             v: 0.0,
-            max: clamp_f64(dist / 0.3, 500.0, 9000.0),
+            max: clamp_f64(dist / dash_dur, 500.0 * self.follow_speed_mult, 9000.0),
         });
     }
 
@@ -1035,8 +1097,8 @@ impl CatController {
             return;
         }
         let mut t = t_ms.unwrap_or(self.now_ms);
-        let cx = clamp_f64(x, 0.0, self.bounds_w);
-        let cy = clamp_f64(y, 0.0, self.bounds_h);
+        let cx = clamp_f64(x, self.bounds_min_x, self.bounds_max_x);
+        let cy = clamp_f64(y, self.bounds_min_y, self.bounds_max_y);
         let dist = (cx - self.cur_x).hypot(cy - self.cur_y);
         let dt = match self.cur_t {
             Some(prev) => t - prev,
@@ -1047,7 +1109,9 @@ impl CatController {
                 t = prev;
             }
         }
-        let teleport = dist > 150.0 && (dt > 70.0 || !self.cur_seen);
+        // Only treat large discontinuities after long stalls (e.g., display wake/teleport)
+        // as dash triggers so waking from 50ms low-power idle never misfires a sluggish dash.
+        let teleport = (dist > 360.0 && dt > 120.0) || (!self.cur_seen && dist > 150.0);
         self.cur_x = cx;
         self.cur_y = cy;
         self.cur_t = Some(t);
@@ -1392,13 +1456,13 @@ impl CatController {
             let is_run = clip == ClipId::Run && !self.reduced_motion;
             let radius = if is_run { 135.0 } else { 46.0 };
             let speed = if is_run { 340.0 } else { 105.0 };
-            let dx = if self.bounds_w.is_finite() {
-                self.px_to_wx(self.bounds_w * 0.5) - self.pos_x
+            let dx = if self.bounds_min_x.is_finite() && self.bounds_max_x.is_finite() {
+                self.px_to_wx((self.bounds_min_x + self.bounds_max_x) * 0.5) - self.pos_x
             } else {
                 1.0
             };
-            let dz = if self.bounds_h.is_finite() {
-                self.py_to_wz(self.bounds_h * 0.5) - self.pos_z
+            let dz = if self.bounds_min_y.is_finite() && self.bounds_max_y.is_finite() {
+                self.py_to_wz((self.bounds_min_y + self.bounds_max_y) * 0.5) - self.pos_z
             } else {
                 0.0
             };
@@ -1488,7 +1552,7 @@ impl CatController {
     }
 
     fn pick_rest_yaw(&self) -> f64 {
-        let reach = clip_facts().reach;
+        let reach = self.effective_reach();
         let cur = wrap_angle_f64(self.yaw);
         let lo = -1.35;
         let hi = -0.5;
@@ -1496,9 +1560,9 @@ impl CatController {
             let sx = self.wx_to_px(self.px_to_wx(self.cur_x) - reach * ang.sin());
             let sy = self.wz_to_py(self.py_to_wz(self.cur_y) - reach * ang.cos());
             let edge_x = 0.0_f64
-                .max(20.0 - sx / self.scale)
-                .max(sx / self.scale - (self.bounds_w / self.scale - 20.0));
-            let edge_y = if sy > 60.0 * self.scale && sy < self.bounds_h {
+                .max((self.bounds_min_x - sx) / self.scale + 20.0)
+                .max((sx - self.bounds_max_x) / self.scale + 20.0);
+            let edge_y = if sy > self.bounds_min_y + 60.0 * self.scale && sy < self.bounds_max_y {
                 0.0
             } else {
                 50.0
@@ -1525,7 +1589,9 @@ impl CatController {
     }
 
     fn step_kinematics(&mut self, dt: f64, tx: f64, tz: f64, mvx: f64, mvz: f64) {
-        let reach = clip_facts().reach;
+        let reach = self.effective_reach();
+        let speed_mult = self.follow_speed_mult;
+        let speed_sqrt = speed_mult.sqrt();
         let mut dx = tx - self.pos_x;
         let mut dz = tz - self.pos_z;
         let mut dist = dx.hypot(dz).max(1e-6);
@@ -1587,10 +1653,10 @@ impl CatController {
             self.turn_dir = if dyaw.abs() > 0.6 { dyaw.signum() } else { 0.0 };
         }
 
-        const TURN_K: f64 = 21.0;
-        const TURN_MAX: f64 = 17.0;
-        let yaw_acc = TURN_K * TURN_K * dyaw - 2.0 * TURN_K * self.yaw_vel;
-        self.yaw_vel = clamp_f64(self.yaw_vel + yaw_acc * dt, -TURN_MAX, TURN_MAX);
+        let turn_k = 21.0 * speed_sqrt;
+        let turn_max = 17.0 * speed_sqrt;
+        let yaw_acc = turn_k * turn_k * dyaw - 2.0 * turn_k * self.yaw_vel;
+        self.yaw_vel = clamp_f64(self.yaw_vel + yaw_acc * dt, -turn_max, turn_max);
         self.yaw = wrap_angle_f64(self.yaw + self.yaw_vel * dt);
 
         let old_x = self.pos_x;
@@ -1600,23 +1666,26 @@ impl CatController {
             let rx = tx - reach * self.yaw.sin() - self.pos_x;
             let rz = tz - reach * self.yaw.cos() - self.pos_z;
             let len = rx.hypot(rz).max(1.0);
-            let frac_step = (700.0 * dt / len).min(1.0);
+            let frac_step = (700.0 * speed_mult * dt / len).min(1.0);
             self.pos_x += rx * frac_step;
             self.pos_z += rz * frac_step;
         } else if dist > reach {
             let excess = dist - reach;
+            let tow_tau = (0.026 / speed_mult).clamp(0.008, 0.12);
+            let tow_max = (34.0 / speed_sqrt).clamp(12.0, 68.0);
             let rem = if let Some(d) = &mut self.dash {
-                d.max = d.max.max(excess / 0.35);
+                let dash_dur = (0.35 / speed_mult).clamp(0.12, 1.4);
+                d.max = d.max.max(excess / dash_dur);
                 d.v = (d.v + d.max / 0.07 * dt)
                     .min(d.max)
-                    .min(excess / 0.055 + 40.0);
+                    .min(excess / 0.055 + 40.0 * speed_mult);
                 let next_rem = (excess - d.v * dt).max(0.0);
                 if next_rem < 5.0 {
                     self.dash = None;
                 }
                 next_rem
             } else {
-                (excess * (-dt / 0.026).exp()).min(34.0)
+                (excess * (-dt / tow_tau).exp()).min(tow_max)
             };
             self.pos_x += dx / dist * (excess - rem);
             self.pos_z += dz / dist * (excess - rem);
@@ -1639,6 +1708,7 @@ impl CatController {
             let bz = dz - reach * cy;
             let blen = bx.hypot(bz);
             let back_spd = 200.0
+                * speed_mult
                 * (blen / bx.hypot(bz * GROUND_Z_METRIC).max(1.0))
                 * align
                 * (1.0 - 0.92 * smoothstep_f64(260.0, 700.0, m_spd))
@@ -1923,7 +1993,7 @@ impl CatController {
         pose.tail.curl_side -= tail_whip * 1.5;
         pose.tail.curl_up += soft_sat(fwd_lag * 0.05, 0.3);
 
-        let reach = clip_facts().reach;
+        let reach = self.effective_reach();
         let lx = wx + mvx * 0.12 - self.pos_x;
         let lz = wz + mvz * 0.12 - self.pos_z;
         let ldist = lx.hypot(lz);
@@ -2091,6 +2161,7 @@ impl CatController {
         // Write locked & target-reaching feet back into pose-local space
         let base_cy = self.yaw.cos();
         let base_sy = self.yaw.sin();
+        let eff_reach = self.effective_reach();
         for (idx, id) in LegId::ALL.iter().enumerate() {
             let Some(foot) = &mut self.feet[idx] else {
                 continue;
@@ -2101,15 +2172,15 @@ impl CatController {
 
             if self.grab.is_some() && self.paw.is_none() && active_legs.contains(id) {
                 if let Some(g) = &mut self.grab {
-                    let mut ex = self.tgt_x - (self.pos_x + facts.reach * base_sy);
-                    let mut ez = self.tgt_z - (self.pos_z + facts.reach * base_cy);
+                    let mut ex = self.tgt_x - (self.pos_x + eff_reach * base_sy);
+                    let mut ez = self.tgt_z - (self.pos_z + eff_reach * base_cy);
                     let elen = ex.hypot(ez);
                     if elen > 26.0 {
                         ex *= 26.0 / elen;
                         ez *= 26.0 / elen;
                     }
-                    g.x = self.pos_x + facts.reach * base_sy + ex;
-                    g.z = self.pos_z + facts.reach * base_cy + ez;
+                    g.x = self.pos_x + eff_reach * base_sy + ex;
+                    g.z = self.pos_z + eff_reach * base_cy + ez;
                     nx += ex * g.g;
                     nz += ez * g.g;
                     pose.chest.x += (ex * base_cy - ez * base_sy) * 0.15 * g.g;
@@ -2262,9 +2333,10 @@ impl CatController {
             self.clip_state.roll_sum = 0.0;
             let side_yaw = 65.0 * DEG * if self.yaw.sin() > 0.0 { 1.0 } else { -1.0 };
             if self.dash.is_none() && self.speed_smooth < 20.0 {
+                let eff_reach = self.effective_reach();
                 self.turn_goal = Some(TurnGoal {
                     to: side_yaw,
-                    w: 260.0 / facts.reach,
+                    w: 260.0 / eff_reach,
                 });
             }
         }
@@ -2478,17 +2550,18 @@ impl CatController {
         if self.queued_rest.is_some() && (moved || self.clip_state.clip != ClipId::Idle) {
             self.queued_rest = None;
         }
+        let eff_reach = self.effective_reach();
         if let Some(qr) = self.queued_rest {
             if self.turn_goal.is_none()
-                && (wx - self.pos_x - facts.reach * self.yaw.sin())
-                    .hypot(wz - self.pos_z - facts.reach * self.yaw.cos())
+                && (wx - self.pos_x - eff_reach * self.yaw.sin())
+                    .hypot(wz - self.pos_z - eff_reach * self.yaw.cos())
                     < 6.0
             {
                 let rest_yaw = self.pick_rest_yaw();
                 if wrap_angle_f64(rest_yaw - self.yaw).abs() > 0.05 {
                     self.turn_goal = Some(TurnGoal {
                         to: rest_yaw,
-                        w: 150.0 / facts.reach,
+                        w: 150.0 / eff_reach,
                     });
                 } else {
                     self.enter_rest(qr);
@@ -2513,7 +2586,7 @@ impl CatController {
             if wrap_angle_f64(rest_yaw - self.yaw).abs() > 0.25 {
                 self.turn_goal = Some(TurnGoal {
                     to: rest_yaw,
-                    w: 95.0 / facts.reach,
+                    w: 95.0 / eff_reach,
                 });
             }
         }
@@ -2525,7 +2598,7 @@ impl CatController {
             let rest_yaw = self.pick_rest_yaw();
             self.turn_goal = Some(TurnGoal {
                 to: rest_yaw,
-                w: 330.0 / facts.reach,
+                w: 330.0 / eff_reach,
             });
         }
         if let Some(tg) = self.turn_goal {
@@ -2586,7 +2659,7 @@ impl CatController {
         self.speed_smooth += (fwd_v.hypot(0.45 * lat_v) - self.speed_smooth) * exp_alpha(dt, 0.045);
 
         if let Some(clicks) = &self.dash_clicks {
-            let rem = (wx - self.pos_x).hypot(wz - self.pos_z) - facts.reach;
+            let rem = (wx - self.pos_x).hypot(wz - self.pos_z) - eff_reach;
             let eta = match self.dash {
                 Some(d) => rem / d.v.max(1.0),
                 None => 0.0,
@@ -2797,8 +2870,8 @@ impl CatController {
 
         // Overlay 2: Grab / Drag Stretch
         if let Some(g) = &mut self.grab {
-            let near = self.dash.is_none()
-                && (wx - self.pos_x).hypot(wz - self.pos_z) < facts.reach + 34.0;
+            let near =
+                self.dash.is_none() && (wx - self.pos_x).hypot(wz - self.pos_z) < eff_reach + 34.0;
             g.t += dt;
             let want_g = if g.on && near && clip_now == ClipId::Idle {
                 1.0
@@ -3005,8 +3078,8 @@ impl CatController {
 
         let root_sx = self.wx_to_px(self.pos_x);
         let root_sy = self.wz_to_py(self.pos_z);
-        let reach_sx = self.wx_to_px(self.pos_x + facts.reach * self.yaw.sin());
-        let reach_sy = self.wz_to_py(self.pos_z + facts.reach * self.yaw.cos());
+        let reach_sx = self.wx_to_px(self.pos_x + eff_reach * self.yaw.sin());
+        let reach_sy = self.wz_to_py(self.pos_z + eff_reach * self.yaw.cos());
         let away_px = (reach_sx - self.cur_x).hypot(reach_sy - self.cur_y) as f32;
 
         let click_ripples = self
@@ -3139,5 +3212,151 @@ mod tests {
         }
         assert!(peak_mouth > 0.8);
         assert!(peak_fx > 0.9);
+    }
+
+    #[test]
+    fn gait_transitions_preserve_nonzero_root_yaw_without_snap_to_zero() {
+        let mut ctrl = CatController::new(Vec2::new(400.0, 400.0), 1.0);
+        let mut t = 0.0;
+        let mut x = 400.0;
+
+        // First settle heading firmly eastward (~+PI/2).
+        for _ in 0..30 {
+            t += 16.0;
+            x += 5.0;
+            ctrl.pointer_move(x, 400.0, Some(t));
+            let _ = ctrl.update(0.016, Some(t));
+        }
+
+        // Now drive Idle -> Walk -> Run -> Walk -> Idle while tracking yaw continuity every frame.
+        let mut prev_yaw = ctrl.last_pose.root.yaw;
+        let mut prev_state = ctrl.reported_state;
+        let mut gait_switches = 0usize;
+        let mut max_yaw_step = 0.0_f64;
+        let mut min_abs_yaw = f64::INFINITY;
+
+        // Stop briefly to reach Idle facing east
+        for _ in 0..25 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            let step = wrap_angle_f64(out.pose.root.yaw - prev_yaw).abs();
+            max_yaw_step = max_yaw_step.max(step);
+            min_abs_yaw = min_abs_yaw.min(out.pose.root.yaw.abs());
+            if out.state != prev_state {
+                gait_switches += 1;
+                prev_state = out.state;
+            }
+            prev_yaw = out.pose.root.yaw;
+        }
+
+        // Accelerate Idle -> Walk -> Run -> Walk -> Idle eastward
+        let speeds = [
+            (20, 3.0),  // Idle -> Walk
+            (30, 11.0), // Walk -> Run
+            (20, 3.0),  // Run -> Walk
+            (25, 0.0),  // Walk -> Idle
+        ];
+        for (frames, dx) in speeds {
+            for _ in 0..frames {
+                t += 16.0;
+                x += dx;
+                ctrl.pointer_move(x, 400.0, Some(t));
+                let out = ctrl.update(0.016, Some(t));
+                let step = wrap_angle_f64(out.pose.root.yaw - prev_yaw).abs();
+                max_yaw_step = max_yaw_step.max(step);
+                min_abs_yaw = min_abs_yaw.min(out.pose.root.yaw.abs());
+                if out.state != prev_state {
+                    gait_switches += 1;
+                    prev_state = out.state;
+                }
+                prev_yaw = out.pose.root.yaw;
+            }
+        }
+
+        assert!(
+            gait_switches >= 3,
+            "expected multiple gait transitions, got {gait_switches}"
+        );
+        assert!(
+            max_yaw_step < 0.35,
+            "root.yaw snapped during gait transition: max_yaw_step={max_yaw_step:.3} rad"
+        );
+        assert!(
+            min_abs_yaw > 0.8,
+            "root.yaw snapped toward 0 during eastward gait transitions: min_abs_yaw={min_abs_yaw:.3} rad"
+        );
+    }
+
+    #[test]
+    fn negative_multimonitor_bounds_allow_left_and_upper_display_tracking() {
+        let mut ctrl = CatController::new(Vec2::new(200.0, 200.0), 1.0);
+        ctrl.set_bounds_rect(-1920.0, -1080.0, 1920.0, 1080.0);
+
+        let mut t = 0.0;
+        let mut last = ctrl.update(0.016, Some(t));
+        for i in 1..=90 {
+            t += 16.0;
+            let frac = i as f64 / 90.0;
+            let cx = mix_f64(200.0, -640.0, frac);
+            let cy = mix_f64(200.0, -300.0, frac);
+            ctrl.pointer_move(cx, cy, Some(t));
+            last = ctrl.update(0.016, Some(t));
+        }
+
+        assert!((last.hotspot.x - (-640.0)).abs() < 1e-2);
+        assert!((last.hotspot.y - (-300.0)).abs() < 1e-2);
+        assert!(
+            last.root_screen_pos.x < -550.0 && last.root_screen_pos.y < -220.0,
+            "cat failed to follow into negative multi-monitor coordinates: {:?}",
+            last.root_screen_pos
+        );
+    }
+
+    #[test]
+    fn low_power_wake_flick_does_not_misfire_sluggish_dash() {
+        let mut ctrl = CatController::new(Vec2::new(400.0, 400.0), 1.0);
+        ctrl.pointer_move(400.0, 400.0, Some(0.0));
+        let _ = ctrl.update(0.016, Some(0.0));
+
+        // 85ms gap (typical low-power 50ms wake + scheduling) and 220px quick flick -> no dash.
+        ctrl.pointer_move(620.0, 400.0, Some(85.0));
+        assert!(
+            ctrl.dash.is_none(),
+            "quick mouse flick after low-power idle should use crisp tow, not sluggish dash"
+        );
+
+        // True teleport (>360px after >120ms stall) still triggers dash.
+        ctrl.pointer_move(1100.0, 400.0, Some(300.0));
+        assert!(
+            ctrl.dash.is_some(),
+            "large discontinuity after long stall should still dash"
+        );
+    }
+
+    #[test]
+    fn follow_tuning_scales_reach_and_tracking_tightness() {
+        let mut close_ctrl = CatController::new(Vec2::new(400.0, 400.0), 1.0);
+        close_ctrl.set_follow_tuning(0.5, 2.0);
+        let mut far_ctrl = CatController::new(Vec2::new(400.0, 400.0), 1.0);
+        far_ctrl.set_follow_tuning(2.0, 0.5);
+
+        let mut t = 0.0;
+        let mut x = 400.0;
+        let mut last_close = close_ctrl.update(0.016, Some(t));
+        let mut last_far = far_ctrl.update(0.016, Some(t));
+        for _ in 0..40 {
+            t += 16.0;
+            x += 6.0;
+            close_ctrl.pointer_move(x, 400.0, Some(t));
+            far_ctrl.pointer_move(x, 400.0, Some(t));
+            last_close = close_ctrl.update(0.016, Some(t));
+            last_far = far_ctrl.update(0.016, Some(t));
+        }
+        let d_close = (last_close.root_screen_pos - last_close.hotspot).length();
+        let d_far = (last_far.root_screen_pos - last_far.hotspot).length();
+        assert!(
+            d_close + 25.0 < d_far,
+            "expected follow_distance/follow_speed tuning to tighten tracking: close={d_close:.1}, far={d_far:.1}"
+        );
     }
 }

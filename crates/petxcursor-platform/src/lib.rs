@@ -147,6 +147,13 @@ pub trait InputSampler {
     fn sample(&mut self) -> InputSnapshot;
     fn screen_at(&self, pos: Vec2) -> ScreenInfo;
 
+    /// Logical bounding rectangle `(min, max)` enclosing all connected displays,
+    /// supporting negative origins on monitors placed left of or above the primary display.
+    fn virtual_desktop_bounds(&self) -> (Vec2, Vec2) {
+        let s = self.screen_at(Vec2::ZERO);
+        (s.origin, s.origin + s.size)
+    }
+
     /// Returns `true` when `pos` lies within any currently connected display's logical bounds.
     fn is_point_on_screen(&self, _pos: Vec2) -> bool {
         true

@@ -67,6 +67,17 @@ fn main() -> ExitCode {
                     let states: Vec<&str> =
                         report.states_observed.iter().map(|s| s.as_str()).collect();
                     println!("Observed states: {}", states.join(", "));
+                    println!(
+                        "Procedural UX: {} gait switches (max_yaw_step={:.3} rad, min_abs_yaw={:.3} rad), 400px left-drag max_y_err={:.1} px, negative-monitor center=({:.1}, {:.1}) for target ({:.1}, {:.1})",
+                        report.procedural_ux.gait_switches,
+                        report.procedural_ux.max_yaw_step_rad,
+                        report.procedural_ux.min_abs_yaw_rad,
+                        report.procedural_ux.drag_400px_max_y_err_px,
+                        report.procedural_ux.neg_monitor_overlay_center.x,
+                        report.procedural_ux.neg_monitor_overlay_center.y,
+                        report.procedural_ux.neg_monitor_target.x,
+                        report.procedural_ux.neg_monitor_target.y,
+                    );
                     println!("Artifacts written:");
                     println!("  - showcase:      {}", report.showcase_png.display());
                     println!(

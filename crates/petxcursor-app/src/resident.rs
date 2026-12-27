@@ -356,6 +356,8 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
         // 3. Sample global input and drive simulation + tight overlay frame.
         let input = self.sampler.sample();
         let screen = self.sampler.screen_at(input.cursor_pos);
+        let (desk_min, desk_max) = self.sampler.virtual_desktop_bounds();
+        self.engine.set_desktop_bounds(desk_min, desk_max);
         let cursor_in_bounds = self.sampler.is_point_on_screen(input.cursor_pos);
 
         match self.engine.tick(

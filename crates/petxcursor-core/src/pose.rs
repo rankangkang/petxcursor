@@ -619,11 +619,13 @@ impl CatPose {
 #[derive(Debug, Clone)]
 pub struct PoseBlender {
     prev: [f64; POSE_CHANNELS],
-    vel: [f64; POSE_CHANNELS],
+    prev2: [f64; POSE_CHANNELS],
+    prev_dt: f64,
     off_d: [f64; POSE_CHANNELS],
     off_v: [f64; POSE_CHANNELS],
     dur: [f64; POSE_CHANNELS],
     elapsed: [f64; POSE_CHANNELS],
+    pending_dur: Option<f64>,
     has_prev: bool,
     active: bool,
 }
@@ -638,11 +640,13 @@ impl PoseBlender {
     pub fn new() -> Self {
         Self {
             prev: [0.0; POSE_CHANNELS],
-            vel: [0.0; POSE_CHANNELS],
+            prev2: [0.0; POSE_CHANNELS],
+            prev_dt: 1.0 / 60.0,
             off_d: [0.0; POSE_CHANNELS],
             off_v: [0.0; POSE_CHANNELS],
             dur: [0.0; POSE_CHANNELS],
             elapsed: [0.0; POSE_CHANNELS],
+            pending_dur: None,
             has_prev: false,
             active: false,
         }
@@ -651,36 +655,91 @@ impl PoseBlender {
     pub fn reset(&mut self) {
         self.has_prev = false;
         self.active = false;
-        self.vel.fill(0.0);
+        self.pending_dur = None;
+        self.prev_dt = 1.0 / 60.0;
+        self.prev.fill(0.0);
+        self.prev2.fill(0.0);
         self.off_d.fill(0.0);
         self.off_v.fill(0.0);
         self.dur.fill(0.0);
         self.elapsed.fill(0.0);
     }
 
-    pub fn is_active(&self) -> bool {
-        self.active
+    /// Seeds initial pose history so the very first scheduled transition blends smoothly.
+    pub fn seed(&mut self, pose: &CatPose) {
+        let arr = pose.to_array();
+        self.prev = arr;
+        self.prev2 = arr;
+        self.prev_dt = 1.0 / 60.0;
+        self.has_prev = true;
     }
 
-    /// Starts a C² quintic transition from the previously emitted pose to `target` over `duration` seconds.
-    /// `exclude_root_yaw` leaves `root.yaw` unblended when the controller steers yaw continuously.
-    pub fn begin(&mut self, target: &CatPose, duration: f64, exclude_root_yaw: bool) {
+    pub fn is_active(&self) -> bool {
+        self.active || self.pending_dur.is_some()
+    }
+
+    /// Schedules a deferred C² quintic blend whose offsets are captured on the next `apply()`
+    /// against the newly evaluated target pose (`yV` + `zq.fresh` in `app.js`).
+    pub fn schedule(&mut self, duration: f64) {
+        if duration > 0.001 {
+            self.pending_dur = Some(duration);
+        }
+    }
+
+    /// Absorbs the clip-local `root.yaw` stored in blend history into the controller's heading
+    /// when exiting rotating clips (`SpinFall`, `Purr360`, `LieDown`), keeping yaw velocity intact.
+    pub fn absorb_root_yaw(&mut self) -> f64 {
+        if !self.has_prev {
+            return 0.0;
+        }
+        let extra = self.prev[CH_ROOT_YAW];
+        if !extra.is_finite() {
+            return 0.0;
+        }
+        self.prev2[CH_ROOT_YAW] -= extra;
+        self.prev[CH_ROOT_YAW] = 0.0;
+        extra
+    }
+
+    fn capture_offsets(
+        &mut self,
+        tgt: &[f64; POSE_CHANNELS],
+        duration: f64,
+        exclude_root_yaw: bool,
+    ) {
         if !self.has_prev || duration <= 0.001 {
             return;
         }
-        let tgt = target.to_array();
         self.active = true;
-        for i in 0..POSE_CHANNELS {
+        let inv_dt = 1.0 / self.prev_dt.max(1e-4);
+        for (i, &target_val) in tgt.iter().enumerate().take(POSE_CHANNELS) {
             if SKIP_BLEND_CHANNEL[i] || (exclude_root_yaw && i == CH_ROOT_YAW) {
                 self.dur[i] = 0.0;
                 self.off_d[i] = 0.0;
                 self.off_v[i] = 0.0;
+                self.elapsed[i] = 0.0;
                 continue;
             }
             let diff = if IS_ANGLE_CHANNEL[i] {
-                wrap_angle_f64(self.prev[i] - tgt[i])
+                wrap_angle_f64(self.prev[i] - target_val)
             } else {
-                self.prev[i] - tgt[i]
+                self.prev[i] - target_val
+            };
+            let raw_vel = if IS_ANGLE_CHANNEL[i] {
+                wrap_angle_f64(self.prev[i] - self.prev2[i]) * inv_dt
+            } else {
+                (self.prev[i] - self.prev2[i]) * inv_dt
+            };
+            let max_slope = 3.0 * diff.abs() / duration;
+            let vel_limit = if raw_vel * diff > 0.0 {
+                max_slope * 0.5
+            } else {
+                max_slope
+            };
+            let clamped_vel = if raw_vel == 0.0 {
+                0.0
+            } else {
+                raw_vel.signum() * raw_vel.abs().min(vel_limit)
             };
             let d = if (CH_TAIL_START..CH_TAIL_END).contains(&i) {
                 duration * 1.6
@@ -688,15 +747,27 @@ impl PoseBlender {
                 duration
             };
             self.off_d[i] = diff;
-            self.off_v[i] = self.vel[i];
+            self.off_v[i] = clamped_vel;
             self.dur[i] = d;
             self.elapsed[i] = 0.0;
         }
     }
 
+    /// Starts a C² quintic transition immediately from the previously emitted pose to `target`
+    /// over `duration` seconds. Prefer `schedule()` when the new target pose is evaluated later
+    /// in the same tick.
+    pub fn begin(&mut self, target: &CatPose, duration: f64, exclude_root_yaw: bool) {
+        self.pending_dur = None;
+        let tgt = target.to_array();
+        self.capture_offsets(&tgt, duration, exclude_root_yaw);
+    }
+
     /// Advances the active quintic blend by `dt` seconds and blends it into `target`.
     pub fn apply(&mut self, target: &CatPose, dt: f64) -> CatPose {
         let mut out = target.to_array();
+        if let Some(duration) = self.pending_dur.take() {
+            self.capture_offsets(&out, duration, false);
+        }
         if self.active {
             let mut still_active = false;
             for (i, slot) in out.iter_mut().enumerate().take(POSE_CHANNELS) {
@@ -720,18 +791,13 @@ impl PoseBlender {
             self.active = still_active;
         }
 
-        if self.has_prev && dt > 1e-4 {
-            let inv_dt = 1.0 / dt;
-            for i in 0..POSE_CHANNELS {
-                let delta = if IS_ANGLE_CHANNEL[i] {
-                    wrap_angle_f64(out[i] - self.prev[i])
-                } else {
-                    out[i] - self.prev[i]
-                };
-                self.vel[i] = delta * inv_dt;
-            }
+        if self.has_prev {
+            self.prev2 = self.prev;
+        } else {
+            self.prev2 = out;
         }
         self.prev = out;
+        self.prev_dt = dt.max(1e-4);
         self.has_prev = true;
         CatPose::from_array(&out)
     }
@@ -803,5 +869,54 @@ mod tests {
         }
         assert!(!blender.is_active());
         assert!((cur.tail.lift - target.tail.lift).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scheduled_blend_captures_new_target_and_clamps_slope_to_prevent_overshoot() {
+        let mut blender = PoseBlender::new();
+        let mut p0 = CatPose::rest();
+        let mut p1 = CatPose::rest();
+        p0.head.y = 40.0;
+        p1.head.y = 55.0; // Large incoming velocity (~900 units/s)
+        blender.seed(&p0);
+        let _ = blender.apply(&p1, 1.0 / 60.0);
+
+        let mut target = CatPose::rest();
+        target.head.y = 56.0; // Small 1-unit diff despite huge incoming velocity
+
+        blender.schedule(0.15);
+        assert!(blender.is_active());
+
+        let mut max_y = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        for _ in 0..12 {
+            let cur = blender.apply(&target, 0.016);
+            max_y = max_y.max(cur.head.y);
+            min_y = min_y.min(cur.head.y);
+        }
+        // Without slope clamping, raw_vel * h1 would catapult head.y > 70; with clamping it stays tightly bounded.
+        assert!(
+            max_y < 57.0 && min_y >= 54.5,
+            "slope clamping failed: range=[{min_y}, {max_y}]"
+        );
+    }
+
+    #[test]
+    fn absorb_root_yaw_clears_local_yaw_and_prevents_double_rotation() {
+        let mut blender = PoseBlender::new();
+        let mut p = CatPose::rest();
+        p.root.yaw = 1.2;
+        blender.seed(&p);
+        let absorbed = blender.absorb_root_yaw();
+        assert!((absorbed - 1.2).abs() < 1e-9);
+
+        let target = CatPose::rest();
+        blender.schedule(0.12);
+        let out = blender.apply(&target, 1.0 / 60.0);
+        assert!(
+            out.root.yaw.abs() < 1e-6,
+            "after absorbing extra yaw into heading, clip-local root.yaw must stay ~0, got {}",
+            out.root.yaw
+        );
     }
 }

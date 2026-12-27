@@ -153,4 +153,8 @@ impl InputSampler for WindowsInputSampler {
     fn screen_at(&self, pos: Vec2) -> ScreenInfo {
         self.layout.screen_at_logical(pos)
     }
+
+    fn virtual_desktop_bounds(&self) -> (Vec2, Vec2) {
+        self.layout.virtual_desktop_bounds()
+    }
 }

@@ -122,7 +122,8 @@ pub struct CompanionEngine {
     cat_controller: CatController,
     procedural_coat: Option<ProceduralCoat>,
     elapsed_ms: f64,
-    drag_origin: Option<Vec2>,
+    desktop_bounds: Option<(Vec2, Vec2)>,
+    last_root_screen_pos: Vec2,
     last_procedural_key: Option<ProceduralFrameKey>,
     // Legacy sprite-pack simulation (used for custom user-imported PetPack v1 packs)
     motion: MotionTracker,
@@ -159,14 +160,16 @@ impl CompanionEngine {
         let dot_radius = pack.manifest.cursor.dot_radius;
         let initial_mode = config.cursor_mode;
         let pet_scale = (pack.manifest.display.scale * config.scale).clamp(0.3, 4.0) as f64;
+        let ctrl_timing = controller_timing_from(&pack);
 
         let mut pack_cache = PackCache::new();
         pack_cache.set_active(pack);
 
-        let mut cat_controller = CatController::new(initial_cursor, pet_scale);
-        cat_controller.set_timing(ControllerTiming::default());
-
         let target_initial = apply_offset(initial_cursor, config.offset);
+        let mut cat_controller = CatController::new(target_initial, pet_scale);
+        cat_controller.set_timing(ctrl_timing);
+        cat_controller.set_follow_tuning(config.follow_distance as f64, config.follow_speed as f64);
+
         let motion = MotionTracker::new(motion_cfg, target_initial);
         let state_machine = PetStateMachine::new(sm_cfg);
 
@@ -176,7 +179,8 @@ impl CompanionEngine {
             cat_controller,
             procedural_coat,
             elapsed_ms: 0.0,
-            drag_origin: None,
+            desktop_bounds: None,
+            last_root_screen_pos: target_initial,
             last_procedural_key: None,
             motion,
             state_machine,
@@ -392,6 +396,12 @@ impl CompanionEngine {
         self.procedural_coat = ProceduralCoat::from_pack_id(&actual_id);
         let pet_scale = (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0) as f64;
         self.cat_controller.set_scale(pet_scale);
+        self.cat_controller
+            .set_timing(controller_timing_from(&pack));
+        self.cat_controller.set_follow_tuning(
+            self.config.follow_distance as f64,
+            self.config.follow_speed as f64,
+        );
 
         let motion_cfg = motion_config_from(&pack, &self.config);
         let sm_cfg = state_machine_config_from(&pack, &self.config);
@@ -428,6 +438,11 @@ impl CompanionEngine {
             let pet_scale =
                 (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0) as f64;
             self.cat_controller.set_scale(pet_scale);
+            self.cat_controller.set_timing(controller_timing_from(pack));
+            self.cat_controller.set_follow_tuning(
+                self.config.follow_distance as f64,
+                self.config.follow_speed as f64,
+            );
             let motion_cfg = motion_config_from(pack, &self.config);
             let sm_cfg = state_machine_config_from(pack, &self.config);
             self.motion.set_config(motion_cfg);
@@ -442,6 +457,24 @@ impl CompanionEngine {
 
         self.invalidate_frame_cache();
         degraded
+    }
+
+    /// Sets the logical virtual-desktop bounding rectangle `(min, max)` enclosing all displays.
+    pub fn set_desktop_bounds(&mut self, min: Vec2, max: Vec2) {
+        if min.x.is_finite()
+            && min.y.is_finite()
+            && max.x.is_finite()
+            && max.y.is_finite()
+            && max.x > min.x
+            && max.y > min.y
+        {
+            self.desktop_bounds = Some((min, max));
+        }
+    }
+
+    /// Returns the last simulated logical screen position of the pet root.
+    pub fn last_root_screen_pos(&self) -> Vec2 {
+        self.last_root_screen_pos
     }
 
     /// Triggers an immediate semantic pet action on the live overlay (e.g. from settings preview).
@@ -578,52 +611,43 @@ impl CompanionEngine {
         self.cat_controller
             .set_loading(matches!(os_kind, CursorKind::Wait));
 
-        if screen.size.x > 64.0 && screen.size.y > 64.0 {
-            self.cat_controller.set_bounds(
-                (screen.origin.x + screen.size.x) as f64,
-                (screen.origin.y + screen.size.y) as f64,
+        let (bounds_min, bounds_max) = self
+            .desktop_bounds
+            .unwrap_or_else(|| (screen.origin, screen.origin + screen.size));
+        if bounds_max.x - bounds_min.x > 64.0 && bounds_max.y - bounds_min.y > 64.0 {
+            self.cat_controller.set_bounds_rect(
+                bounds_min.x as f64,
+                bounds_min.y as f64,
+                bounds_max.x as f64,
+                bounds_max.y as f64,
             );
         }
 
-        // Feed pointer, clicks, scroll, drag-stretch, and volume-key meow events.
+        // Feed pointer (with user follow offset), clicks, scroll, and volume-key meow events.
+        // Global desktop left-click drag intentionally does NOT trigger `grab` so click-and-hold
+        // text/file drag selections keep tight cursor tracking without interrupting paw animations.
+        let target_cursor = apply_offset(input.cursor_pos, self.config.offset);
         self.cat_controller.pointer_move(
-            input.cursor_pos.x as f64,
-            input.cursor_pos.y as f64,
+            target_cursor.x as f64,
+            target_cursor.y as f64,
             Some(now_ms),
         );
 
         if input.just_pressed.left && input.just_pressed.right {
             self.cat_controller
-                .press(PawSide::Both, Some(input.cursor_pos), Some(now_ms));
+                .press(PawSide::Both, Some(target_cursor), Some(now_ms));
         } else {
             if input.just_pressed.left {
                 self.cat_controller
-                    .press(PawSide::Left, Some(input.cursor_pos), Some(now_ms));
-                self.drag_origin = Some(input.cursor_pos);
+                    .press(PawSide::Left, Some(target_cursor), Some(now_ms));
             }
             if input.just_pressed.right {
                 self.cat_controller
-                    .press(PawSide::Right, Some(input.cursor_pos), Some(now_ms));
+                    .press(PawSide::Right, Some(target_cursor), Some(now_ms));
             }
             if input.just_pressed.middle {
                 self.cat_controller
-                    .press(PawSide::Both, Some(input.cursor_pos), Some(now_ms));
-            }
-        }
-
-        // Drag-to-stretch (`grab`) when left button is held and dragged away from initial press.
-        if input.buttons.left {
-            if let Some(origin) = self.drag_origin {
-                let delta = input.cursor_pos - origin;
-                if delta.length() > 14.0 || self.cat_controller.is_grabbing() {
-                    let lift = (-delta.y / 85.0).clamp(0.0, 1.0) as f64;
-                    let _ = self.cat_controller.grab(lift, delta.y as f64, None);
-                }
-            }
-        } else {
-            self.drag_origin = None;
-            if self.cat_controller.is_grabbing() {
-                self.cat_controller.drop_grab();
+                    .press(PawSide::Both, Some(target_cursor), Some(now_ms));
             }
         }
 
@@ -652,6 +676,7 @@ impl CompanionEngine {
 
         let tick_out = self.cat_controller.update(dt_clamped as f64, Some(now_ms));
         self.last_action = tick_out.state;
+        self.last_root_screen_pos = tick_out.root_screen_pos;
 
         let triggered_sound_action = if let Some((_, next)) = tick_out.state_changed {
             if crate::audio::SoundCue::from_action(next).is_some() {
@@ -1215,6 +1240,15 @@ fn motion_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> MotionConfig {
     }
 }
 
+fn controller_timing_from(pack: &LoadedPetPack) -> ControllerTiming {
+    let sit = (pack.manifest.follow.sit_after_secs as f64).clamp(1.0, 120.0);
+    let sleep = (pack.manifest.follow.sleep_after_secs as f64).max(sit + 1.0);
+    ControllerTiming {
+        sit_after_sec: sit,
+        sleep_after_sec: sleep,
+    }
+}
+
 fn state_machine_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> StateMachineConfig {
     StateMachineConfig {
         sit_after_secs: pack.manifest.follow.sit_after_secs,
@@ -1707,5 +1741,165 @@ mod tests {
         assert!(engine.is_auto_paused());
         assert!(!overlay.is_visible());
         assert!(!cursor_ctrl.is_system_cursor_hidden());
+    }
+
+    #[test]
+    fn left_click_drag_selection_tracks_cursor_tightly_without_grab_divergence() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let start = Vec2::new(500.0, 200.0);
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, start);
+
+        // Press left button and drag 400px downward (typical text/file drag selection).
+        let mut max_y_err = 0.0_f32;
+        for step in 0..=40 {
+            let cy = 200.0 + (step as f32) * 10.0;
+            let cursor = Vec2::new(500.0, cy);
+            let out = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: cursor,
+                        buttons: petxcursor_core::MouseButtons {
+                            left: true,
+                            ..Default::default()
+                        },
+                        just_pressed: petxcursor_core::MouseButtons {
+                            left: step == 0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("drag tick");
+            assert!(
+                !out.grab_started,
+                "global desktop drag must not trigger grab"
+            );
+            assert_ne!(out.action, PetAction::Stretch);
+            let pet_y = engine.last_root_screen_pos().y;
+            max_y_err = max_y_err.max((pet_y - cy).abs());
+        }
+
+        // Before Fix 2, `delta.y` (+400px) pushed the cat ~400px below the cursor!
+        assert!(
+            max_y_err < 60.0,
+            "cat diverged from cursor during 400px vertical left-drag selection: max_y_err={max_y_err:.1}px"
+        );
+    }
+
+    #[test]
+    fn negative_origin_secondary_screen_tracks_smoothly_in_companion_engine() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let left_upper = ScreenInfo {
+            origin: Vec2::new(-1920.0, -1080.0),
+            size: Vec2::new(1920.0, 1080.0),
+            dpi_scale: 2.0,
+            is_primary: false,
+        };
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, Vec2::new(200.0, 200.0));
+        engine.set_desktop_bounds(Vec2::new(-1920.0, -1080.0), Vec2::new(1920.0, 1080.0));
+
+        for i in 1..=90 {
+            let frac = i as f32 / 90.0;
+            let cursor = Vec2::new(
+                200.0 + (-640.0 - 200.0) * frac,
+                200.0 + (-300.0 - 200.0) * frac,
+            );
+            let _ = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: cursor,
+                        ..Default::default()
+                    },
+                    left_upper,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("negative screen tick");
+        }
+        let center = overlay.last_origin()
+            + Vec2::new(
+                overlay.last_logical_size().0 as f32 * 0.5,
+                overlay.last_logical_size().1 as f32 * 0.5,
+            );
+        assert!(
+            (center.x - (-640.0)).abs() < 80.0 && (center.y - (-300.0)).abs() < 80.0,
+            "overlay failed to follow into negative multi-monitor coords: center={center:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_idle_timings_and_follow_config_apply_to_procedural_cats() {
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let pos = Vec2::new(500.0, 400.0);
+
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, pos);
+        // After 2.5s stationary (150 ticks @ 60Hz), desktop manifest timing (6.0s sit) must keep Idle.
+        let mut last_action = PetAction::Idle;
+        for _ in 0..150 {
+            let out = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: pos,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("idle tick");
+            last_action = out.action;
+        }
+        assert_eq!(
+            last_action,
+            PetAction::Idle,
+            "desktop timing (6s sit) should not prematurely sit/sleep at 2.5s"
+        );
+
+        // Apply non-zero offset & tighter follow_distance/speed and verify overlay moves accordingly.
+        let shifted_cfg = AppConfig {
+            offset: [120.0, -80.0],
+            follow_distance: 0.4,
+            follow_speed: 2.0,
+            ..Default::default()
+        };
+        let _ = engine.apply_config(shifted_cfg, None, &mut cursor_ctrl);
+        for _ in 0..60 {
+            let _ = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: pos,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("offset tick");
+        }
+        let center = overlay.last_origin()
+            + Vec2::new(
+                overlay.last_logical_size().0 as f32 * 0.5,
+                overlay.last_logical_size().1 as f32 * 0.5,
+            );
+        assert!(
+            center.x > pos.x + 60.0 && center.y < pos.y - 30.0,
+            "config.offset did not move procedural cat: pos={pos:?}, center={center:?}"
+        );
     }
 }
