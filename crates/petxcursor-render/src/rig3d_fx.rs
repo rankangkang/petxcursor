@@ -467,20 +467,20 @@ pub fn draw_shiba_face_decals<D>(
     let dizzy = clamp_f64(eyes.dizzy, 0.0, 1.0);
     let sleep_w = clamp_f64(pose.fx.zzz, 0.0, 1.0);
 
-    // 1. Iconic twin warm tan/apricot bean-shaped eyebrow spots (豆豆眉 / 麻吕眉)
+    // 1. Iconic twin compact warm-apricot bean eyebrows (豆豆眉 / 麻吕眉)
     let brow_fade = (1.0 - clamp_f64(pose.spinner.alpha, 0.0, 1.0) * 0.75) as f32;
     if brow_fade > 0.05 {
         for side in [1.0_f64, -1.0] {
-            let proj = make_skull_decal(skel, side * 0.40, 0.62, 2.2, &depth_at);
+            let proj = make_skull_decal(skel, side * 0.34, 0.54, 2.2, &depth_at);
             let center = proj(0.0, 0.0);
-            let alpha = (smoothstep_f64(0.08, 0.30, center.f) as f32) * brow_fade;
+            let alpha = (smoothstep_f64(0.08, 0.28, center.f) as f32) * brow_fade;
             if alpha <= 0.01 {
                 continue;
             }
             let draw_bean = |pixmap: &mut Pixmap, rx: f64, ry: f64, oy: f64, col: [u8; 4]| {
                 let mut pb = PathBuilder::new();
                 let segs = 18;
-                let tilt = -side * 0.36;
+                let tilt = -side * 0.42;
                 let ct = tilt.cos();
                 let st = tilt.sin();
                 let mut vis = 0usize;
@@ -510,18 +510,18 @@ pub fn draw_shiba_face_decals<D>(
                     }
                 }
             };
-            // Warm apricot-tan bean + softer cream-tan inner sheen matching reference photos
-            draw_bean(pixmap, 4.9, 3.0, 0.0, [0xD9, 0xA8, 0x76, 0xFF]);
-            draw_bean(pixmap, 3.3, 1.9, 0.2, [0xEC, 0xC8, 0x9C, 0xFF]);
+            // Neat, balanced apricot-tan bean eyebrows matching 皮蛋's real photo proportions
+            draw_bean(pixmap, 3.25, 2.05, 0.0, [0xD4, 0x9E, 0x68, 0xFF]);
+            draw_bean(pixmap, 2.1, 1.3, 0.15, [0xEB, 0xC3, 0x94, 0xFF]);
         }
     }
 
-    // 2. Glossy dark Shiba eyes with lively catchlights (or relaxed closed arcs / dizzy spirals)
+    // 2. Sleek, expressive glossy dark Shiba eyes (ZERO bug-eye halo, crisp tiny catchlights)
     for side in [1.0_f64, -1.0] {
         let proj = make_skull_decal(
             skel,
-            side * 0.44 + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.08,
-            0.16 + clamp_f64(eyes.look_y, -1.0, 1.0) * 0.08,
+            side * 0.40 + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.07,
+            0.14 + clamp_f64(eyes.look_y, -1.0, 1.0) * 0.07,
             2.4,
             &depth_at,
         );
@@ -535,7 +535,7 @@ pub fn draw_shiba_face_decals<D>(
         if dizzy > 0.5 {
             let segs = if hi_detail { 42 } else { 28 };
             let phase = eyes.phase * side;
-            let r_max = 5.0;
+            let r_max = 4.0;
             let mut pts = Vec::with_capacity(segs + 1);
             for i in 0..=segs {
                 let u = i as f64 / segs as f64;
@@ -547,9 +547,9 @@ pub fn draw_shiba_face_decals<D>(
                 pixmap,
                 &pts,
                 false,
-                1.45,
+                1.35,
                 min_w,
-                [0xEB, 0xDB, 0xC3, 0xFF],
+                [0xF2, 0xE5, 0xD2, 0xFF],
                 alpha,
                 xf,
             );
@@ -557,31 +557,31 @@ pub fn draw_shiba_face_decals<D>(
         }
 
         if lid_w > 0.5 {
-            // Relaxed sleeping downward arc or cheerful happy upward arc
+            // Peaceful sleeping downward arc or joyful smiling upward arc
             let mut pts = Vec::with_capacity(14);
-            let bend = if happy > 0.5 { 2.8 } else { -2.2 };
-            let y_base = if happy > 0.5 { -1.2 } else { 0.8 };
+            let bend = if happy > 0.5 { 2.3 } else { -1.8 };
+            let y_base = if happy > 0.5 { -0.9 } else { 0.6 };
             for k in 0..=12 {
                 let u = (k as f64 / 12.0) * 2.0 - 1.0;
-                pts.push(proj(u * 4.5, y_base + bend * (1.0 - u * u)));
+                pts.push(proj(u * 3.6, y_base + bend * (1.0 - u * u)));
             }
             stroke_decal(
                 pixmap,
                 &pts,
                 false,
-                1.85,
+                1.55,
                 min_w,
-                [0x24, 0x22, 0x28, 0xFF],
+                [0x2C, 0x26, 0x2B, 0xFF],
                 alpha,
                 xf,
             );
             continue;
         }
 
-        // Open glossy dark oval eye with charcoal outer rim & crisp white catchlights
-        let rx = 4.5 * mix_f64(0.95, 1.06, open.min(1.0));
-        let ry = 4.9 * mix_f64(0.55, 1.05, open.min(1.0));
-        let segs = if hi_detail { 30 } else { 20 };
+        // Sleek glossy dark oval Shiba eye — crisp and adorable at both Studio & 1x cursor scale
+        let rx = 3.2 * mix_f64(0.96, 1.05, open.min(1.0));
+        let ry = 3.35 * mix_f64(0.55, 1.05, open.min(1.0));
+        let segs = if hi_detail { 28 } else { 20 };
         let mut pb = PathBuilder::new();
         let mut pts = Vec::with_capacity(segs);
         let mut vis = 0usize;
@@ -605,20 +605,12 @@ pub fn draw_shiba_face_decals<D>(
                     anti_alias: true,
                     ..Default::default()
                 };
-                // Subtle warm dark sclera halo so eyes pop crisply against dark fur
-                paint.set_color(rgba_alpha([0x3A, 0x30, 0x2A, 0xFF], alpha * 0.9));
-                let rim_st = Stroke {
-                    width: (min_w.max(1.1)) as f32,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &paint, &rim_st, xf, None);
-
-                paint.set_color(rgba_alpha([0x0D, 0x0C, 0x10, 0xFF], alpha));
+                paint.set_color(rgba_alpha([0x13, 0x10, 0x15, 0xFF], alpha));
                 pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
             }
         }
-        // Bright primary + secondary catchlights
-        for (cx, cy, cr, ca) in [(-1.35, 1.65, 1.55, 0.96_f32), (1.3, -1.45, 0.72, 0.78)] {
+        // Crisp single primary white catchlight + whisper secondary pinpoint
+        for (cx, cy, cr, ca) in [(-1.05, 1.15, 1.05, 0.96_f32), (0.95, -0.95, 0.42, 0.62)] {
             let sp = proj(cx, cy);
             if sp.ok {
                 let mut pb = PathBuilder::new();
@@ -635,14 +627,15 @@ pub fn draw_shiba_face_decals<D>(
         }
     }
 
-    // 3. Cute glossy black rounded-triangle Shiba nose on snout front (NO cat whiskers!)
+    // 3. Cute glossy black button Shiba nose seated flush on the protruding 3D muzzle tip
     let hz = skel.head_axes.z;
     let nose_facing = (hz.y * SIN_ELEV + hz.z * COS_ELEV) / SHIBA_HEAD_SCALE;
-    if nose_facing > 0.04 {
-        let nose_w = skel.head_pt(0.0, -2.4, 29.2);
+    if nose_facing > -0.15 {
+        let nose_w = skel.head_pt(0.0, -4.4, 30.2);
         let np = project_22(nose_w);
-        if depth_at(np.x, np.y, 1 << PART_SKULL) < np.depth + 8.5 {
-            let n_alpha = smoothstep_f64(0.04, 0.25, nose_facing) as f32;
+        if depth_at(np.x, np.y, 1 << PART_SKULL) < np.depth + 9.0 {
+            let n_alpha = smoothstep_f64(-0.15, 0.12, nose_facing) as f32;
+            let front_smile_w = smoothstep_f64(0.24, 0.56, nose_facing);
             let ha_x = skel.head_axes.x;
             let ha_y = skel.head_axes.y;
             let snout_pt = |lx: f64, ly: f64, lz: f64| {
@@ -653,12 +646,12 @@ pub fn draw_shiba_face_decals<D>(
                 ))
             };
             let n_pts = [
-                snout_pt(-4.8, 1.5, 0.6),
-                snout_pt(0.0, 2.7, 1.2),
-                snout_pt(4.8, 1.5, 0.6),
-                snout_pt(4.1, -1.6, 0.4),
-                snout_pt(0.0, -3.5, 0.6),
-                snout_pt(-4.1, -1.6, 0.4),
+                snout_pt(-3.5, 1.2, 0.4),
+                snout_pt(0.0, 2.0, 0.9),
+                snout_pt(3.5, 1.2, 0.4),
+                snout_pt(3.0, -1.0, 0.3),
+                snout_pt(0.0, -2.3, 0.4),
+                snout_pt(-3.0, -1.0, 0.3),
             ];
             let mut pb = PathBuilder::new();
             pb.move_to(n_pts[0].x as f32, n_pts[0].y as f32);
@@ -686,39 +679,39 @@ pub fn draw_shiba_face_decals<D>(
                     anti_alias: true,
                     ..Default::default()
                 };
-                paint.set_color(rgba_alpha([0x12, 0x11, 0x15, 0xFF], n_alpha));
+                paint.set_color(rgba_alpha([0x14, 0x12, 0x16, 0xFF], n_alpha));
                 pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
             }
-            // Glossy nose specular highlight
-            let spec = snout_pt(-1.6, 1.1, 1.4);
+            // Subtle glossy top highlight dot
+            let spec = snout_pt(-1.1, 0.85, 1.1);
             let mut spb = PathBuilder::new();
-            spb.push_circle(spec.x as f32, spec.y as f32, 1.35);
+            spb.push_circle(spec.x as f32, spec.y as f32, 0.95);
             if let Some(spath) = spb.finish() {
                 let mut paint = Paint {
                     anti_alias: true,
                     ..Default::default()
                 };
-                paint.set_color(rgba_alpha([0xF2, 0xF2, 0xF8, 0xFF], n_alpha * 0.72));
+                paint.set_color(rgba_alpha([0xF4, 0xF4, 0xFA, 0xFF], n_alpha * 0.65));
                 pixmap.fill_path(&spath, &paint, FillRule::Winding, xf, None);
             }
 
-            // 4. Cheerful Shiba smile with bright pink tongue (`#E97E9E`)
+            // 4. Sweet symmetrical Shiba `ω` smile + centered dainty pink tongue
             let active_smile =
                 (pose.fx.purr.max(pose.fx.hearts) + pose.fx.meow + happy * 0.7).clamp(0.0, 1.0);
             let base_smile = if sleep_w > 0.15 || open < 0.28 {
                 0.0
             } else {
-                0.38
+                0.30
             };
             let smile_open = clamp_f64(
                 pose.mouth.open.max(mix_f64(base_smile, 0.88, active_smile)),
                 0.0,
-                1.1,
+                1.05,
             );
 
-            // Cute philtrum stem from nose down
-            let stem_a = snout_pt(0.0, -3.2, 0.3);
-            let stem_b = snout_pt(0.0, -5.8, -0.3);
+            // Delicate philtrum stem
+            let stem_a = snout_pt(0.0, -2.2, 0.25);
+            let stem_b = snout_pt(0.0, -4.4, -0.2);
             let mut pb_line = PathBuilder::new();
             pb_line.move_to(stem_a.x as f32, stem_a.y as f32);
             pb_line.line_to(stem_b.x as f32, stem_b.y as f32);
@@ -727,25 +720,26 @@ pub fn draw_shiba_face_decals<D>(
                     anti_alias: true,
                     ..Default::default()
                 };
-                paint.set_color(rgba_alpha([0x18, 0x12, 0x16, 0xFF], n_alpha * 0.92));
+                paint.set_color(rgba_alpha([0x24, 0x17, 0x1B, 0xFF], n_alpha * 0.90));
                 let st = Stroke {
-                    width: min_w.max(1.25) as f32,
+                    width: (min_w * 0.95).max(1.05) as f32,
                     line_cap: LineCap::Round,
                     ..Stroke::default()
                 };
                 pixmap.stroke_path(&path, &paint, &st, xf, None);
             }
 
-            if smile_open > 0.08 {
-                // Dark open smiling mouth cavity shaped like a cheerful wide 'V/U' grin
-                let mw = mix_f64(5.4, 9.6, smile_open.min(1.0));
-                let mh = mix_f64(3.0, 11.2, smile_open.min(1.0));
-                let m_l = snout_pt(-mw, -4.4, -2.0);
-                let m_c_top = snout_pt(0.0, -5.6, -0.4);
-                let m_r = snout_pt(mw, -4.4, -2.0);
-                let m_b_r = snout_pt(mw * 0.56, -5.8 - mh, -1.6);
-                let m_b = snout_pt(0.0, -6.5 - mh, -1.3);
-                let m_b_l = snout_pt(-mw * 0.56, -5.8 - mh, -1.6);
+            if smile_open > 0.14 && front_smile_w > 0.08 {
+                let s_alpha = n_alpha * front_smile_w as f32;
+                // Neat joyful open mouth cavity centered cleanly beneath the nose
+                let mw = mix_f64(4.4, 7.6, smile_open.min(1.0));
+                let mh = mix_f64(2.8, 8.6, smile_open.min(1.0));
+                let m_l = snout_pt(-mw, -3.8, -1.5);
+                let m_c_top = snout_pt(0.0, -4.6, -0.3);
+                let m_r = snout_pt(mw, -3.8, -1.5);
+                let m_b_r = snout_pt(mw * 0.56, -4.8 - mh, -1.2);
+                let m_b = snout_pt(0.0, -5.2 - mh, -0.9);
+                let m_b_l = snout_pt(-mw * 0.56, -4.8 - mh, -1.2);
 
                 let mut mpb = PathBuilder::new();
                 mpb.move_to(m_l.x as f32, m_l.y as f32);
@@ -763,18 +757,18 @@ pub fn draw_shiba_face_decals<D>(
                         anti_alias: true,
                         ..Default::default()
                     };
-                    paint.set_color(rgba_alpha([0x24, 0x10, 0x16, 0xFF], n_alpha));
+                    paint.set_color(rgba_alpha([0x28, 0x11, 0x18, 0xFF], s_alpha));
                     pixmap.fill_path(&mpath, &paint, FillRule::Winding, xf, None);
                 }
 
-                // Bright pink Shiba tongue (`#E97E9E`) joyfully sticking out!
-                let tw = mw * 0.56;
-                let th = mh * mix_f64(0.85, 1.12, smile_open.min(1.0));
-                let t_tl = snout_pt(-tw, -6.4, -0.7);
-                let t_tr = snout_pt(tw, -6.4, -0.7);
-                let t_br = snout_pt(tw * 0.92, -6.8 - th, 0.2);
-                let t_bot = snout_pt(0.0, -8.2 - th, 0.45);
-                let t_bl = snout_pt(-tw * 0.92, -6.8 - th, 0.2);
+                // Centered dainty pink tongue (`#EB82A0`)
+                let tw = mw * 0.52;
+                let th = mh * mix_f64(0.76, 1.02, smile_open.min(1.0));
+                let t_tl = snout_pt(-tw, -5.2, -0.5);
+                let t_tr = snout_pt(tw, -5.2, -0.5);
+                let t_br = snout_pt(tw * 0.90, -5.6 - th, 0.2);
+                let t_bot = snout_pt(0.0, -6.6 - th, 0.45);
+                let t_bl = snout_pt(-tw * 0.90, -5.6 - th, 0.2);
 
                 let mut tpb = PathBuilder::new();
                 tpb.move_to(t_tl.x as f32, t_tl.y as f32);
@@ -787,13 +781,13 @@ pub fn draw_shiba_face_decals<D>(
                         anti_alias: true,
                         ..Default::default()
                     };
-                    paint.set_color(rgba_alpha([0xE9, 0x7E, 0x9E, 0xFF], n_alpha));
+                    paint.set_color(rgba_alpha([0xEB, 0x82, 0xA0, 0xFF], s_alpha));
                     pixmap.fill_path(&tpath, &paint, FillRule::Winding, xf, None);
                 }
 
                 // Soft central tongue crease line
-                let cr_a = snout_pt(0.0, -7.2, -0.2);
-                let cr_b = snout_pt(0.0, -6.6 - th * 0.72, 0.35);
+                let cr_a = snout_pt(0.0, -5.9, -0.1);
+                let cr_b = snout_pt(0.0, -5.4 - th * 0.68, 0.35);
                 let mut cpb = PathBuilder::new();
                 cpb.move_to(cr_a.x as f32, cr_a.y as f32);
                 cpb.line_to(cr_b.x as f32, cr_b.y as f32);
@@ -802,18 +796,18 @@ pub fn draw_shiba_face_decals<D>(
                         anti_alias: true,
                         ..Default::default()
                     };
-                    paint.set_color(rgba_alpha([0xCF, 0x5C, 0x7F, 0xFF], n_alpha * 0.65));
+                    paint.set_color(rgba_alpha([0xCF, 0x5C, 0x7F, 0xFF], s_alpha * 0.58));
                     let st = Stroke {
-                        width: (min_w * 0.85).max(0.75) as f32,
+                        width: (min_w * 0.72).max(0.65) as f32,
                         line_cap: LineCap::Round,
                         ..Stroke::default()
                     };
                     pixmap.stroke_path(&cpath, &paint, &st, xf, None);
                 }
 
-                // Crisp smile corner curves extending past the open grin
-                let cl = snout_pt(-mw - 1.5, -3.6, -2.5);
-                let cr = snout_pt(mw + 1.5, -3.6, -2.5);
+                // Soft symmetrical smile corners curving upward
+                let cl = snout_pt(-mw - 1.2, -3.1, -2.0);
+                let cr = snout_pt(mw + 1.2, -3.1, -2.0);
                 let mut sp_smile = PathBuilder::new();
                 sp_smile.move_to(cl.x as f32, cl.y as f32);
                 sp_smile.line_to(m_l.x as f32, m_l.y as f32);
@@ -824,20 +818,20 @@ pub fn draw_shiba_face_decals<D>(
                         anti_alias: true,
                         ..Default::default()
                     };
-                    paint.set_color(rgba_alpha([0x18, 0x12, 0x16, 0xFF], n_alpha));
+                    paint.set_color(rgba_alpha([0x24, 0x17, 0x1B, 0xFF], s_alpha));
                     let st = Stroke {
-                        width: min_w.max(1.25) as f32,
+                        width: (min_w * 0.95).max(1.05) as f32,
                         line_cap: LineCap::Round,
                         ..Stroke::default()
                     };
                     pixmap.stroke_path(&spath, &paint, &st, xf, None);
                 }
             } else {
-                // Peaceful closed Shiba smile curve while sleeping
-                let l_pt = snout_pt(-5.0, -5.2, -1.6);
-                let r_pt = snout_pt(5.0, -5.2, -1.6);
-                let c_l = snout_pt(-2.5, -7.2, -0.7);
-                let c_r = snout_pt(2.5, -7.2, -0.7);
+                // Peaceful closed Shiba `ω` smile curve while resting/sleeping
+                let l_pt = snout_pt(-4.6, -3.8, -1.3);
+                let r_pt = snout_pt(4.6, -3.8, -1.3);
+                let c_l = snout_pt(-2.3, -5.6, -0.5);
+                let c_r = snout_pt(2.3, -5.6, -0.5);
                 let mut sp_closed = PathBuilder::new();
                 sp_closed.move_to(l_pt.x as f32, l_pt.y as f32);
                 sp_closed.quad_to(c_l.x as f32, c_l.y as f32, stem_b.x as f32, stem_b.y as f32);
@@ -847,9 +841,9 @@ pub fn draw_shiba_face_decals<D>(
                         anti_alias: true,
                         ..Default::default()
                     };
-                    paint.set_color(rgba_alpha([0x24, 0x1A, 0x20, 0xFF], n_alpha * 0.9));
+                    paint.set_color(rgba_alpha([0x28, 0x1E, 0x22, 0xFF], n_alpha * 0.88));
                     let st = Stroke {
-                        width: min_w.max(1.15) as f32,
+                        width: (min_w * 0.9).max(1.0) as f32,
                         line_cap: LineCap::Round,
                         line_join: LineJoin::Round,
                         ..Stroke::default()

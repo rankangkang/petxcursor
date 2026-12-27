@@ -846,21 +846,21 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
     pose.head.yaw = if is_pidan { 0.14 } else { 0.24 };
     pose.head.roll = 0.05;
     if is_pidan {
-        // Show 皮蛋's signature joyful open-mouth pink-tongue smile and glossy dark eyes in the avatar!
+        // Show 皮蛋's sweet smiling Shiba face, bean eyebrows, glossy dark eyes, and slim red scarf
         pose.eyes.open = 1.05;
         pose.eyes.happy = 0.0;
-        pose.mouth.open = 0.62;
+        pose.mouth.open = 0.56;
         pose.fx.zzz = 0.0;
     }
 
     let logical = (size_px / 2).clamp(40, 128);
-    let scale = (logical as f32) / if is_pidan { 66.0 } else { 68.0 };
+    let scale = (logical as f32) / if is_pidan { 64.0 } else { 68.0 };
     let req = ProceduralRenderRequest {
         logical_size: (logical, logical),
         dpi_scale: 2.0,
         pet_pos: Vec2::new(
             (logical as f32) * 0.50,
-            (logical as f32) * if is_pidan { 1.12 } else { 1.07 },
+            (logical as f32) * if is_pidan { 1.15 } else { 1.07 },
         ),
         pet_scale: scale,
         coat,

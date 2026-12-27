@@ -23,13 +23,13 @@ pub const EAR_TIP_Y: f64 = 41.0;
 pub const EAR_TIP_Z: f64 = -2.5;
 pub const EAR_HEIGHT: f64 = 25.0;
 
-/// Species-specific Shiba anatomy constants (compact Mameshiba, rounded wider ears, curled fluffy tail).
+/// Species-specific Shiba anatomy constants (compact Mameshiba, short equilateral ears, plush donut tail).
 pub const SHIBA_EAR_TIP_X: f64 = 16.8;
-pub const SHIBA_EAR_TIP_Y: f64 = 35.0;
-pub const SHIBA_EAR_TIP_Z: f64 = -1.2;
-pub const SHIBA_EAR_HEIGHT: f64 = 19.5;
-pub const SHIBA_TAIL_LEN: f64 = 48.0;
-pub const SHIBA_HEAD_SCALE: f64 = HEAD_SCALE * 1.04;
+pub const SHIBA_EAR_TIP_Y: f64 = 30.8;
+pub const SHIBA_EAR_TIP_Z: f64 = 3.4;
+pub const SHIBA_EAR_HEIGHT: f64 = 15.2;
+pub const SHIBA_TAIL_LEN: f64 = 45.0;
+pub const SHIBA_HEAD_SCALE: f64 = HEAD_SCALE * 1.03;
 
 /// Species anatomy profile controlling ear geometry, limb proportions, and tail curl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -288,23 +288,24 @@ pub fn eval_ear_slice_for_species(
             )
         }
         SpeciesAnatomy::Shiba => {
-            // Shorter, wider upright triangular Shiba ears with softer rounded tips and slight outward angle.
-            let o = 2.7 + ear_taper(d * 1.18, 10.8, 1.55);
-            let i = 2.7 + ear_taper(d * 1.18, 12.4, 1.45);
-            let th = 2.3 + ear_taper(d * 1.15, 9.2, 1.45);
-            let k = smoothstep_f64(-28.0, -8.0, -d);
+            // Shorter (~62% of cat height), sturdy equilateral Shiba ears tilted gently forward,
+            // slim enough in side profile to reveal the rounded cranium cleanly behind the ear.
+            let o = 3.0 + ear_taper(d * 1.48, 10.6, 1.45);
+            let i = 3.0 + ear_taper(d * 1.48, 11.8, 1.38);
+            let th = 1.8 + ear_taper(d * 1.55, 5.2, 1.45);
+            let k = smoothstep_f64(-24.0, -7.0, -d);
             (
                 o,
                 i,
                 th,
                 k,
-                SHIBA_EAR_TIP_X + (o - i) * 0.45,
+                SHIBA_EAR_TIP_X + (o - i) * 0.40,
                 SHIBA_EAR_TIP_Y - d,
-                SHIBA_EAR_TIP_Z + 0.09 * d,
-                15.5,
-                12.5,
-                -1.0,
-                0.15,
+                SHIBA_EAR_TIP_Z - 0.14 * d,
+                16.2,
+                13.0,
+                -0.6,
+                0.22,
             )
         }
     };
@@ -404,10 +405,10 @@ pub fn tail_radius_for_species(idx_f: f64, species: SpeciesAnatomy) -> f64 {
     match species {
         SpeciesAnatomy::Cat => tail_radius(idx_f),
         SpeciesAnatomy::Shiba => {
-            // Fluffy plush Shiba ring tail: thickest through the mid curl, softly rounded tip.
+            // Fluffy plush Shiba donut tail: full swelling curve with softly rounded tip.
             let u = clamp_f64(idx_f / TAIL_SEGMENTS as f64, 0.0, 1.0);
-            let puff = 1.65 * (u * PI).sin().powf(0.8);
-            mix_f64(6.4, 4.4, u.powf(0.85)) + puff
+            let puff = 2.25 * (u * PI).sin().powf(0.75);
+            mix_f64(6.4, 4.7, u.powf(0.85)) + puff
         }
     }
 }
@@ -540,7 +541,12 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     back_l = back_l
         .add_scaled(spine_dir, -back_l.dot(spine_dir))
         .norm_or(Vec3::new(0.0, 1.0, 0.0));
-    let arch = clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0);
+    let arch = if is_shiba {
+        // Proud, straight Shiba back instead of a hunched feline spine arch.
+        clamp_f64(0.35 + (28.0 - spine_len) * 0.09, -1.2, 2.0)
+    } else {
+        clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0)
+    };
     let mid_l = pelvis_l.lerp(chest_l, 0.5).add_scaled(back_l, arch);
 
     // Prevent pelvis/chest from dipping through ground during roll/fall
@@ -567,6 +573,10 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     let hy = xf.vec(head_rot(0.0, head_scale, 0.0));
     let hz = xf.vec(head_rot(0.0, 0.0, head_scale));
     let mut head_w = xf.pt(chest_l.lerp(Vec3::new(h.x, h.y, h.z), HEAD_PULL));
+    if is_shiba {
+        // Proud, alert Mameshiba head carriage when sitting upright.
+        head_w.y += 2.2 * up;
+    }
     let skull_floor = ((hx.y * SKULL_RADII[0]).powi(2)
         + (hy.y * SKULL_RADII[1]).powi(2)
         + (hz.y * SKULL_RADII[2]).powi(2))
@@ -582,9 +592,9 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
     };
 
     // Legs (FL, FR, BL, BR)
-    let leg_mul = if is_shiba { 0.93 } else { 1.0 };
-    let hip_w_extra = if is_shiba { 0.7 } else { 0.0 };
-    let toe_len = if is_shiba { 5.6 } else { 6.5 };
+    let leg_mul = if is_shiba { 0.90 } else { 1.0 };
+    let hip_w_extra = if is_shiba { 0.35 } else { 0.0 };
+    let toe_len = if is_shiba { 5.0 } else { 6.5 };
     let solve_one_leg = |side: f64, front: bool, lp: &LegPose| -> SolvedLeg {
         let hip_l = if front {
             hip_anchor(
@@ -700,27 +710,27 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
         tail_pose.phase
     };
     let tail_lift = if is_shiba {
-        // High, proud Shiba tail base rising upward from rump, relaxing slightly when asleep.
-        mix_f64(1.42, 0.72, sleep_relax) + clamp_f64(tail_pose.lift - 0.8, -0.35, 0.4) * 0.35
+        // High, proud Shiba tail base rising boldly upward from rump, relaxing slightly when asleep.
+        mix_f64(1.68, 0.95, sleep_relax) + clamp_f64(tail_pose.lift - 0.8, -0.35, 0.4) * 0.35
     } else {
         tail_pose.lift
     };
     let tail_side = if is_shiba {
         // Slight charming off-center Shiba curl tilt plus lively whole-tail wag!
         let wag_base = wag_amp * wag_phase.sin() * 0.55;
-        0.22 * (1.0 - 0.5 * sleep_relax) + clamp_f64(tail_pose.side, -0.7, 0.7) * 0.25 + wag_base
+        0.26 * (1.0 - 0.5 * sleep_relax) + clamp_f64(tail_pose.side, -0.7, 0.7) * 0.25 + wag_base
     } else {
         tail_pose.side
     };
     let tail_curl_up = if is_shiba {
-        // Strong forward ring curl arching over the back (~3.65 rad ≈ 210°).
-        mix_f64(3.65, 2.35, sleep_relax) + happy_energy * 0.25
+        // Tight fluffy cinnamon-roll curl arching cleanly over the back (~4.65 rad).
+        mix_f64(4.65, 2.85, sleep_relax) + happy_energy * 0.25
     } else {
         tail_pose.curl_up
     };
     let tail_curl_side = if is_shiba {
-        // Slight sideways tuck so the spiral silhouette reads clearly even from front/back!
-        0.55 + clamp_f64(tail_pose.curl_side, -0.6, 0.6) * 0.22
+        // Slight sideways tuck so the donut silhouette reads clearly from front, 3/4, and back!
+        0.65 + clamp_f64(tail_pose.curl_side, -0.6, 0.6) * 0.22
     } else {
         tail_pose.curl_side
     };
@@ -740,9 +750,9 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesAnatomy) -> So
 
     let tail_base_l = if is_shiba {
         pelvis_l
-            .add_scaled(spine_dir, -7.8 - 0.8 * up)
-            .add_scaled(fwd_flat, -2.5 - 6.0 * up)
-            .add_scaled(back_l, 6.2 * (1.0 - up) + 2.5 * up)
+            .add_scaled(spine_dir, -8.4 - 0.8 * up)
+            .add_scaled(fwd_flat, -2.8 - 6.0 * up)
+            .add_scaled(back_l, 8.0 * (1.0 - up) + 3.8 * up)
     } else {
         pelvis_l
             .add_scaled(spine_dir, -9.0 - 1.0 * up)
