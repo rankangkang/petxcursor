@@ -1,10 +1,11 @@
 use crate::config::PointerStyle;
 use crate::Vec2;
-use std::f32::consts::{PI, TAU};
 
 const YARN_TAIL_REST: Vec2 = Vec2::new(13.5, 5.5);
 const YARN_PRESS_SQUISH: Vec2 = Vec2::new(1.03, 0.96);
 const YARN_CAT_PRESS_SQUISH: Vec2 = Vec2::new(1.045, 0.94);
+/// Orthonormal 3x3 resting orientation showing three interlocking yarn bundles.
+pub const YARN_REST_MATRIX: [f32; 9] = [0.8, 0.36, 0.48, -0.6, 0.48, 0.64, 0.0, -0.8, 0.6];
 const VELOCITY_LIMIT: f32 = 2500.0;
 const VELOCITY_STOP: f32 = 2.0;
 
@@ -21,8 +22,8 @@ pub struct PointerPhysicsSnapshot {
     pub release_pulse: f32,
     /// Laser click energy in `0.0..=1.0`.
     pub click_energy: f32,
-    /// Accumulated yarn rotation in radians.
-    pub yarn_angle: f32,
+    /// Row-major 3x3 orthonormal orientation matrix for true 3D spherical yarn rolling.
+    pub yarn_matrix: [f32; 9],
     /// Yarn tail endpoint relative to the ball center in logical pixels.
     pub tail_offset: Vec2,
     /// Bone tilt offset from its resting `-22°` angle in radians.
@@ -37,7 +38,7 @@ impl Default for PointerPhysicsSnapshot {
             velocity: Vec2::ZERO,
             release_pulse: 0.0,
             click_energy: 0.0,
-            yarn_angle: 0.0,
+            yarn_matrix: YARN_REST_MATRIX,
             tail_offset: YARN_TAIL_REST,
             bone_tilt: 0.0,
         }
@@ -58,13 +59,13 @@ pub struct PointerPhysics {
     squish_velocity: Vec2,
     release_pulse: f32,
     click_energy: f32,
-    yarn_angle: f32,
+    yarn_matrix: [f32; 9],
     tail_offset: Vec2,
     tail_velocity: Vec2,
     bone_tilt: f32,
     bone_velocity: f32,
     cat_pressing: bool,
-    yarn_spin_velocity: f32,
+    yarn_spin_velocity: Vec2,
     slide_phase: f32,
 }
 
@@ -88,13 +89,13 @@ impl PointerPhysics {
             squish_velocity: Vec2::ZERO,
             release_pulse: 0.0,
             click_energy: 0.0,
-            yarn_angle: 0.0,
+            yarn_matrix: YARN_REST_MATRIX,
             tail_offset: YARN_TAIL_REST,
             tail_velocity: Vec2::ZERO,
             bone_tilt: 0.0,
             bone_velocity: 0.0,
             cat_pressing: false,
-            yarn_spin_velocity: 0.0,
+            yarn_spin_velocity: Vec2::ZERO,
             slide_phase: 0.0,
         }
     }
@@ -110,13 +111,13 @@ impl PointerPhysics {
         self.squish_velocity = Vec2::ZERO;
         self.release_pulse = 0.0;
         self.click_energy = 0.0;
-        self.yarn_angle = 0.0;
+        self.yarn_matrix = YARN_REST_MATRIX;
         self.tail_offset = YARN_TAIL_REST;
         self.tail_velocity = Vec2::ZERO;
         self.bone_tilt = 0.0;
         self.bone_velocity = 0.0;
         self.cat_pressing = false;
-        self.yarn_spin_velocity = 0.0;
+        self.yarn_spin_velocity = Vec2::ZERO;
         self.slide_phase = 0.0;
     }
 
@@ -128,8 +129,13 @@ impl PointerPhysics {
         if style != self.style {
             return;
         }
-        let dir_x = if swat_dir.x.is_finite() && swat_dir.x.abs() > 0.05 {
-            swat_dir.x.signum()
+        let dir = if swat_dir.is_finite() && swat_dir.length_sq() > 1e-4 {
+            swat_dir.normalized_or_zero()
+        } else {
+            Vec2::new(1.0, 0.0)
+        };
+        let dir_x = if dir.x.abs() > 0.05 {
+            dir.x.signum()
         } else {
             1.0
         };
@@ -137,10 +143,12 @@ impl PointerPhysics {
             PointerStyle::YarnBall => {
                 self.squish_velocity.x += 1.6;
                 self.squish_velocity.y -= 2.0;
-                self.yarn_spin_velocity =
-                    (self.yarn_spin_velocity + dir_x * 6.5).clamp(-11.0, 11.0);
-                self.tail_velocity.x -= dir_x * 16.0;
-                self.tail_velocity.y -= 7.0;
+                self.yarn_spin_velocity = self.yarn_spin_velocity + dir * 75.0;
+                let spin_len = self.yarn_spin_velocity.length();
+                if spin_len > 140.0 {
+                    self.yarn_spin_velocity = self.yarn_spin_velocity * (140.0 / spin_len);
+                }
+                self.tail_velocity = self.tail_velocity - dir * 16.0 - Vec2::new(0.0, 6.0);
             }
             PointerStyle::Bone => {
                 self.bone_velocity = (self.bone_velocity + dir_x * 9.0).clamp(-16.0, 16.0);
@@ -163,7 +171,7 @@ impl PointerPhysics {
             velocity: self.velocity,
             release_pulse: self.release_pulse,
             click_energy: self.click_energy,
-            yarn_angle: self.yarn_angle,
+            yarn_matrix: self.yarn_matrix,
             tail_offset: self.tail_offset,
             bone_tilt: self.bone_tilt,
         }
@@ -200,7 +208,7 @@ impl PointerPhysics {
                     || self.squish_velocity.length_sq() > 1e-8
                     || (self.tail_offset - YARN_TAIL_REST).length_sq() > 1e-8
                     || self.tail_velocity.length_sq() > 1e-8
-                    || self.yarn_spin_velocity.abs() > 1e-4
+                    || self.yarn_spin_velocity.length_sq() > 1e-4
             }
             PointerStyle::Bone => {
                 let press_target = if self.cat_pressing {
@@ -324,16 +332,13 @@ impl PointerPhysics {
             }
             PointerStyle::YarnBall => {
                 if dt > 0.0 {
-                    let denom = (8.4 * scale).max(4.0);
-                    let mut angle_delta = (delta.x * 0.85 + delta.y * 0.25) / denom;
-                    if self.cat_pressing {
-                        angle_delta *= 1.22;
-                    }
-                    self.yarn_angle = wrap_angle(self.yarn_angle + angle_delta);
-                    self.yarn_angle = wrap_angle(self.yarn_angle + self.yarn_spin_velocity * dt);
-                    self.yarn_spin_velocity *= (-dt / 0.14).exp();
-                    if self.yarn_spin_velocity.abs() < 0.05 {
-                        self.yarn_spin_velocity = 0.0;
+                    let radius = (8.8 * scale).max(4.0);
+                    let roll_mult = if self.cat_pressing { 1.18 } else { 1.0 };
+                    let travel = delta * roll_mult + self.yarn_spin_velocity * dt;
+                    roll_yarn_matrix(&mut self.yarn_matrix, travel.x, travel.y, radius);
+                    self.yarn_spin_velocity = self.yarn_spin_velocity * (-dt / 0.14).exp();
+                    if self.yarn_spin_velocity.length() < 0.5 {
+                        self.yarn_spin_velocity = Vec2::ZERO;
                     }
                 }
 
@@ -471,8 +476,72 @@ fn spring_vec2(value: &mut Vec2, velocity: &mut Vec2, target: Vec2, k: f32, c: f
     }
 }
 
-fn wrap_angle(angle: f32) -> f32 {
-    (angle + PI).rem_euclid(TAU) - PI
+/// Applies true 3D spherical rolling for screen displacement `(dx, dy)` in `+X` right,
+/// `+Y` down, `+Z` out-of-screen coordinates, then re-orthonormalizes to prevent drift.
+fn roll_yarn_matrix(m: &mut [f32; 9], dx: f32, dy: f32, radius: f32) {
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() || dist < 1e-4 || !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let angle = dist / radius;
+    let ux = -dy / dist;
+    let uy = dx / dist;
+    let (s, c) = angle.sin_cos();
+    let k = 1.0 - c;
+    let rot = [
+        k * ux * ux + c,
+        k * ux * uy,
+        s * uy,
+        k * ux * uy,
+        k * uy * uy + c,
+        -s * ux,
+        -s * uy,
+        s * ux,
+        c,
+    ];
+    let prev = *m;
+    for r in 0..3 {
+        for col in 0..3 {
+            m[r * 3 + col] = rot[r * 3] * prev[col]
+                + rot[r * 3 + 1] * prev[3 + col]
+                + rot[r * 3 + 2] * prev[6 + col];
+        }
+    }
+    orthonormalize_3x3(m);
+}
+
+fn orthonormalize_3x3(m: &mut [f32; 9]) {
+    let r0 = [m[0], m[1], m[2]];
+    let len0 = (r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]).sqrt();
+    if !len0.is_finite() || len0 < 1e-5 {
+        *m = YARN_REST_MATRIX;
+        return;
+    }
+    let u0 = [r0[0] / len0, r0[1] / len0, r0[2] / len0];
+
+    let r1 = [m[3], m[4], m[5]];
+    let dot01 = r1[0] * u0[0] + r1[1] * u0[1] + r1[2] * u0[2];
+    let o1 = [
+        r1[0] - dot01 * u0[0],
+        r1[1] - dot01 * u0[1],
+        r1[2] - dot01 * u0[2],
+    ];
+    let len1 = (o1[0] * o1[0] + o1[1] * o1[1] + o1[2] * o1[2]).sqrt();
+    if !len1.is_finite() || len1 < 1e-5 {
+        *m = YARN_REST_MATRIX;
+        return;
+    }
+    let u1 = [o1[0] / len1, o1[1] / len1, o1[2] / len1];
+
+    // Cross product u0 x u1 guarantees right-handed det = +1.
+    let u2 = [
+        u0[1] * u1[2] - u0[2] * u1[1],
+        u0[2] * u1[0] - u0[0] * u1[2],
+        u0[0] * u1[1] - u0[1] * u1[0],
+    ];
+    *m = [
+        u0[0], u0[1], u0[2], u1[0], u1[1], u1[2], u2[0], u2[1], u2[2],
+    ];
 }
 
 #[cfg(test)]
@@ -546,49 +615,49 @@ mod tests {
     }
 
     #[test]
-    fn yarn_ball_rotation_follows_weighted_displacement_direction() {
+    fn yarn_ball_rolls_in_true_3d_across_all_directions_and_stays_orthonormal() {
+        let front_after_roll = |dx: f32, dy: f32| -> [f32; 3] {
+            let mut m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            roll_yarn_matrix(&mut m, dx, dy, 8.8);
+            // Image of the front pole (0, 0, 1) is the third column of m.
+            [m[2], m[5], m[8]]
+        };
+
+        let right = front_after_roll(4.0, 0.0);
+        assert!(right[0] > 0.3 && right[1].abs() < 1e-5, "right={right:?}");
+
+        let left = front_after_roll(-4.0, 0.0);
+        assert!(left[0] < -0.3 && left[1].abs() < 1e-5, "left={left:?}");
+
+        let down = front_after_roll(0.0, 4.0);
+        assert!(down[1] > 0.3 && down[0].abs() < 1e-5, "down={down:?}");
+
+        let up = front_after_roll(0.0, -4.0);
+        assert!(up[1] < -0.3 && up[0].abs() < 1e-5, "up={up:?}");
+
+        let diag = front_after_roll(3.0, -3.0);
+        assert!(
+            diag[0] > 0.25 && diag[1] < -0.25 && (diag[0] + diag[1]).abs() < 1e-5,
+            "diag={diag:?}"
+        );
+
         let mut physics = PointerPhysics::new();
         physics.reset(Vec2::new(100.0, 100.0));
-        let right = physics.update(
-            PointerStyle::YarnBall,
-            Vec2::new(104.0, 100.0),
-            false,
-            1.0,
-            1.0 / 60.0,
-        );
-        assert!(right.yarn_angle > 0.0);
-        let after_right = right.yarn_angle;
-
-        let down = physics.update(
-            PointerStyle::YarnBall,
-            Vec2::new(104.0, 104.0),
-            false,
-            1.0,
-            1.0 / 60.0,
-        );
-        assert!(down.yarn_angle > after_right);
-
-        let left = physics.update(
-            PointerStyle::YarnBall,
-            Vec2::new(100.0, 104.0),
-            false,
-            1.0,
-            1.0 / 60.0,
-        );
-        assert!(left.yarn_angle < down.yarn_angle);
-        assert!((-PI..=PI).contains(&left.yarn_angle));
-
-        let mut tiny_scale = PointerPhysics::new();
-        tiny_scale.reset(Vec2::new(10.0, 10.0));
-        let turned = tiny_scale.update(
-            PointerStyle::YarnBall,
-            Vec2::new(10.85, 10.25),
-            false,
-            0.70,
-            1.0 / 60.0,
-        );
-        let expected = (0.85 * 0.85 + 0.25 * 0.25) / (8.4 * 0.70);
-        assert!((turned.yarn_angle - expected).abs() < 1e-4);
+        let mut p = Vec2::new(100.0, 100.0);
+        for i in 0..200 {
+            let a = (i as f32) * 0.23;
+            p = p + Vec2::new(a.cos() * 5.0, a.sin() * 5.0);
+            physics.update(PointerStyle::YarnBall, p, false, 1.0, 1.0 / 60.0);
+        }
+        let m = physics.snapshot().yarn_matrix;
+        for row in 0..3 {
+            let norm = m[row * 3].powi(2) + m[row * 3 + 1].powi(2) + m[row * 3 + 2].powi(2);
+            assert!((norm - 1.0).abs() < 1e-4, "row {row} norm={norm}");
+        }
+        let dot01 = m[0] * m[3] + m[1] * m[4] + m[2] * m[5];
+        let dot02 = m[0] * m[6] + m[1] * m[7] + m[2] * m[8];
+        let dot12 = m[3] * m[6] + m[4] * m[7] + m[5] * m[8];
+        assert!(dot01.abs() < 1e-4 && dot02.abs() < 1e-4 && dot12.abs() < 1e-4);
     }
 
     #[test]
@@ -731,11 +800,11 @@ mod tests {
         yarn.reset(pos);
         yarn.update(PointerStyle::YarnBall, pos, false, 1.0, 0.0);
         yarn.on_paw_hit(PointerStyle::Bone, Vec2::new(-1.0, 0.0));
-        assert_eq!(yarn.yarn_spin_velocity, 0.0);
-        yarn.on_paw_hit(PointerStyle::YarnBall, Vec2::new(-1.0, 0.0));
-        assert!(yarn.yarn_spin_velocity < -6.0);
+        assert_eq!(yarn.yarn_spin_velocity, Vec2::ZERO);
+        yarn.on_paw_hit(PointerStyle::YarnBall, Vec2::new(-1.0, -1.0));
+        assert!(yarn.yarn_spin_velocity.x < -40.0 && yarn.yarn_spin_velocity.y < -40.0);
         assert!(yarn.squish_velocity.y < -1.5);
-        assert!(yarn.tail_velocity.x > 15.0);
+        assert!(yarn.tail_velocity.x > 10.0);
 
         let mut bone = PointerPhysics::new();
         bone.reset(pos);

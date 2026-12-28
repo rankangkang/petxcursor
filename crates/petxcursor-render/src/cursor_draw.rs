@@ -1,7 +1,8 @@
 use petxcursor_core::config::PointerStyle;
 use petxcursor_core::cursor_morph::ScanRow;
-use petxcursor_core::pointer_physics::PointerPhysicsSnapshot;
+use petxcursor_core::pointer_physics::{PointerPhysicsSnapshot, YARN_REST_MATRIX};
 use petxcursor_core::Vec2;
+use std::sync::OnceLock;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap,
     Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
@@ -289,6 +290,40 @@ fn draw_laser_dot(
     }
 }
 
+/// Precomputes 30 curved 3D yarn grooves distributed symmetrically across all 6 cube-sphere
+/// patches so the ball rolls seamlessly in full 3D in every direction (up/down/left/right/diagonal).
+fn yarn_sphere_strands() -> &'static [Vec<[f32; 3]>] {
+    static STRANDS: OnceLock<Vec<Vec<[f32; 3]>>> = OnceLock::new();
+    STRANDS.get_or_init(|| {
+        let mut strands = Vec::with_capacity(30);
+        for v in 0..3 {
+            let i = (v + 1) % 3;
+            let k = 3 - v - i;
+            for sign in [1.0_f32, -1.0] {
+                for e in -2..=2 {
+                    let r = (e as f32) * 0.27;
+                    let t = (1.0 - r * r).sqrt();
+                    let mut pts = Vec::with_capacity(19);
+                    for w in -9..=9 {
+                        let c = (w as f32 / 9.0) * 0.86;
+                        let mut p = [0.0_f32; 3];
+                        p[i] = r;
+                        p[v] = sign * t * c.cos();
+                        p[k] = t * c.sin();
+                        if p[v].abs() >= p[i].abs().max(p[k].abs()) - 0.03 {
+                            pts.push(p);
+                        }
+                    }
+                    if pts.len() > 1 {
+                        strands.push(pts);
+                    }
+                }
+            }
+        }
+        strands
+    })
+}
+
 fn draw_yarn_ball(
     pixmap: &mut Pixmap,
     hx: f32,
@@ -306,20 +341,15 @@ fn draw_yarn_ball(
     let squish = finite_vec(physics.squish);
     let sqx = squish.x.clamp(0.55, 1.45);
     let sqy = squish.y.clamp(0.55, 1.45);
-    let angle = finite_or(physics.yarn_angle, 0.0);
-    let (sin, cos) = angle.sin_cos();
     let body_xf = Transform::from_row(sqx * radius, 0.0, 0.0, sqy * radius, hx, hy);
-    let wrap_xf = Transform::from_row(
-        sqx * cos * radius,
-        sqy * sin * radius,
-        -sqx * sin * radius,
-        sqy * cos * radius,
-        hx,
-        hy,
-    );
+    let m = if physics.yarn_matrix.iter().all(|v| v.is_finite()) {
+        physics.yarn_matrix
+    } else {
+        YARN_REST_MATRIX
+    };
 
-    let yarn_gold = rgba(229, 179, 57, 1.0, opacity);
-    let yarn_groove = rgba(168, 119, 24, 1.0, opacity);
+    let yarn_gold = rgba(233, 181, 58, 1.0, opacity);
+    let yarn_groove = rgba(176, 126, 22, 1.0, opacity);
     let paper = rgba(PAPER.0, PAPER.1, PAPER.2, 1.0, opacity);
 
     // 1. Soft elliptical ground shadow under the ball and wavy thread.
@@ -394,8 +424,8 @@ fn draw_yarn_ball(
         return;
     };
     let mut mask = Mask::new(pixmap.width(), pixmap.height());
-    if let Some(ref mut m) = mask {
-        m.fill_path(&sphere_path, FillRule::Winding, true, Transform::identity());
+    if let Some(ref mut mk) = mask {
+        mk.fill_path(&sphere_path, FillRule::Winding, true, Transform::identity());
     }
     let mask_ref = mask.as_ref();
 
@@ -411,92 +441,48 @@ fn draw_yarn_ball(
         mask_ref,
     );
 
-    let groove_w = (0.115 * radius).max(1.0 * dpi);
-    let seam_w = (0.125 * radius).max(1.05 * dpi);
-    let stroke_bundle_arc =
-        |pixmap: &mut Pixmap, a: (f32, f32), ctrl: (f32, f32), b: (f32, f32), width: f32| {
-            let mut pb = PathBuilder::new();
-            pb.move_to(a.0, a.1);
-            pb.quad_to(ctrl.0, ctrl.1, b.0, b.1);
-            if let Some(path) = pb.finish().and_then(|p| p.transform(wrap_xf)) {
-                let mut paint = Paint::default();
-                paint.set_color(yarn_groove);
-                paint.anti_alias = true;
-                let stroke = Stroke {
-                    width,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask_ref);
+    // 5. True 3D-projected cube-sphere yarn strands rotated by `yarn_matrix`.
+    let mut strands_pb = PathBuilder::new();
+    for strand in yarn_sphere_strands() {
+        let mut pen_down = false;
+        for w in strand {
+            let rx = m[0] * w[0] + m[1] * w[1] + m[2] * w[2];
+            let ry = m[3] * w[0] + m[4] * w[1] + m[5] * w[2];
+            let rz = m[6] * w[0] + m[7] * w[1] + m[8] * w[2];
+            if rz < -0.04 {
+                pen_down = false;
+                continue;
             }
+            let sx = hx + rx * sqx * radius;
+            let sy = hy + ry * sqy * radius;
+            if pen_down {
+                strands_pb.line_to(sx, sy);
+            } else {
+                strands_pb.move_to(sx, sy);
+                pen_down = true;
+            }
+        }
+    }
+    if let Some(strands_path) = strands_pb.finish() {
+        let mut groove_paint = Paint::default();
+        groove_paint.set_color(yarn_groove);
+        groove_paint.anti_alias = true;
+        let groove_stroke = Stroke {
+            width: (0.105 * radius).max(1.05 * dpi),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
         };
-
-    // Bundle 1 (Upper-Left, back): 4 parallel gentle arching strands.
-    for y_off in [-0.70_f32, -0.46, -0.22, 0.02] {
-        stroke_bundle_arc(
-            pixmap,
-            (-1.05, y_off + 0.14),
-            (-0.36, y_off - 0.12),
-            (0.26, y_off + 0.04),
-            groove_w,
-        );
-    }
-
-    // Bundle 2 (Lower-Left, middle): occluding gold lobe + 4 parallel sweeping strands.
-    let mut bundle2 = PathBuilder::new();
-    bundle2.move_to(-1.10, -0.06);
-    bundle2.quad_to(-0.28, -0.02, 0.46, 0.72);
-    bundle2.line_to(0.46, 1.20);
-    bundle2.line_to(-1.15, 1.20);
-    bundle2.close();
-    if let Some(path) = bundle2.finish().and_then(|p| p.transform(wrap_xf)) {
-        pixmap.fill_path(
-            &path,
-            &base_paint,
-            FillRule::Winding,
+        pixmap.stroke_path(
+            &strands_path,
+            &groove_paint,
+            &groove_stroke,
             Transform::identity(),
             mask_ref,
         );
     }
-    stroke_bundle_arc(pixmap, (-1.05, -0.06), (-0.28, -0.02), (0.46, 0.72), seam_w);
-    for (a, c, b) in [
-        ((-0.66, -0.02), (-0.18, 0.34), (0.46, 0.66)),
-        ((-0.88, 0.06), (-0.34, 0.44), (0.34, 0.82)),
-        ((-0.98, 0.26), (-0.48, 0.64), (0.16, 0.96)),
-        ((-0.96, 0.50), (-0.56, 0.82), (-0.06, 1.06)),
-    ] {
-        stroke_bundle_arc(pixmap, a, c, b, groove_w);
-    }
 
-    // Bundle 3 (Right-Center, dominant front): occluding gold band + 5 parallel diagonal strands.
-    let mut bundle3 = PathBuilder::new();
-    bundle3.move_to(-0.16, -1.12);
-    bundle3.quad_to(-0.22, -0.18, 0.30, 0.90);
-    bundle3.line_to(1.20, 1.15);
-    bundle3.line_to(1.20, -1.15);
-    bundle3.close();
-    if let Some(path) = bundle3.finish().and_then(|p| p.transform(wrap_xf)) {
-        pixmap.fill_path(
-            &path,
-            &base_paint,
-            FillRule::Winding,
-            Transform::identity(),
-            mask_ref,
-        );
-    }
-    stroke_bundle_arc(pixmap, (-0.16, -1.06), (-0.22, -0.18), (0.30, 0.88), seam_w);
-    for (a, c, b) in [
-        ((0.04, -0.98), (-0.04, -0.12), (0.46, 0.80)),
-        ((0.26, -0.94), (0.18, -0.08), (0.64, 0.72)),
-        ((0.48, -0.84), (0.42, -0.04), (0.80, 0.58)),
-        ((0.68, -0.68), (0.64, 0.02), (0.94, 0.40)),
-        ((0.86, -0.44), (0.84, 0.08), (1.04, 0.18)),
-    ] {
-        stroke_bundle_arc(pixmap, a, c, b, groove_w);
-    }
-
-    // 5. Studio 3D spherical lighting overlay (stays fixed to top-left while ball rolls).
+    // 6. Studio 3D spherical lighting overlay (stays fixed to top-left while ball rolls).
     let shade_stops = vec![
         GradientStop::new(0.0, rgba(255, 240, 185, 0.20, opacity)),
         GradientStop::new(0.45, rgba(255, 240, 185, 0.0, opacity)),
@@ -525,7 +511,7 @@ fn draw_yarn_ball(
         );
     }
 
-    // 6. Subtle ochre outer contour so all strands meet the silhouette cleanly.
+    // 7. Subtle ochre outer contour so all strands meet the silhouette cleanly.
     stroke_path(
         pixmap,
         &sphere_path,
