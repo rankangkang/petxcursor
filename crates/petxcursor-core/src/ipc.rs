@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, CursorMode};
+use crate::config::{AppConfig, CursorMode, PointerStyle};
 use crate::state_machine::PetAction;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ pub enum MainToSettings {
     },
     StatusUpdate {
         active_pack_id: String,
+        pointer_style: PointerStyle,
         cursor_mode: CursorMode,
         paused: bool,
         #[serde(default)]
@@ -108,6 +109,7 @@ mod tests {
             },
             MainToSettings::StatusUpdate {
                 active_pack_id: "builtin-black-cat".to_string(),
+                pointer_style: PointerStyle::SoftDot,
                 cursor_mode: CursorMode::Companion,
                 paused: false,
                 auto_paused_reason: Some("Blacklisted: TextEdit".to_string()),

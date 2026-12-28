@@ -1175,8 +1175,8 @@ impl Rig3dRenderer {
             let body = self.part_sdf[PART_BODY as usize][idx];
             let skull = self.part_sdf[PART_SKULL as usize][idx];
             let mut m = Self::smin_f32(body, skull, 4.0);
-            for leg_p in 1..=4 {
-                let v = Self::smin_f32(body, self.part_sdf[leg_p][idx], leg_melt);
+            for leg_sdf in &self.part_sdf[1..=4] {
+                let v = Self::smin_f32(body, leg_sdf[idx], leg_melt);
                 if v < m {
                     m = v;
                 }

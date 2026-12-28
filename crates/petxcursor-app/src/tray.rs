@@ -1,6 +1,6 @@
-use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use petxcursor_core::blacklist::AutoPauseReason;
-use petxcursor_core::config::{CursorMode, Language, ResolvedLanguage};
+use petxcursor_core::config::{CursorMode, Language, PointerStyle, ResolvedLanguage};
 use petxcursor_pack::{list_all_pack_summaries, PackSummary};
 use petxcursor_platform::detect_system_language_is_zh;
 use std::path::Path;
@@ -11,7 +11,7 @@ use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenSettings,
-    ToggleCursorMode,
+    SelectPointerStyle(PointerStyle),
     TogglePaused,
     ToggleSound,
     SelectPack(String),
@@ -24,6 +24,7 @@ pub enum TrayCommand {
 #[derive(Debug, Clone)]
 pub struct TrayStateSnapshot<'a> {
     pub active_pack_id: &'a str,
+    pub pointer_style: PointerStyle,
     pub cursor_mode: CursorMode,
     pub paused: bool,
     pub auto_paused_reason: Option<&'a AutoPauseReason>,
@@ -39,7 +40,8 @@ pub struct TrayController {
     lang: ResolvedLanguage,
     header_item: MenuItem,
     settings_id: MenuId,
-    replace_mode_item: CheckMenuItem,
+    _style_submenu: Submenu,
+    style_items: Vec<(PointerStyle, CheckMenuItem)>,
     toggle_item: CheckMenuItem,
     sound_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
@@ -53,7 +55,8 @@ struct BuiltTrayMenu {
     lang: ResolvedLanguage,
     header_item: MenuItem,
     settings_id: MenuId,
-    replace_mode_item: CheckMenuItem,
+    style_submenu: Submenu,
+    style_items: Vec<(PointerStyle, CheckMenuItem)>,
     toggle_item: CheckMenuItem,
     sound_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
@@ -93,7 +96,8 @@ impl TrayController {
             lang: built.lang,
             header_item: built.header_item,
             settings_id: built.settings_id,
-            replace_mode_item: built.replace_mode_item,
+            _style_submenu: built.style_submenu,
+            style_items: built.style_items,
             toggle_item: built.toggle_item,
             sound_item: built.sound_item,
             pack_items: built.pack_items,
@@ -115,7 +119,8 @@ impl TrayController {
         self.lang = built.lang;
         self.header_item = built.header_item;
         self.settings_id = built.settings_id;
-        self.replace_mode_item = built.replace_mode_item;
+        self._style_submenu = built.style_submenu;
+        self.style_items = built.style_items;
         self.toggle_item = built.toggle_item;
         self.sound_item = built.sound_item;
         self.pack_items = built.pack_items;
@@ -144,8 +149,6 @@ impl TrayController {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.settings_id {
                 commands.push(TrayCommand::OpenSettings);
-            } else if event.id == *self.replace_mode_item.id() {
-                commands.push(TrayCommand::ToggleCursorMode);
             } else if event.id == *self.toggle_item.id() {
                 commands.push(TrayCommand::TogglePaused);
             } else if event.id == *self.sound_item.id() {
@@ -162,6 +165,12 @@ impl TrayController {
                 .find(|(_, _, item)| *item.id() == event.id)
             {
                 commands.push(TrayCommand::SelectPack(pack_id.clone()));
+            } else if let Some((style, _)) = self
+                .style_items
+                .iter()
+                .find(|(_, item)| *item.id() == event.id)
+            {
+                commands.push(TrayCommand::SelectPointerStyle(*style));
             }
         }
         commands
@@ -175,8 +184,9 @@ impl TrayController {
             state.auto_paused_reason,
             self.lang,
         ));
-        self.replace_mode_item
-            .set_checked(state.cursor_mode == CursorMode::Replace);
+        for (style, item) in &self.style_items {
+            item.set_checked(*style == state.pointer_style);
+        }
         self.toggle_item.set_checked(!state.paused);
         self.sound_item.set_checked(state.sound_enabled);
         for (id, _, item) in &self.pack_items {
@@ -210,12 +220,18 @@ fn build_tray_menu(
         None,
     );
     let settings_item = MenuItem::new(lang.t("设置与预览...", "Settings & Preview..."), true, None);
-    let replace_mode_item = CheckMenuItem::new(
-        lang.t("隐藏系统光标替换模式", "Replace System Cursor Mode"),
-        true,
-        state.cursor_mode == CursorMode::Replace,
-        None,
-    );
+    let style_submenu = Submenu::new(lang.t("指针样式", "Pointer Style"), true);
+    let mut style_items = Vec::with_capacity(PointerStyle::ALL.len());
+    for style in PointerStyle::ALL {
+        let item = CheckMenuItem::new(
+            format_pointer_style_label(style, lang),
+            true,
+            state.pointer_style == style,
+            None,
+        );
+        style_submenu.append(&item).map_err(|e| e.to_string())?;
+        style_items.push((style, item));
+    }
     let toggle_label = if lang.is_zh() {
         format!("显示宠物 ({})", state.hotkey_label)
     } else {
@@ -255,7 +271,7 @@ fn build_tray_menu(
     menu.append(&settings_item).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
-    menu.append(&replace_mode_item).map_err(|e| e.to_string())?;
+    menu.append(&style_submenu).map_err(|e| e.to_string())?;
     menu.append(&toggle_item).map_err(|e| e.to_string())?;
     menu.append(&sound_item).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
@@ -277,7 +293,8 @@ fn build_tray_menu(
         lang,
         header_item,
         settings_id,
-        replace_mode_item,
+        style_submenu,
+        style_items,
         toggle_item,
         sound_item,
         pack_items,
@@ -285,6 +302,16 @@ fn build_tray_menu(
         open_logs_id,
         quit_id,
     })
+}
+
+fn format_pointer_style_label(style: PointerStyle, lang: ResolvedLanguage) -> &'static str {
+    match style {
+        PointerStyle::System => lang.t("系统光标", "System"),
+        PointerStyle::SoftDot => lang.t("柔和圆点", "Soft dot"),
+        PointerStyle::LaserDot => lang.t("激光点", "Laser"),
+        PointerStyle::YarnBall => lang.t("毛线球", "Yarn ball"),
+        PointerStyle::Bone => lang.t("小骨头", "Bone"),
+    }
 }
 
 fn format_header(

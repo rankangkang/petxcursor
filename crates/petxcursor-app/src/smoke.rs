@@ -1,8 +1,9 @@
 use crate::companion::CompanionEngine;
-use petxcursor_core::config::AppConfig;
+use petxcursor_core::config::{AppConfig, PointerStyle};
 use petxcursor_core::controller::CatController;
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
 use petxcursor_core::motion::{MotionConfig, MotionTracker};
+use petxcursor_core::pointer_physics::PointerPhysicsSnapshot;
 use petxcursor_core::pose::wrap_angle_f64;
 use petxcursor_core::state_machine::{
     OverlayEffect, PetAction, PetStateMachine, StateMachineConfig,
@@ -398,7 +399,7 @@ fn run_simulation_verification(
             cursor_ctrl.current_cursor_kind(),
             cursor_ctrl.capture_current_cursor_shape(),
         );
-        morph.update(input.buttons.left, dt);
+        morph.update(dt);
 
         let sampled = pack.sample_frame(st.action, m.facing_dir, m.facing_left, st.state_elapsed);
         let canvas_size = (224u32, 192u32);
@@ -425,10 +426,13 @@ fn run_simulation_verification(
             pet_opacity: PetOpacityParams::default(),
             cursor_overlay: Some(CursorDrawParams {
                 hotspot_pos: hotspot_local,
+                style: PointerStyle::System,
+                pointer_scale: 1.0,
                 dot_radius: pack.manifest.cursor.dot_radius,
                 dot_rim: pack.manifest.cursor.dot_rim,
                 morph_t: morph.progress(),
                 shape_rows: morph.sample_rows(),
+                physics: PointerPhysicsSnapshot::default(),
             }),
             effects,
         };
@@ -544,10 +548,13 @@ fn render_cursor_morph_strip(out_path: &Path) -> Result<(), String> {
         };
         let params = CursorDrawParams {
             hotspot_pos: Vec2::new(42.0, center_y),
+            style: PointerStyle::System,
+            pointer_scale: 1.0,
             dot_radius: 5.0,
             dot_rim: 2.5,
             morph_t: morph.progress(),
             shape_rows: morph.sample_rows(),
+            physics: PointerPhysicsSnapshot::default(),
         };
         petxcursor_render::draw_cursor(&mut cell_pm, &params, 1.5);
         assert_premul_and_coverage(cell_pm.data(), &format!("morph stage {idx}"))?;
@@ -631,10 +638,13 @@ fn render_showcase_sheet(cats: &[&LoadedPetPack], out_path: &Path) -> Result<(),
             let cursor_overlay = match col_idx {
                 0 | 1 => Some(CursorDrawParams {
                     hotspot_pos: hotspot,
+                    style: PointerStyle::System,
+                    pointer_scale: 1.0,
                     dot_radius: pack.manifest.cursor.dot_radius,
                     dot_rim: pack.manifest.cursor.dot_rim,
                     morph_t: 0.0,
                     shape_rows: Vec::new(),
+                    physics: PointerPhysicsSnapshot::default(),
                 }),
                 6 => {
                     let mut m = CursorMorph::new(pack.manifest.cursor.dot_radius);
@@ -642,10 +652,13 @@ fn render_showcase_sheet(cats: &[&LoadedPetPack], out_path: &Path) -> Result<(),
                     m.set_progress(1.0);
                     Some(CursorDrawParams {
                         hotspot_pos: hotspot,
+                        style: PointerStyle::System,
+                        pointer_scale: 1.0,
                         dot_radius: pack.manifest.cursor.dot_radius,
                         dot_rim: pack.manifest.cursor.dot_rim,
                         morph_t: 1.0,
                         shape_rows: m.sample_rows(),
+                        physics: PointerPhysicsSnapshot::default(),
                     })
                 }
                 _ => None,

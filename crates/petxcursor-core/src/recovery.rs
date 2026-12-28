@@ -121,6 +121,7 @@ pub struct CursorRecoveryGuard {
     on_active_space: bool,
     cursor_in_bounds: bool,
     native_cursor_showing: bool,
+    semantic_cursor_yield: bool,
     terminating: bool,
     degraded_reason: Option<String>,
 }
@@ -138,6 +139,7 @@ impl CursorRecoveryGuard {
             on_active_space: true,
             cursor_in_bounds: true,
             native_cursor_showing: true,
+            semantic_cursor_yield: false,
             terminating: false,
             degraded_reason: None,
         }
@@ -201,6 +203,14 @@ impl CursorRecoveryGuard {
         self.native_cursor_showing = showing;
     }
 
+    pub fn set_semantic_cursor_yield(&mut self, yield_to_native: bool) {
+        self.semantic_cursor_yield = yield_to_native;
+    }
+
+    pub fn is_semantic_cursor_yield(&self) -> bool {
+        self.semantic_cursor_yield
+    }
+
     pub fn mark_terminating(&mut self) {
         self.terminating = true;
     }
@@ -233,8 +243,9 @@ impl CursorRecoveryGuard {
             && self.cursor_in_bounds
             && !self.terminating;
 
-        let should_hide_system_cursor =
-            self.effective_mode == CursorMode::Replace && environment_safe;
+        let should_hide_system_cursor = self.effective_mode == CursorMode::Replace
+            && environment_safe
+            && !self.semantic_cursor_yield;
         let should_draw_self_cursor =
             should_hide_system_cursor && self.system_cursor_hidden && self.native_cursor_showing;
 

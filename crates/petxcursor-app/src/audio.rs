@@ -1,13 +1,19 @@
+#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
     LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
     BUILTIN_TUXEDO_CAT_ID,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use rodio::buffer::SamplesBuffer;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use rodio::source::Source;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use rodio::{Decoder, OutputStream, Sink};
 use std::collections::HashMap;
 use std::f32::consts::PI;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::io::Cursor;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -17,6 +23,7 @@ use tracing::{debug, warn};
 
 const SAMPLE_RATE: u32 = 44_100;
 const DEFAULT_IDLE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const SLEEP_LOOP_MAX_DURATION: Duration = Duration::from_secs(14);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -131,6 +138,7 @@ trait AudioBackend {
     fn stop_all(&mut self);
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct LoopSlot {
     sink: Sink,
     active: bool,
@@ -142,6 +150,7 @@ struct LoopSlot {
     max_duration: Option<Duration>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct RodioBackend {
     _stream: OutputStream,
     handle: rodio::OutputStreamHandle,
@@ -152,6 +161,7 @@ struct RodioBackend {
     loop_pitch: f32,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl RodioBackend {
     fn open() -> Result<Self, String> {
         let (stream, handle) = OutputStream::try_default()
@@ -234,6 +244,7 @@ impl RodioBackend {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl AudioBackend for RodioBackend {
     fn play(&mut self, payload: AudioPayload, volume: f32, pitch_mult: f32) {
         self.prune_finished();
@@ -372,12 +383,13 @@ pub struct AudioController {
 
 impl AudioController {
     pub fn new(enabled: bool, volume: f32) -> Self {
-        Self::with_backend_factory(
-            enabled,
-            volume,
-            DEFAULT_IDLE_RELEASE_TIMEOUT,
-            Arc::new(|| RodioBackend::open().map(|b| Box::new(b) as Box<dyn AudioBackend>)),
-        )
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let factory: BackendFactory =
+            Arc::new(|| RodioBackend::open().map(|b| Box::new(b) as Box<dyn AudioBackend>));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let factory: BackendFactory =
+            Arc::new(|| Err("audio output is unsupported on this host".to_string()));
+        Self::with_backend_factory(enabled, volume, DEFAULT_IDLE_RELEASE_TIMEOUT, factory)
     }
 
     fn with_backend_factory(

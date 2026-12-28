@@ -545,8 +545,8 @@ impl CursorMorph {
     }
 
     /// Returns `true` while the morph transition is still interpolating toward its goal.
-    pub fn is_animating(&self, is_dragging: bool) -> bool {
-        let goal = if self.target_kind == CursorKind::Arrow && !is_dragging {
+    pub fn is_animating(&self) -> bool {
+        let goal = if self.target_kind == CursorKind::Arrow {
             0.0
         } else {
             1.0
@@ -579,15 +579,16 @@ impl CursorMorph {
         };
     }
 
-    /// Advances morph interpolation by `dt` seconds.
-    pub fn update(&mut self, is_dragging: bool, raw_dt: f32) -> f32 {
+    /// Advances morph interpolation by `dt` seconds. Left-button state intentionally does not
+    /// influence morphing so dragging never forces a semantic arrow silhouette.
+    pub fn update(&mut self, raw_dt: f32) -> f32 {
         let dt = if raw_dt.is_finite() && raw_dt > 0.0 {
             raw_dt.min(0.25)
         } else {
             0.0
         };
 
-        let goal = if self.target_kind == CursorKind::Arrow && !is_dragging {
+        let goal = if self.target_kind == CursorKind::Arrow {
             0.0
         } else {
             1.0
@@ -731,7 +732,7 @@ mod tests {
 
         morph.set_target(CursorKind::IBeam, None);
         for _ in 0..20 {
-            morph.update(false, 0.016);
+            morph.update(0.016);
         }
         assert!((morph.progress() - 1.0).abs() < 1e-4);
 
@@ -748,12 +749,34 @@ mod tests {
 
         // Switching back to Arrow collapses smoothly back to dot.
         morph.set_target(CursorKind::Arrow, None);
-        assert!(morph.is_animating(false));
+        assert!(morph.is_animating());
         for _ in 0..20 {
-            morph.update(false, 0.016);
+            morph.update(0.016);
         }
         assert!(morph.progress() < 1e-4);
-        assert!(!morph.is_animating(false));
+        assert!(!morph.is_animating());
+    }
+
+    #[test]
+    fn left_click_never_forces_arrow_to_morph() {
+        let mut morph = CursorMorph::new(5.0);
+        morph.set_target(CursorKind::Arrow, None);
+
+        // A left-button press used to be passed as `is_dragging` and forced progress to 1.0.
+        // The morph input no longer carries button state; stationary Arrow stays at the clean dot.
+        let _left_button_down = true;
+        for _ in 0..12 {
+            assert_eq!(morph.update(1.0 / 60.0), 0.0);
+        }
+        assert!(!morph.is_animating());
+
+        // A semantic target remains fully morphed even while the same left button is held.
+        morph.set_target(CursorKind::IBeam, None);
+        for _ in 0..12 {
+            morph.update(1.0 / 60.0);
+        }
+        assert!((morph.progress() - 1.0).abs() < 1e-4);
+        assert!(!morph.is_animating());
     }
 
     #[test]

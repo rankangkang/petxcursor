@@ -5,6 +5,7 @@ pub mod controller;
 pub mod cursor_morph;
 pub mod ipc;
 pub mod motion;
+pub mod pointer_physics;
 pub mod pose;
 pub mod recovery;
 pub mod state_machine;

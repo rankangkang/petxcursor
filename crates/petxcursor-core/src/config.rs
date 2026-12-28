@@ -17,6 +17,42 @@ pub enum CursorMode {
     Replace,
 }
 
+/// User-selectable pointer appearance; `System` keeps the native cursor while custom styles
+/// replace it with a rendered pointer that can morph back to semantic OS cursors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerStyle {
+    #[default]
+    System,
+    SoftDot,
+    LaserDot,
+    YarnBall,
+    Bone,
+}
+
+impl PointerStyle {
+    pub const ALL: [PointerStyle; 5] = [
+        Self::System,
+        Self::SoftDot,
+        Self::LaserDot,
+        Self::YarnBall,
+        Self::Bone,
+    ];
+
+    #[inline]
+    pub const fn cursor_mode(self) -> CursorMode {
+        match self {
+            Self::System => CursorMode::Companion,
+            Self::SoftDot | Self::LaserDot | Self::YarnBall | Self::Bone => CursorMode::Replace,
+        }
+    }
+
+    #[inline]
+    pub const fn is_custom(self) -> bool {
+        !matches!(self, Self::System)
+    }
+}
+
 /// How the companion yields visual space around the cursor and interactive surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,7 +143,11 @@ pub fn detect_env_language() -> Option<ResolvedLanguage> {
 pub struct AppConfig {
     pub schema_version: u32,
     pub active_pack_id: String,
-    pub cursor_mode: CursorMode,
+    pub pointer_style: PointerStyle,
+    #[serde(default = "default_pointer_scale")]
+    pub pointer_scale: f32,
+    #[serde(default = "default_true")]
+    pub pointer_semantic_morph: bool,
     pub scale: f32,
     pub offset: [f32; 2],
     pub follow_distance: f32,
@@ -149,6 +189,11 @@ fn default_true() -> bool {
 }
 
 #[inline]
+fn default_pointer_scale() -> f32 {
+    1.0
+}
+
+#[inline]
 fn default_occlusion_opacity() -> f32 {
     0.30
 }
@@ -168,7 +213,9 @@ impl Default for AppConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             active_pack_id: DEFAULT_PACK_ID.to_string(),
-            cursor_mode: CursorMode::Companion,
+            pointer_style: PointerStyle::System,
+            pointer_scale: default_pointer_scale(),
+            pointer_semantic_morph: true,
             scale: 1.0,
             offset: [0.0, 0.0],
             follow_distance: 1.0,
@@ -217,6 +264,11 @@ pub enum ConfigError {
 }
 
 impl AppConfig {
+    #[inline]
+    pub const fn cursor_mode(&self) -> CursorMode {
+        self.pointer_style.cursor_mode()
+    }
+
     /// Clamps numerical settings and normalizes schema version/defaults after deserialization.
     pub fn sanitize(&mut self) {
         if self.schema_version == 0 || self.schema_version > CONFIG_SCHEMA_VERSION {
@@ -225,6 +277,7 @@ impl AppConfig {
         if self.active_pack_id.trim().is_empty() {
             self.active_pack_id = DEFAULT_PACK_ID.to_string();
         }
+        self.pointer_scale = sanitize_finite(self.pointer_scale, 1.0, 0.70, 1.60);
         self.scale = sanitize_finite(self.scale, 1.0, 0.4, 3.0);
         self.offset[0] = sanitize_finite(self.offset[0], 0.0, -256.0, 256.0);
         self.offset[1] = sanitize_finite(self.offset[1], 0.0, -256.0, 256.0);
@@ -354,7 +407,10 @@ mod tests {
         let path = dir.path().join("config.toml");
         let cfg = AppConfig::load_from_path(&path).expect("load default");
         assert_eq!(cfg, AppConfig::default());
-        assert_eq!(cfg.cursor_mode, CursorMode::Companion);
+        assert_eq!(cfg.pointer_style, PointerStyle::System);
+        assert_eq!(cfg.cursor_mode(), CursorMode::Companion);
+        assert_eq!(cfg.pointer_scale, 1.0);
+        assert!(cfg.pointer_semantic_morph);
     }
 
     #[test]
@@ -364,7 +420,8 @@ mod tests {
 
         let cfg = AppConfig {
             active_pack_id: "builtin-orange-cat".to_string(),
-            cursor_mode: CursorMode::Replace,
+            pointer_style: PointerStyle::YarnBall,
+            pointer_scale: 9.0, // out of range -> should clamp to 1.60
             scale: 99.0,        // out of range -> should clamp to 3.0
             sound_volume: -1.5, // should clamp to 0.0
             blacklist_apps: vec!["Blender".to_string(), "Valorant".to_string()],
@@ -375,7 +432,9 @@ mod tests {
         let loaded = AppConfig::load_from_path(&path).expect("reload");
 
         assert_eq!(loaded.active_pack_id, "builtin-orange-cat");
-        assert_eq!(loaded.cursor_mode, CursorMode::Replace);
+        assert_eq!(loaded.pointer_style, PointerStyle::YarnBall);
+        assert_eq!(loaded.cursor_mode(), CursorMode::Replace);
+        assert_eq!(loaded.pointer_scale, 1.60);
         assert_eq!(loaded.scale, 3.0);
         assert_eq!(loaded.sound_volume, 0.0);
         assert_eq!(loaded.blacklist_apps, vec!["Blender", "Valorant"]);
@@ -404,6 +463,9 @@ mod tests {
         assert!(!loaded.occlusion_on_rest);
         assert!(loaded.text_auto_shrink);
         assert_eq!(loaded.text_shrink_scale, 0.62);
+        assert_eq!(loaded.pointer_style, PointerStyle::System);
+        assert_eq!(loaded.pointer_scale, 1.0);
+        assert!(loaded.pointer_semantic_morph);
 
         let mut cfg = AppConfig {
             follow_distance: 99.0,
@@ -456,6 +518,48 @@ mod tests {
         non_finite.sanitize();
         assert_eq!(non_finite.occlusion_opacity, 0.30);
         assert_eq!(non_finite.text_shrink_scale, 0.62);
+    }
+
+    #[test]
+    fn pointer_scale_clamps_out_of_range_and_non_finite_values() {
+        let mut low = AppConfig {
+            pointer_scale: 0.1,
+            ..Default::default()
+        };
+        low.sanitize();
+        assert_eq!(low.pointer_scale, 0.70);
+
+        let mut high = AppConfig {
+            pointer_scale: 4.0,
+            ..Default::default()
+        };
+        high.sanitize();
+        assert_eq!(high.pointer_scale, 1.60);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = AppConfig {
+                pointer_scale: bad,
+                ..Default::default()
+            };
+            cfg.sanitize();
+            assert_eq!(cfg.pointer_scale, 1.0);
+        }
+    }
+
+    #[test]
+    fn pointer_style_maps_to_runtime_cursor_mode() {
+        assert_eq!(PointerStyle::ALL.len(), 5);
+        assert_eq!(PointerStyle::System.cursor_mode(), CursorMode::Companion);
+        assert!(!PointerStyle::System.is_custom());
+        for style in [
+            PointerStyle::SoftDot,
+            PointerStyle::LaserDot,
+            PointerStyle::YarnBall,
+            PointerStyle::Bone,
+        ] {
+            assert_eq!(style.cursor_mode(), CursorMode::Replace);
+            assert!(style.is_custom());
+        }
     }
 
     #[test]
