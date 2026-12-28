@@ -4,7 +4,7 @@ use crate::hotkey::HotkeyController;
 use crate::settings_proc::SettingsProcessManager;
 use crate::tray::{TrayCommand, TrayController, TrayStateSnapshot};
 use directories::ProjectDirs;
-use petxcursor_core::config::{AppConfig, CursorMode};
+use petxcursor_core::config::{AppConfig, CursorMode, PointerStyle};
 use petxcursor_core::ipc::SettingsToMain;
 use petxcursor_pack::export_pack_template;
 use petxcursor_platform::{
@@ -167,34 +167,37 @@ impl<
                         }
                     }
                 }
-                TrayCommand::ToggleCursorMode => {
-                    let target = match self.engine.cursor_mode() {
-                        CursorMode::Companion => CursorMode::Replace,
-                        CursorMode::Replace => CursorMode::Companion,
-                    };
-                    let actual = self.engine.set_cursor_mode(target, &mut self.cursor_ctrl);
-                    if actual != target {
+                TrayCommand::SelectPointerStyle(style) => {
+                    let actual = self.engine.set_pointer_style(style, &mut self.cursor_ctrl);
+                    if style.is_custom() && actual != CursorMode::Replace {
                         let reason = self
                             .engine
                             .degraded_reason()
                             .unwrap_or("unsupported on this host");
                         warn!(
-                            requested = ?target,
+                            requested = ?style,
                             actual = ?actual,
                             reason = %reason,
-                            "cursor mode switch degraded safely back to Companion"
+                            "pointer style switch degraded safely back to System"
                         );
                         append_log_entry(
                             &self.logs_dir,
                             &format!(
-                                "[warn] cursor mode switch to {target:?} degraded to {actual:?}: {reason}"
+                                "[warn] pointer style switch to {style:?} degraded to System: {reason}"
                             ),
                         );
                     } else {
-                        info!(cursor_mode = ?actual, "switched cursor mode via tray menu");
+                        info!(
+                            pointer_style = ?self.engine.config().pointer_style,
+                            cursor_mode = ?actual,
+                            "switched pointer style via tray menu"
+                        );
                         append_log_entry(
                             &self.logs_dir,
-                            &format!("[info] switched cursor mode -> {actual:?}"),
+                            &format!(
+                                "[info] switched pointer style -> {:?}",
+                                self.engine.config().pointer_style
+                            ),
                         );
                     }
                     self.sync_tray();
@@ -427,6 +430,7 @@ impl<
                         &format!("[warn] Replace mode degraded to Companion: {reason}"),
                     );
                     self.sync_tray();
+                    self.sync_settings_subprocess();
                     self.save_config();
                 }
                 TickControl::continue_after(outcome.next_interval_ms)
@@ -441,6 +445,7 @@ impl<
     fn tray_snapshot(&self) -> TrayStateSnapshot<'_> {
         TrayStateSnapshot {
             active_pack_id: self.engine.active_pack_id(),
+            pointer_style: self.engine.config().pointer_style,
             cursor_mode: self.engine.cursor_mode(),
             paused: self.engine.is_paused(),
             auto_paused_reason: self.engine.auto_paused_reason(),
@@ -469,6 +474,7 @@ impl<
     fn refresh_tray_menu(&mut self) {
         let snap = TrayStateSnapshot {
             active_pack_id: self.engine.active_pack_id(),
+            pointer_style: self.engine.config().pointer_style,
             cursor_mode: self.engine.cursor_mode(),
             paused: self.engine.is_paused(),
             auto_paused_reason: self.engine.auto_paused_reason(),
@@ -548,7 +554,11 @@ fn load_config(opts: &ResidentOptions) -> (AppConfig, Option<PathBuf>, Option<Pa
         config.active_pack_id = pack_id.clone();
     }
     if let Some(mode) = opts.initial_mode_override {
-        config.cursor_mode = mode;
+        config.pointer_style = match mode {
+            CursorMode::Companion => PointerStyle::System,
+            CursorMode::Replace if !config.pointer_style.is_custom() => PointerStyle::SoftDot,
+            CursorMode::Replace => config.pointer_style,
+        };
     }
     if let Some(scale) = opts.scale_override {
         config.scale = scale;
@@ -580,11 +590,11 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let hotkey = HotkeyController::register(&config.pause_hotkey);
     let audio = AudioController::new(config.sound_enabled, config.sound_volume);
     let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
-    let initial_mode = engine.config().cursor_mode;
-    if initial_mode == CursorMode::Replace {
-        let actual = engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl);
+    let initial_style = engine.config().pointer_style;
+    if initial_style.is_custom() {
+        let actual = engine.set_pointer_style(initial_style, &mut cursor_ctrl);
         if actual != CursorMode::Replace {
-            warn!("persisted Replace mode degraded to Companion on startup");
+            warn!("persisted custom pointer style degraded to System on startup");
         }
     }
 
@@ -599,6 +609,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
+        pointer_style: engine.config().pointer_style,
         cursor_mode: engine.cursor_mode(),
         paused: engine.is_paused(),
         auto_paused_reason: engine.auto_paused_reason(),
@@ -679,11 +690,11 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let hotkey = HotkeyController::register(&config.pause_hotkey);
     let audio = AudioController::new(config.sound_enabled, config.sound_volume);
     let mut engine = CompanionEngine::new(config, packs_dir.as_deref(), initial_input.cursor_pos);
-    let initial_mode = engine.config().cursor_mode;
-    if initial_mode == CursorMode::Replace {
-        let actual = engine.set_cursor_mode(CursorMode::Replace, &mut cursor_ctrl);
+    let initial_style = engine.config().pointer_style;
+    if initial_style.is_custom() {
+        let actual = engine.set_pointer_style(initial_style, &mut cursor_ctrl);
         if actual != CursorMode::Replace {
-            warn!("persisted Replace mode degraded to Companion on startup");
+            warn!("persisted custom pointer style degraded to System on startup");
         }
     }
 
@@ -697,6 +708,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
+        pointer_style: engine.config().pointer_style,
         cursor_mode: engine.cursor_mode(),
         paused: engine.is_paused(),
         auto_paused_reason: engine.auto_paused_reason(),

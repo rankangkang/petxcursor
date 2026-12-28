@@ -63,6 +63,7 @@ impl SettingsProcessManager {
                 active,
                 &MainToSettings::StatusUpdate {
                     active_pack_id: active_pack_id.to_string(),
+                    pointer_style: config.pointer_style,
                     cursor_mode,
                     paused,
                     auto_paused_reason,
@@ -133,6 +134,7 @@ impl SettingsProcessManager {
             &mut active,
             &MainToSettings::StatusUpdate {
                 active_pack_id: active_pack_id.to_string(),
+                pointer_style: config.pointer_style,
                 cursor_mode,
                 paused,
                 auto_paused_reason,
@@ -165,6 +167,7 @@ impl SettingsProcessManager {
                 active,
                 &MainToSettings::StatusUpdate {
                     active_pack_id: active_pack_id.to_string(),
+                    pointer_style: config.pointer_style,
                     cursor_mode,
                     paused,
                     auto_paused_reason,
@@ -310,7 +313,7 @@ mod tests {
             .arg("-c")
             .arg(
                 "read line; \
-                 printf '{\"type\":\"apply_config\",\"config\":{\"schema_version\":1,\"active_pack_id\":\"builtin-orange-cat\",\"cursor_mode\":\"companion\",\"scale\":1.5,\"offset\":[0.0,0.0],\"follow_distance\":1.0,\"follow_speed\":1.0,\"shadow_enabled\":true,\"effects_enabled\":true,\"low_power_idle\":true,\"sound_enabled\":true,\"sound_volume\":0.7,\"autostart\":false,\"pause_hotkey\":\"Ctrl+Alt+Shift+P\",\"pause_on_fullscreen\":true,\"blacklist_apps\":[],\"language\":\"auto\"}}\\n'; \
+                 printf '{\"type\":\"apply_config\",\"config\":{\"schema_version\":1,\"active_pack_id\":\"builtin-orange-cat\",\"pointer_style\":\"system\",\"pointer_scale\":1.0,\"pointer_semantic_morph\":true,\"scale\":1.5,\"offset\":[0.0,0.0],\"follow_distance\":1.0,\"follow_speed\":1.0,\"shadow_enabled\":true,\"effects_enabled\":true,\"low_power_idle\":true,\"sound_enabled\":true,\"sound_volume\":0.7,\"autostart\":false,\"pause_hotkey\":\"Ctrl+Alt+Shift+P\",\"pause_on_fullscreen\":true,\"blacklist_apps\":[],\"language\":\"auto\"}}\\n'; \
                  printf '{\"type\":\"closing\"}\\n'; \
                  read line2 || true",
             )

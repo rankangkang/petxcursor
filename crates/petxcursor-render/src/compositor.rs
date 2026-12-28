@@ -86,6 +86,8 @@ pub struct ProceduralRenderRequest {
     pub fx: bool,
     pub debug_bones: bool,
     pub pet_opacity: PetOpacityParams,
+    /// Optional toy pointer drawn beneath the procedural cat (paws on top).
+    pub under_pet_cursor: Option<CursorDrawParams>,
     /// Optional hotspot cursor overlay in Replace mode.
     pub cursor_overlay: Option<CursorDrawParams>,
     /// Optional distant 3-ring hotspot cue dot `(logical_pos, alpha)` when cat lags cursor.
@@ -99,6 +101,7 @@ pub struct ProceduralRenderRequest {
 pub struct Compositor {
     pixmap: Option<Pixmap>,
     cursor_pixmap: Option<Pixmap>,
+    under_cursor_pixmap: Option<Pixmap>,
     reallocations: usize,
     rig3d: Rig3dRenderer,
     last_skeleton: Option<SkeletonDebug>,
@@ -115,6 +118,7 @@ impl Compositor {
         Self {
             pixmap: None,
             cursor_pixmap: None,
+            under_cursor_pixmap: None,
             reallocations: 0,
             rig3d: Rig3dRenderer::new(),
             last_skeleton: None,
@@ -284,15 +288,62 @@ impl Compositor {
         let skel_debug = self.rig3d.draw(pixmap, pose, &opts);
         self.last_skeleton = Some(skel_debug);
 
-        // 3. Fade the complete cat frame before drawing cursor-only overlays.
+        // 3. Fade the complete cat frame before compositing cursor layers so pointers stay crisp.
         apply_pet_opacity(pixmap, &req.pet_opacity, dpi);
 
-        // 4. Distant 3-ring hotspot cue dot when cat lags behind the pointer.
-        if let Some((pos, alpha)) = req.distant_hotspot {
-            draw_distant_hotspot_dot(pixmap, pos.x, pos.y, alpha, dpi);
+        // 4. Toy pointers behind/under the cat composite via DestinationOver:
+        //    an opaque cat naturally occludes the toy, while a hover-faded cat reveals it crisply.
+        if let Some(under_cursor) = &req.under_pet_cursor {
+            const UNDER_SCRATCH_LOGICAL: f32 = 128.0;
+            let scratch_phys = (UNDER_SCRATCH_LOGICAL * dpi).round().max(1.0) as u32;
+            let needs_under_alloc = self
+                .under_cursor_pixmap
+                .as_ref()
+                .is_none_or(|p| p.width() != scratch_phys || p.height() != scratch_phys);
+            if needs_under_alloc {
+                let pm = Pixmap::new(scratch_phys, scratch_phys)
+                    .ok_or(RenderError::AllocationFailed(scratch_phys, scratch_phys))?;
+                self.under_cursor_pixmap = Some(pm);
+            }
+            let under_pm = self
+                .under_cursor_pixmap
+                .as_mut()
+                .expect("under_cursor_pixmap ensured");
+            under_pm.fill(Color::TRANSPARENT);
+
+            let half_l = UNDER_SCRATCH_LOGICAL * 0.5;
+            let dst_x = ((under_cursor.hotspot_pos.x - half_l) * dpi).round() as i32;
+            let dst_y = ((under_cursor.hotspot_pos.y - half_l) * dpi).round() as i32;
+            let mut local_cursor = under_cursor.clone();
+            local_cursor.hotspot_pos = Vec2::new(
+                under_cursor.hotspot_pos.x - (dst_x as f32) / dpi,
+                under_cursor.hotspot_pos.y - (dst_y as f32) / dpi,
+            );
+            draw_cursor(under_pm, &local_cursor, dpi);
+
+            let paint = PixmapPaint {
+                opacity: 1.0,
+                blend_mode: tiny_skia::BlendMode::DestinationOver,
+                quality: FilterQuality::Nearest,
+            };
+            pixmap.draw_pixmap(
+                dst_x,
+                dst_y,
+                under_pm.as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
+            );
         }
 
-        // 5. Hotspot dot / morphed cursor silhouette drawn topmost in Replace mode.
+        // 5. Distant 3-ring hotspot cue dot when cat lags behind the pointer.
+        if req.cursor_overlay.is_none() && req.under_pet_cursor.is_none() {
+            if let Some((pos, alpha)) = req.distant_hotspot {
+                draw_distant_hotspot_dot(pixmap, pos.x, pos.y, alpha, dpi);
+            }
+        }
+
+        // 6. Hotspot dot / morphed cursor silhouette drawn topmost in Replace mode.
         if let Some(cursor) = &req.cursor_overlay {
             draw_cursor(pixmap, cursor, dpi);
         }
@@ -330,8 +381,10 @@ impl Compositor {
 
         let pixmap = self.cursor_pixmap.as_mut().expect("cursor pixmap ensured");
         pixmap.fill(Color::TRANSPARENT);
-        if let Some((pos, alpha)) = distant_hotspot {
-            draw_distant_hotspot_dot(pixmap, pos.x, pos.y, alpha, dpi_scale);
+        if !cursor_overlay.style.is_custom() {
+            if let Some((pos, alpha)) = distant_hotspot {
+                draw_distant_hotspot_dot(pixmap, pos.x, pos.y, alpha, dpi_scale);
+            }
         }
         draw_cursor(pixmap, cursor_overlay, dpi_scale);
         Ok(pixmap.as_ref())
@@ -444,7 +497,9 @@ pub fn rgba_to_bgra_in_place(bytes: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use petxcursor_core::config::PointerStyle;
     use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
+    use petxcursor_core::pointer_physics::PointerPhysicsSnapshot;
     use petxcursor_core::state_machine::{OverlayEffect, PetAction};
     use petxcursor_core::Direction8;
     use petxcursor_pack::{builtin_pack, BUILTIN_BLACK_CAT_ID};
@@ -471,10 +526,13 @@ mod tests {
             pet_opacity: PetOpacityParams::default(),
             cursor_overlay: Some(CursorDrawParams {
                 hotspot_pos: Vec2::new(150.0, 100.0),
+                style: PointerStyle::System,
+                pointer_scale: 1.0,
                 dot_radius: 5.0,
                 dot_rim: 2.5,
                 morph_t: morph.progress(),
                 shape_rows: morph.sample_rows(),
+                physics: PointerPhysicsSnapshot::default(),
             }),
             effects: vec![PositionedEffect {
                 origin: Vec2::new(125.0, 80.0),
@@ -536,10 +594,13 @@ mod tests {
         morph.set_progress(0.0);
         CursorDrawParams {
             hotspot_pos,
+            style: PointerStyle::System,
+            pointer_scale: 1.0,
             dot_radius: 5.0,
             dot_rim: 2.5,
             morph_t: 0.0,
             shape_rows: morph.sample_rows(),
+            physics: PointerPhysicsSnapshot::default(),
         }
     }
 
@@ -740,6 +801,41 @@ mod tests {
     }
 
     #[test]
+    fn custom_cursor_only_render_suppresses_distant_hotspot_ghost() {
+        let mut compositor = Compositor::new();
+        let distant = Some((Vec2::new(80.0, 20.0), 1.0));
+        let alpha_around_distant = |frame: &PixmapRef<'_>| -> u8 {
+            let mut max_alpha = 0;
+            for y in 18..23 {
+                for x in 78..83 {
+                    max_alpha =
+                        max_alpha.max(frame.pixels()[(y * frame.width() + x) as usize].alpha());
+                }
+            }
+            max_alpha
+        };
+
+        let system = cursor_params(Vec2::new(48.0, 48.0));
+        let system_alpha = {
+            let frame = compositor
+                .render_cursor_only((96, 96), 1.0, &system, distant)
+                .expect("system cursor-only");
+            alpha_around_distant(&frame)
+        };
+        assert!(system_alpha > 0);
+
+        let mut custom = cursor_params(Vec2::new(48.0, 48.0));
+        custom.style = PointerStyle::SoftDot;
+        let custom_alpha = {
+            let frame = compositor
+                .render_cursor_only((96, 96), 1.0, &custom, distant)
+                .expect("custom cursor-only");
+            alpha_around_distant(&frame)
+        };
+        assert_eq!(custom_alpha, 0);
+    }
+
+    #[test]
     fn procedural_3d_renderer_covers_all_coats_and_reuses_buffers() {
         use petxcursor_core::clips::{eval_clip, ClipId, DEFAULT_PAW_YAW};
 
@@ -764,6 +860,7 @@ mod tests {
                 fx: true,
                 debug_bones: coat == ProceduralCoat::Black,
                 pet_opacity: PetOpacityParams::default(),
+                under_pet_cursor: None,
                 cursor_overlay: None,
                 distant_hotspot: Some((Vec2::new(190.0, 140.0), 0.8)),
                 click_ripples: vec![ClickRipple {
@@ -793,6 +890,89 @@ mod tests {
             compositor.reallocations(),
             1,
             "pixmap must not reallocate across frames"
+        );
+    }
+
+    #[test]
+    fn under_pet_cursor_is_occluded_by_cat_while_cursor_overlay_stays_topmost() {
+        use petxcursor_core::clips::{eval_clip, ClipId};
+
+        let mut compositor = Compositor::new();
+        let mut pose = eval_clip(ClipId::Idle, 0.0, -0.35);
+        pose.root.yaw = -0.35;
+        let base_req = ProceduralRenderRequest {
+            logical_size: (240, 240),
+            dpi_scale: 1.0,
+            pet_pos: Vec2::new(120.0, 155.0),
+            pet_scale: 1.0,
+            coat: ProceduralCoat::Orange,
+            outline: true,
+            rim: true,
+            shadow: true,
+            fx: true,
+            debug_bones: false,
+            pet_opacity: PetOpacityParams::default(),
+            under_pet_cursor: None,
+            cursor_overlay: None,
+            distant_hotspot: None,
+            click_ripples: Vec::new(),
+        };
+        let baseline = compositor
+            .render_procedural(&pose, &base_req)
+            .expect("baseline procedural render")
+            .data()
+            .to_vec();
+
+        let mut solid_overlap = None;
+        'search: for y in 60..180 {
+            for x in 60..180 {
+                let solid = (y - 2..=y + 2)
+                    .all(|yy| (x - 2..=x + 2).all(|xx| baseline[(yy * 240 + xx) * 4 + 3] == 255));
+                if solid {
+                    solid_overlap = Some((x, y));
+                    break 'search;
+                }
+            }
+        }
+        let (cx, cy) = solid_overlap.expect("expected a solid opaque cat interior pixel");
+        let hotspot = Vec2::new(cx as f32 + 0.5, cy as f32 + 0.5);
+        let cursor = CursorDrawParams {
+            hotspot_pos: hotspot,
+            style: PointerStyle::LaserDot,
+            pointer_scale: 1.0,
+            dot_radius: 5.0,
+            dot_rim: 2.5,
+            morph_t: 0.0,
+            shape_rows: Vec::new(),
+            physics: PointerPhysicsSnapshot::default(),
+        };
+
+        let mut under_req = base_req.clone();
+        under_req.under_pet_cursor = Some(cursor.clone());
+        let under = compositor
+            .render_procedural(&pose, &under_req)
+            .expect("under-pet procedural render")
+            .data()
+            .to_vec();
+
+        let mut overlay_req = base_req.clone();
+        overlay_req.cursor_overlay = Some(cursor);
+        let overlay = compositor
+            .render_procedural(&pose, &overlay_req)
+            .expect("overlay procedural render")
+            .data()
+            .to_vec();
+
+        let i = (cy * 240 + cx) * 4;
+        assert_eq!(&baseline[i..i + 4], &under[i..i + 4]);
+        assert_ne!(
+            &baseline[i..i + 4],
+            &overlay[i..i + 4],
+            "cursor_overlay must draw on top of the opaque cat"
+        );
+        assert!(
+            under != baseline,
+            "under-pet cursor should remain visible outside the cat silhouette"
         );
     }
 }

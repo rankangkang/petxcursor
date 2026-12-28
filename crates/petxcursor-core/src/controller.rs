@@ -546,11 +546,21 @@ struct GrabState {
     g: f64,
     height: f64,
     dy: f64,
+    standoff: f64,
     off: f64,
     t: f64,
     until_ms: f64,
     x: f64,
     z: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LaserStalkState {
+    active: bool,
+    g: f64,
+    wiggle_t: f64,
+    cooldown: f64,
+    speed_boost: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -697,6 +707,8 @@ pub struct ControllerTickOutput {
     pub sleep_active: bool,
     pub grab_started: bool,
     pub grab_dropped: bool,
+    pub grip_weight: f32,
+    pub stalk_weight: f32,
     pub is_low_power: bool,
     pub petting_or_spinning: bool,
 }
@@ -787,6 +799,8 @@ pub struct CatController {
     reported_state: PetAction,
     meow: Option<MeowState>,
     grab: Option<GrabState>,
+    laser_stalk: LaserStalkState,
+    laser_stalk_prev_active: bool,
     roll: ScrollRollState,
 
     // Blending & continuous FX phases
@@ -907,6 +921,8 @@ impl CatController {
             reported_state: PetAction::Idle,
             meow: None,
             grab: None,
+            laser_stalk: LaserStalkState::default(),
+            laser_stalk_prev_active: false,
             roll: ScrollRollState::default(),
             blender,
             fx_phase: 0.0,
@@ -950,7 +966,17 @@ impl CatController {
 
     #[inline]
     fn effective_reach(&self) -> f64 {
-        (clip_facts().reach * self.follow_distance_mult).max(8.0)
+        let base = (clip_facts().reach * self.follow_distance_mult).max(8.0);
+        if let Some(g) = self.grab {
+            let grab_reach = (clip_facts().reach + g.standoff).max(8.0);
+            if g.on {
+                grab_reach
+            } else {
+                mix_f64(base, grab_reach, g.g)
+            }
+        } else {
+            base
+        }
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
@@ -1112,7 +1138,11 @@ impl CatController {
 
     #[inline]
     fn dodge_suppressed(&self) -> bool {
-        self.is_petting_or_spinning() || self.grab.is_some() || self.demo_orbit.is_some()
+        self.is_petting_or_spinning()
+            || self.grab.is_some()
+            || self.demo_orbit.is_some()
+            || self.laser_stalk.active
+            || self.laser_stalk.g > 0.02
     }
 
     #[inline]
@@ -1562,6 +1592,17 @@ impl CatController {
 
     /// Starts drag-stretch (`grab`) with optional lift height and duration cap.
     pub fn grab(&mut self, height: f64, dy: f64, until_ms: Option<f64>) -> bool {
+        self.grab_with_standoff(height, dy, 0.0, until_ms)
+    }
+
+    /// Starts or updates drag-stretch (`grab`) with a paw standoff beyond the base reach.
+    pub fn grab_with_standoff(
+        &mut self,
+        height: f64,
+        dy: f64,
+        standoff: f64,
+        until_ms: Option<f64>,
+    ) -> bool {
         if self.clip_state.clip == ClipId::SpinFall {
             return false;
         }
@@ -1584,6 +1625,7 @@ impl CatController {
             g: prev.map_or(0.0, |p| p.g),
             height,
             dy,
+            standoff,
             off: prev.map_or(0.0, |p| p.off),
             t: prev.map_or(0.0, |p| p.t),
             until_ms: until_ms.unwrap_or(f64::INFINITY),
@@ -1607,6 +1649,20 @@ impl CatController {
 
     pub fn is_grabbing(&self) -> bool {
         self.grab.as_ref().is_some_and(|g| g.on)
+    }
+
+    /// Starts or releases the LaserDot hunter crouch; releasing mid-stalk triggers a pounce.
+    pub fn set_laser_stalk(&mut self, active: bool) {
+        if active && !self.laser_stalk.active {
+            self.paw = None;
+            self.paw_queue.clear();
+            self.pending_clicks.clear();
+        }
+        self.laser_stalk.active = active;
+    }
+
+    pub fn is_laser_stalking(&self) -> bool {
+        self.laser_stalk.active
     }
 
     /// Triggers any of the 16 procedural clips directly (for settings preview, IPC, or demo).
@@ -1828,7 +1884,7 @@ impl CatController {
         allow_catchup: bool,
         cursor_feedforward: f64,
     ) -> f64 {
-        let speed_mult = self.follow_speed_mult;
+        let speed_mult = self.follow_speed_mult * (1.0 + 0.32 * self.laser_stalk.speed_boost);
         let responsiveness = self.follow_responsiveness.clamp(0.0, 1.0);
         if self.catchup_active && allow_catchup {
             let catchup_scale = 0.75 + 0.35 * responsiveness;
@@ -1893,7 +1949,7 @@ impl CatController {
     ) {
         let (cur_vx, cur_vy) = cursor_velocity;
         let reach = self.effective_reach();
-        let speed_mult = self.follow_speed_mult;
+        let speed_mult = self.follow_speed_mult * (1.0 + 0.32 * self.laser_stalk.speed_boost);
         let speed_sqrt = speed_mult.sqrt();
         let mut dx = tx - self.pos_x;
         let mut dz = tz - self.pos_z;
@@ -2719,6 +2775,30 @@ impl CatController {
             }
         }
 
+        // LaserDot stalk transitions: release mid-crouch pounces immediately.
+        let laser_released = self.laser_stalk_prev_active && !self.laser_stalk.active;
+        self.laser_stalk_prev_active = self.laser_stalk.active;
+        if laser_released
+            && self.laser_stalk.g > 0.35
+            && self.paw.is_none()
+            && self.clip_state.clip != ClipId::SpinFall
+        {
+            self.enqueue_paw(PawSide::Both);
+            self.startle_hop = self.startle_hop.max(0.82);
+            self.laser_stalk.wiggle_t = 0.0;
+            self.laser_stalk.cooldown = 0.0;
+        }
+        if self.laser_stalk.active
+            && matches!(
+                self.clip_state.clip,
+                ClipId::Sit | ClipId::LieDown | ClipId::Sleep | ClipId::Loading
+            )
+        {
+            self.switch_clip(ClipId::Idle, 0.14, 0.0);
+            self.gait = ClipId::Idle;
+            self.idle_phase = 0.0;
+        }
+
         if self.safe_ring_active() && Self::is_resting_clip(self.clip_state.clip) {
             let body_x = self.wx_to_px(self.pos_x);
             let body_y = self.wz_to_py(self.pos_z) - BODY_Y_OFFSET * self.scale;
@@ -2864,6 +2944,9 @@ impl CatController {
         }
         if self.paw.is_some() || !self.pending_clicks.is_empty() || self.demo_orbit.is_some() {
             self.still_sec = self.still_sec.min(0.05);
+        }
+        if self.laser_stalk.active {
+            self.still_sec = 0.0;
         }
 
         let want_loading = self.loading_flag || self.now_ms < self.loading_demo_until_ms;
@@ -3243,6 +3326,53 @@ impl CatController {
 
         // Evaluate base clip pose
         let clip_now = self.clip_state.clip;
+        if self.laser_stalk.active {
+            self.laser_stalk.cooldown = (self.laser_stalk.cooldown - dt).max(0.0);
+        }
+        let can_crouch = self.laser_stalk.active
+            && self.laser_stalk.cooldown <= 0.0
+            && clip_now == ClipId::Idle
+            && self.paw.is_none()
+            && self.grab.is_none()
+            && cur_speed < 140.0
+            && (wx - self.pos_x).hypot(wz - self.pos_z) < eff_reach + 95.0
+            && self.speed_smooth < 70.0;
+        if self.laser_stalk.active {
+            let target = if can_crouch { 1.0 } else { 0.0 };
+            self.laser_stalk.g += (target - self.laser_stalk.g) * exp_alpha(dt, 0.075);
+            if self.laser_stalk.g < 0.004 {
+                self.laser_stalk.g = 0.0;
+            }
+            if can_crouch && self.laser_stalk.g > 0.25 {
+                self.laser_stalk.wiggle_t += dt;
+                if self.laser_stalk.wiggle_t >= 0.85 {
+                    self.enqueue_paw(PawSide::Both);
+                    self.startle_hop = self.startle_hop.max(0.85);
+                    self.laser_stalk.wiggle_t = 0.0;
+                    self.laser_stalk.cooldown = 0.75;
+                }
+            } else if !can_crouch {
+                self.laser_stalk.wiggle_t = 0.0;
+            }
+            let boost_target = if can_crouch { 0.0 } else { 1.0 };
+            self.laser_stalk.speed_boost +=
+                (boost_target - self.laser_stalk.speed_boost) * exp_alpha(dt, 0.08);
+            if self.laser_stalk.speed_boost < 0.004 {
+                self.laser_stalk.speed_boost = 0.0;
+            }
+        } else {
+            self.laser_stalk.g += (0.0 - self.laser_stalk.g) * exp_alpha(dt, 0.075);
+            if self.laser_stalk.g < 0.004 {
+                self.laser_stalk.g = 0.0;
+            }
+            self.laser_stalk.speed_boost +=
+                (0.0 - self.laser_stalk.speed_boost) * exp_alpha(dt, 0.08);
+            if self.laser_stalk.speed_boost < 0.004 {
+                self.laser_stalk.speed_boost = 0.0;
+            }
+            self.laser_stalk.wiggle_t = 0.0;
+        }
+
         let mut pose = if clip_now == ClipId::Idle {
             if self.gait == ClipId::Idle {
                 eval_clip(
@@ -3302,8 +3432,9 @@ impl CatController {
         }
 
         // Overlay 2: Grab / Drag Stretch
+        let grab_near = self.screen_excess_to(wx, wz) < 42.0 * self.scale;
         if let Some(g) = &mut self.grab {
-            let near = (wx - self.pos_x).hypot(wz - self.pos_z) < eff_reach + 34.0;
+            let near = grab_near;
             g.t += dt;
             let want_g = if g.on && near && clip_now == ClipId::Idle {
                 1.0
@@ -3361,6 +3492,64 @@ impl CatController {
                     dleg.curl = mix_f64(dleg.curl, sleg.curl, gg);
                 }
             }
+        }
+
+        // Overlay 2b: LaserDot hunter crouch & butt-wiggle
+        if self.laser_stalk.g > 0.01 && self.grab.is_none() {
+            let sg = self.laser_stalk.g;
+            let wiggle_amp = smoothstep_f64(0.12, 0.32, self.laser_stalk.wiggle_t);
+            let wiggle = if self.reduced_motion {
+                0.0
+            } else {
+                (self.laser_stalk.wiggle_t * 16.0).sin() * wiggle_amp
+            };
+            let tail_flick = if self.reduced_motion {
+                0.0
+            } else {
+                (self.laser_stalk.wiggle_t * 11.0).sin()
+            };
+            let tail_flick_tip = if self.reduced_motion {
+                0.0
+            } else {
+                (self.laser_stalk.wiggle_t * 11.0 - 0.5).sin()
+            };
+
+            pose.pelvis.x = mix_f64(pose.pelvis.x, 2.8 * wiggle, sg);
+            pose.pelvis.y = mix_f64(pose.pelvis.y, 25.5, sg);
+            pose.pelvis.z = mix_f64(pose.pelvis.z, -18.5, sg);
+            pose.pelvis.roll = mix_f64(pose.pelvis.roll, 7.0 * DEG * wiggle, sg);
+
+            pose.chest.x = mix_f64(pose.chest.x, 0.5 * wiggle, sg);
+            pose.chest.y = mix_f64(pose.chest.y, 17.5, sg);
+            pose.chest.z = mix_f64(pose.chest.z, 13.5, sg);
+
+            pose.head.y = mix_f64(pose.head.y, 33.5, sg);
+            pose.head.z = mix_f64(pose.head.z, 24.5, sg);
+            pose.head.pitch = mix_f64(pose.head.pitch, 6.0 * DEG, sg);
+
+            pose.ear_l.pitch = mix_f64(pose.ear_l.pitch, -6.0 * DEG, sg);
+            pose.ear_l.splay = mix_f64(pose.ear_l.splay, 4.0 * DEG, sg);
+            pose.ear_r.pitch = mix_f64(pose.ear_r.pitch, -6.0 * DEG, sg);
+            pose.ear_r.splay = mix_f64(pose.ear_r.splay, 4.0 * DEG, sg);
+
+            pose.tail.lift = mix_f64(pose.tail.lift, -10.0 * DEG, sg);
+            pose.tail.curl_up = mix_f64(pose.tail.curl_up, 18.0 * DEG, sg);
+            pose.tail.side = mix_f64(pose.tail.side, 20.0 * DEG * tail_flick, sg);
+            pose.tail.curl_side = mix_f64(pose.tail.curl_side, 46.0 * DEG * tail_flick_tip, sg);
+
+            pose.leg_fl.x = mix_f64(pose.leg_fl.x, 10.5, sg);
+            pose.leg_fl.z = mix_f64(pose.leg_fl.z, 21.0, sg);
+            pose.leg_fr.x = mix_f64(pose.leg_fr.x, -10.5, sg);
+            pose.leg_fr.z = mix_f64(pose.leg_fr.z, 21.0, sg);
+            pose.leg_bl.z = mix_f64(pose.leg_bl.z, -19.5, sg);
+            pose.leg_br.z = mix_f64(pose.leg_br.z, -19.5, sg);
+        }
+
+        if self.laser_stalk.speed_boost > 0.05 && clip_now == ClipId::Idle {
+            let boost = self.laser_stalk.speed_boost;
+            pose.ear_l.pitch -= 8.0 * DEG * boost;
+            pose.ear_r.pitch -= 8.0 * DEG * boost;
+            pose.head.y -= 2.5 * boost;
         }
 
         // Overlay 3: Additive Meow
@@ -3516,8 +3705,9 @@ impl CatController {
         );
         let body_radius_px = (BODY_RADIUS * self.scale) as f32;
         let petting_or_spinning = self.is_petting_or_spinning();
-        let reach_sx = self.wx_to_px(self.pos_x + eff_reach * self.yaw.sin());
-        let reach_sy = self.wz_to_py(self.pos_z + eff_reach * self.yaw.cos());
+        let output_reach = self.effective_reach();
+        let reach_sx = self.wx_to_px(self.pos_x + output_reach * self.yaw.sin());
+        let reach_sy = self.wz_to_py(self.pos_z + output_reach * self.yaw.cos());
         let away_px = (reach_sx - self.cur_x).hypot(reach_sy - self.cur_y) as f32;
 
         let click_ripples = self
@@ -3548,10 +3738,15 @@ impl CatController {
             sleep_active: new_state == PetAction::Sleep,
             grab_started: std::mem::take(&mut self.pending_grab_started),
             grab_dropped: std::mem::take(&mut self.pending_grab_dropped),
+            grip_weight: self.grab.map_or(0.0, |g| g.g as f32),
+            stalk_weight: self.laser_stalk.g as f32,
             is_low_power: matches!(new_state, PetAction::Sleep | PetAction::Sit)
                 && !self.blender.is_active()
                 && self.meow.is_none()
-                && self.paw.is_none(),
+                && self.paw.is_none()
+                && self.grab.is_none()
+                && !self.laser_stalk.active
+                && self.laser_stalk.g <= 0.01,
             petting_or_spinning,
         }
     }
@@ -4380,6 +4575,168 @@ mod tests {
         assert!(
             max_move < 1.0,
             "cat dodged while Purr360 was active: {max_move:.2}px"
+        );
+    }
+
+    #[test]
+    fn grab_standoff_controls_reach_and_updates_without_restarting_grip() {
+        let pos = Vec2::new(400.0, 400.0);
+        let mut near = CatController::new(pos, 1.0);
+        near.set_follow_tuning(3.0, 1.0);
+        let mut far = CatController::new(pos, 1.0);
+        far.set_follow_tuning(0.3, 1.0);
+        let mut baseline = CatController::new(pos, 1.0);
+        baseline.set_follow_tuning(0.3, 1.0);
+
+        assert!(near.grab_with_standoff(12.0, 4.0, 9.0, None));
+        assert!(far.grab_with_standoff(12.0, 4.0, 9.0, None));
+        let grab_reach = (clip_facts().reach + 9.0).max(8.0);
+        assert!((near.effective_reach() - grab_reach).abs() < 1e-9);
+        assert!((far.effective_reach() - grab_reach).abs() < 1e-9);
+        assert!(baseline.effective_reach() < grab_reach);
+
+        let mut t = 0.0;
+        let mut max_grip = 0.0_f32;
+        let mut out = near.update(0.016, Some(t));
+        for _ in 0..24 {
+            t += 16.0;
+            near.pointer_move(pos.x as f64, pos.y as f64, Some(t));
+            out = near.update(0.016, Some(t));
+            max_grip = max_grip.max(out.grip_weight);
+        }
+        assert!(max_grip > 0.5, "grip only reached {max_grip}");
+        assert!(!out.is_low_power);
+        let before = near.grab.expect("active grab");
+
+        assert!(near.grab_with_standoff(20.0, 2.0, 13.0, None));
+        let after = near.grab.expect("updated grab");
+        assert_eq!(after.g, before.g);
+        assert_eq!(after.t, before.t);
+        assert_eq!(after.height, 20.0);
+        assert_eq!(after.dy, 2.0);
+        assert_eq!(after.standoff, 13.0);
+        assert!(!near.pending_grab_started);
+        assert!((near.effective_reach() - (clip_facts().reach + 13.0).max(8.0)).abs() < 1e-9);
+
+        let mut compat = CatController::new(pos, 1.0);
+        assert!(compat.grab(8.0, 0.0, None));
+        assert_eq!(compat.grab.expect("grab").standoff, 0.0);
+    }
+
+    #[test]
+    fn laser_stalk_wiggles_auto_pounces_and_release_pounces_mid_crouch() {
+        let pos = Vec2::new(400.0, 300.0);
+        let mut ctrl = CatController::new(pos, 1.0);
+        let mut t = 0.0;
+        ctrl.pointer_move(pos.x as f64, pos.y as f64, Some(t));
+        let _ = ctrl.update(0.016, Some(t));
+        ctrl.set_laser_stalk(true);
+        assert!(ctrl.is_laser_stalking());
+
+        let mut max_stalk = 0.0_f32;
+        let mut saw_wiggle = false;
+        let mut auto_pounce = None;
+        for _ in 0..80 {
+            t += 16.0;
+            ctrl.pointer_move(pos.x as f64, pos.y as f64, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            max_stalk = max_stalk.max(out.stalk_weight);
+            saw_wiggle |= ctrl.laser_stalk.wiggle_t > 0.2;
+            assert!(!out.is_low_power);
+            if out.state == PetAction::PawBoth {
+                auto_pounce = Some((out, ctrl.startle_hop, ctrl.paw, ctrl.laser_stalk.cooldown));
+                break;
+            }
+        }
+        assert!(max_stalk > 0.7, "crouch weight only reached {max_stalk}");
+        assert!(saw_wiggle, "auto-pounce fired before a visible butt wiggle");
+        let (out, startle_hop, paw, cooldown) =
+            auto_pounce.expect("stationary laser target should trigger auto-pounce");
+        assert_eq!(out.state, PetAction::PawBoth);
+        assert!(startle_hop > 0.7);
+        assert!(matches!(
+            paw,
+            Some(PawState {
+                side: PawSide::Both,
+                ..
+            })
+        ));
+        assert!((cooldown - 0.75).abs() < 1e-9);
+
+        let mut release = CatController::new(pos, 1.0);
+        let mut t2 = 0.0;
+        release.pointer_move(pos.x as f64, pos.y as f64, Some(t2));
+        let _ = release.update(0.016, Some(t2));
+        release.set_laser_stalk(true);
+        let mut held = release.update(0.016, Some(t2));
+        for _ in 0..9 {
+            t2 += 16.0;
+            release.pointer_move(pos.x as f64, pos.y as f64, Some(t2));
+            held = release.update(0.016, Some(t2));
+        }
+        assert!(held.stalk_weight > 0.35);
+        assert!(release.paw.is_none());
+        assert!(
+            held.stalk_weight < 0.95,
+            "should release before auto-pounce"
+        );
+
+        release.set_laser_stalk(false);
+        t2 += 16.0;
+        let pounced = release.update(0.016, Some(t2));
+        assert_eq!(pounced.state, PetAction::PawBoth);
+        assert!(release.startle_hop > 0.7);
+        assert_eq!(release.laser_stalk.wiggle_t, 0.0);
+        assert_eq!(release.laser_stalk.cooldown, 0.0);
+        assert!(matches!(
+            release.paw,
+            Some(PawState {
+                side: PawSide::Both,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn moving_laser_breaks_crouch_and_boosts_chase_speed() {
+        let start = Vec2::new(300.0, 300.0);
+        let target = Vec2::new(900.0, 300.0);
+        let mut stalk = CatController::new(start, 1.0);
+        let mut normal = CatController::new(start, 1.0);
+        for ctrl in [&mut stalk, &mut normal] {
+            ctrl.set_follow_tuning(1.0, 0.4);
+            ctrl.set_follow_responsiveness(0.15);
+        }
+        let mut t = 0.0;
+        let mut stalk_start = stalk.update(0.016, Some(t)).root_screen_pos;
+        let mut normal_start = normal.update(0.016, Some(t)).root_screen_pos;
+        stalk.set_laser_stalk(true);
+        for _ in 0..8 {
+            t += 16.0;
+            stalk.pointer_move(start.x as f64, start.y as f64, Some(t));
+            normal.pointer_move(start.x as f64, start.y as f64, Some(t));
+            stalk_start = stalk.update(0.016, Some(t)).root_screen_pos;
+            normal_start = normal.update(0.016, Some(t)).root_screen_pos;
+        }
+        assert!(stalk.laser_stalk.g > 0.5);
+
+        let mut stalk_end = stalk_start;
+        let mut normal_end = normal_start;
+        for _ in 0..16 {
+            t += 16.0;
+            stalk.pointer_move(target.x as f64, target.y as f64, Some(t));
+            normal.pointer_move(target.x as f64, target.y as f64, Some(t));
+            stalk_end = stalk.update(0.016, Some(t)).root_screen_pos;
+            normal_end = normal.update(0.016, Some(t)).root_screen_pos;
+        }
+        assert!(stalk.laser_stalk.g < 0.2);
+        assert!(stalk.laser_stalk.speed_boost > 0.5);
+
+        let stalk_moved = stalk_end.distance(stalk_start);
+        let normal_moved = normal_end.distance(normal_start);
+        assert!(
+            stalk_moved > normal_moved * 1.05,
+            "boosted chase should travel farther: stalk={stalk_moved:.3} normal={normal_moved:.3}"
         );
     }
 

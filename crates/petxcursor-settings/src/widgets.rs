@@ -1,8 +1,10 @@
+use crate::i18n::Lang;
 use crate::theme::palette;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
     StrokeKind, TextureId, Ui, Vec2,
 };
+use petxcursor_core::config::PointerStyle;
 use std::f32::consts::FRAC_PI_4;
 use std::ops::RangeInclusive;
 
@@ -59,6 +61,238 @@ pub fn pill_button(ui: &mut Ui, label: &str, active: bool) -> Response {
 /// Compact borderless warm pill button for secondary toolbars & tags.
 pub fn compact_pill_button(ui: &mut Ui, label: &str, active: bool) -> Response {
     pill_button_sized(ui, label, active, 30.0, 12.0, 12.5)
+}
+
+/// Shared bilingual pointer-style picker used by both Preferences and the Stage toolbar.
+pub fn pointer_style_picker(
+    ui: &mut Ui,
+    selected: &mut PointerStyle,
+    lang: Lang,
+    compact: bool,
+) -> bool {
+    let mut changed = false;
+    let height = if compact { 30.0 } else { 34.0 };
+    let pad_x = if compact { 11.0 } else { 14.0 };
+    let font_size = if compact { 12.5 } else { 13.5 };
+    let icon_size = 16.0;
+    let icon_gap = if compact { 6.0 } else { 7.0 };
+    let spacing = if compact { 6.0 } else { 8.0 };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(spacing, 6.0);
+        for style in PointerStyle::ALL {
+            let label = pointer_style_label(style, lang);
+            let font = FontId::proportional(font_size);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), palette::INK);
+            let width = (pad_x * 2.0 + icon_size + icon_gap + galley.size().x).max(height);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+            let active = *selected == style;
+            if resp.clicked() && !active {
+                *selected = style;
+                changed = true;
+            }
+
+            if ui.is_rect_visible(rect) {
+                let bg = if active {
+                    if resp.hovered() {
+                        palette::AMBER_HOVER
+                    } else {
+                        palette::AMBER
+                    }
+                } else if resp.is_pointer_button_down_on() {
+                    palette::LINE
+                } else if resp.hovered() {
+                    palette::PAPER_HOVER
+                } else {
+                    palette::PAPER
+                };
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same((height * 0.5).round() as u8),
+                    bg,
+                );
+
+                let icon_center = Pos2::new(rect.min.x + pad_x + icon_size * 0.5, rect.center().y);
+                paint_pointer_style_icon(ui.painter(), icon_center, icon_size, style);
+
+                let text_pos =
+                    Pos2::new(rect.min.x + pad_x + icon_size + icon_gap, rect.center().y);
+                let text_color = if active || resp.hovered() {
+                    palette::INK
+                } else {
+                    palette::INK_SUBTLE
+                };
+                if active {
+                    ui.painter().text(
+                        text_pos + Vec2::new(0.3, 0.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        font.clone(),
+                        text_color,
+                    );
+                }
+                ui.painter()
+                    .text(text_pos, Align2::LEFT_CENTER, label, font, text_color);
+            }
+
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(label);
+        }
+    });
+
+    changed
+}
+
+fn pointer_style_label(style: PointerStyle, lang: Lang) -> &'static str {
+    match style {
+        PointerStyle::System => lang.t("系统光标", "System"),
+        PointerStyle::SoftDot => lang.t("柔和圆点", "Soft dot"),
+        PointerStyle::LaserDot => lang.t("激光点", "Laser"),
+        PointerStyle::YarnBall => lang.t("毛线球", "Yarn ball"),
+        PointerStyle::Bone => lang.t("小骨头", "Bone"),
+    }
+}
+
+fn paint_pointer_style_icon(painter: &Painter, center: Pos2, size: f32, style: PointerStyle) {
+    match style {
+        PointerStyle::System => {
+            let p = |x: f32, y: f32| Pos2::new(center.x + x * size, center.y + y * size);
+            painter.add(Shape::convex_polygon(
+                vec![p(-0.34, -0.38), p(-0.34, 0.25), p(0.10, -0.04)],
+                palette::INK,
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [p(-0.12, 0.06), p(0.14, 0.40)],
+                Stroke::new(2.2, palette::INK),
+            );
+        }
+        PointerStyle::SoftDot => {
+            painter.circle_filled(
+                center,
+                size * 0.38,
+                Color32::from_rgba_unmultiplied(108, 110, 114, 34),
+            );
+            painter.circle_filled(
+                center,
+                size * 0.26,
+                Color32::from_rgba_unmultiplied(108, 110, 114, 132),
+            );
+        }
+        PointerStyle::LaserDot => {
+            painter.circle_filled(
+                center,
+                size * 0.42,
+                Color32::from_rgba_unmultiplied(255, 42, 42, 42),
+            );
+            painter.circle_filled(
+                center,
+                size * 0.28,
+                Color32::from_rgba_unmultiplied(255, 52, 52, 96),
+            );
+            painter.circle_filled(center, size * 0.17, Color32::from_rgb(255, 64, 58));
+            painter.circle_filled(
+                Pos2::new(center.x - size * 0.04, center.y - size * 0.05),
+                size * 0.07,
+                Color32::from_rgb(255, 238, 233),
+            );
+        }
+        PointerStyle::YarnBall => {
+            let yarn_gold = Color32::from_rgb(229, 179, 57);
+            let yarn_groove = Color32::from_rgb(168, 119, 24);
+            let tail_start = Pos2::new(center.x + size * 0.06, center.y + size * 0.28);
+            let tail_ctrl = Pos2::new(center.x + size * 0.28, center.y + size * 0.42);
+            let tail_end = Pos2::new(center.x + size * 0.46, center.y + size * 0.30);
+            let tail = quadratic_points(tail_start, tail_ctrl, tail_end, 8);
+            painter.add(Shape::line(tail.clone(), Stroke::new(2.4, palette::PAPER)));
+            painter.add(Shape::line(tail, Stroke::new(1.3, yarn_gold)));
+
+            let r = size * 0.31;
+            painter.circle_filled(center, r + 1.1, palette::PAPER);
+            painter.circle_filled(center, r, yarn_gold);
+
+            let lines = [
+                (
+                    Pos2::new(center.x - r * 0.72, center.y - r * 0.26),
+                    Pos2::new(center.x - r * 0.22, center.y - r * 0.44),
+                    Pos2::new(center.x + r * 0.05, center.y - r * 0.28),
+                ),
+                (
+                    Pos2::new(center.x - r * 0.72, center.y + r * 0.06),
+                    Pos2::new(center.x - r * 0.24, center.y + r * 0.42),
+                    Pos2::new(center.x + r * 0.26, center.y + r * 0.68),
+                ),
+                (
+                    Pos2::new(center.x - r * 0.14, center.y - r * 0.76),
+                    Pos2::new(center.x - r * 0.16, center.y - r * 0.04),
+                    Pos2::new(center.x + r * 0.28, center.y + r * 0.72),
+                ),
+                (
+                    Pos2::new(center.x + r * 0.22, center.y - r * 0.72),
+                    Pos2::new(center.x + r * 0.22, center.y),
+                    Pos2::new(center.x + r * 0.56, center.y + r * 0.56),
+                ),
+            ];
+            for &(a, b, c) in &lines {
+                painter.add(Shape::line(
+                    quadratic_points(a, b, c, 8),
+                    Stroke::new(1.0, yarn_groove),
+                ));
+            }
+            painter.circle_stroke(center, r, Stroke::new(0.8, yarn_groove));
+        }
+        PointerStyle::Bone => {
+            let angle = -0.384_f32;
+            let unit = size * 0.047;
+            let map = |x: f32, y: f32| -> Pos2 {
+                let (sin, cos) = angle.sin_cos();
+                Pos2::new(
+                    center.x + (x * cos - y * sin) * unit,
+                    center.y + (x * sin + y * cos) * unit,
+                )
+            };
+            let taupe = Color32::from_rgb(184, 167, 142);
+            let cream = Color32::from_rgb(247, 239, 224);
+            let expanded = |half_len: f32, half_h: f32, knob_r: f32, color: Color32| {
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        map(-half_len, -half_h),
+                        map(half_len, -half_h),
+                        map(half_len, half_h),
+                        map(-half_len, half_h),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+                for x in [-5.5_f32, 5.5] {
+                    for y in [-2.5_f32, 2.5] {
+                        painter.circle_filled(map(x, y), knob_r * unit, color);
+                    }
+                }
+            };
+            expanded(5.2 + 1.45, 2.35 + 1.45, 2.75 + 1.45, taupe);
+            expanded(5.2, 2.35, 2.75, cream);
+            painter.line_segment(
+                [map(-3.1, -1.15), map(3.1, -1.15)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+            );
+        }
+    }
+}
+
+fn quadratic_points(a: Pos2, b: Pos2, c: Pos2, segments: usize) -> Vec<Pos2> {
+    (0..=segments)
+        .map(|i| {
+            let t = i as f32 / segments as f32;
+            let u = 1.0 - t;
+            Pos2::new(
+                u * u * a.x + 2.0 * u * t * b.x + t * t * c.x,
+                u * u * a.y + 2.0 * u * t * b.y + t * t * c.y,
+            )
+        })
+        .collect()
 }
 
 fn pill_button_sized(

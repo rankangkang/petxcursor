@@ -2,23 +2,24 @@ use crate::i18n::{clip_label, direction_short_label, Lang};
 use crate::theme::palette;
 use crate::widgets::{
     icon_circle_button, paint_chevron_icon, paint_direction_arrow_icon, paint_play_pause_icon,
-    pill_button, segmented_control, studio_slider,
+    pill_button, pointer_style_picker, segmented_control, studio_slider,
 };
 use egui::{
     Color32, ColorImage, Pos2, Rect, Sense, Shape, TextureHandle, TextureOptions, Ui,
     Vec2 as EguiVec2,
 };
 use petxcursor_core::clips::{eval_clip, ClipId};
-use petxcursor_core::config::{AppConfig, CursorMode, OcclusionFadeStyle, OcclusionMode};
-use petxcursor_core::controller::{CatController, OcclusionInput, PawSide, SIN_ELEV};
+use petxcursor_core::config::{AppConfig, OcclusionFadeStyle, OcclusionMode, PointerStyle};
+use petxcursor_core::controller::{CatController, OcclusionInput, PawSide, COS_ELEV, SIN_ELEV};
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
+use petxcursor_core::pointer_physics::{PointerPhysics, PointerPhysicsSnapshot};
 use petxcursor_core::pose::wrap_angle_f64;
 use petxcursor_core::state_machine::{OverlayEffect, PetAction};
 use petxcursor_core::{Direction8, Vec2};
 use petxcursor_pack::LoadedPetPack;
 use petxcursor_render::{
-    Compositor, CursorDrawParams, PetOpacityParams, PositionedEffect, ProceduralCoat,
-    ProceduralRenderRequest, RenderRequest, SpotlightFade,
+    Compositor, PetOpacityParams, PositionedEffect, ProceduralCoat, ProceduralRenderRequest,
+    RenderRequest, SpotlightFade,
 };
 use std::f32::consts::FRAC_PI_4;
 use std::f64::consts::PI;
@@ -36,6 +37,12 @@ pub enum StageMode {
     Live,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StageEvents {
+    pub action: Option<PetAction>,
+    pub config_changed: bool,
+}
+
 /// Interactive real-time studio stage backed directly by `petxcursor-render::Compositor`
 /// and `petxcursor-core::CatController`.
 pub struct PetPreviewState {
@@ -47,16 +54,20 @@ pub struct PetPreviewState {
     pub elapsed: f32,
     pub manual_frame: Option<usize>,
     pub show_bones: bool,
-    pub cursor_kind: CursorKind,
 
     display_yaw: f64,
     target_yaw: f64,
     sim_cursor_local: Vec2,
+    sim_left_until_ms: Option<f64>,
     one_shot_until: Option<f32>,
     combo_count: u8,
     last_click_at: Option<Instant>,
-    live_grabbing: bool,
-    live_grab_anchor_y: f32,
+    live_hold_active: bool,
+    sim_left_down_prev: bool,
+    sim_left_press_ms: Option<f64>,
+    sim_left_press_pos: Vec2,
+    live_last_grip_weight: f32,
+    live_last_stalk_weight: f32,
     live_body_center_local: Option<Vec2>,
     live_body_radius: f32,
     live_petting_or_spinning: bool,
@@ -68,6 +79,8 @@ pub struct PetPreviewState {
     controller: CatController,
     compositor: Compositor,
     cursor_morph: CursorMorph,
+    pointer_physics: PointerPhysics,
+    pointer_snapshot: PointerPhysicsSnapshot,
     texture: Option<TextureHandle>,
 }
 
@@ -81,8 +94,11 @@ impl PetPreviewState {
     pub fn new() -> Self {
         let initial_dir = Direction8::SouthWest;
         let initial_yaw = direction_to_yaw(initial_dir);
+        let initial_cursor = Vec2::new(255.0, 210.0);
         let mut controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
         controller.set_bounds(440.0, 340.0);
+        let mut pointer_physics = PointerPhysics::new();
+        pointer_physics.reset(initial_cursor);
 
         Self {
             mode: StageMode::Inspect,
@@ -93,16 +109,20 @@ impl PetPreviewState {
             elapsed: 0.0,
             manual_frame: None,
             show_bones: false,
-            cursor_kind: CursorKind::Arrow,
 
             display_yaw: initial_yaw,
             target_yaw: initial_yaw,
-            sim_cursor_local: Vec2::new(255.0, 210.0),
+            sim_cursor_local: initial_cursor,
+            sim_left_until_ms: None,
             one_shot_until: None,
             combo_count: 0,
             last_click_at: None,
-            live_grabbing: false,
-            live_grab_anchor_y: 0.0,
+            live_hold_active: false,
+            sim_left_down_prev: false,
+            sim_left_press_ms: None,
+            sim_left_press_pos: Vec2::ZERO,
+            live_last_grip_weight: 0.0,
+            live_last_stalk_weight: 0.0,
             live_body_center_local: None,
             live_body_radius: 0.0,
             live_petting_or_spinning: false,
@@ -114,16 +134,26 @@ impl PetPreviewState {
             controller,
             compositor: Compositor::new(),
             cursor_morph: CursorMorph::new(5.0),
+            pointer_physics,
+            pointer_snapshot: PointerPhysicsSnapshot::default(),
             texture: None,
         }
     }
 
+    fn reset_live_hold(&mut self) {
+        self.live_hold_active = false;
+        self.sim_left_down_prev = false;
+        self.sim_left_press_ms = None;
+        self.sim_left_press_pos = Vec2::ZERO;
+        self.live_last_grip_weight = 0.0;
+        self.live_last_stalk_weight = 0.0;
+        self.controller.drop_grab();
+        self.controller.set_laser_stalk(false);
+        self.pointer_physics.set_cat_pressing(false);
+    }
+
     fn reset_occlusion_feedback(&mut self) {
-        if self.live_grabbing {
-            self.live_grabbing = false;
-            self.controller.drop_grab();
-        }
-        self.live_grab_anchor_y = 0.0;
+        self.reset_live_hold();
         self.live_body_center_local = None;
         self.live_body_radius = 0.0;
         self.live_petting_or_spinning = false;
@@ -131,6 +161,70 @@ impl PetPreviewState {
         self.current_shrink_mult = 1.0;
         self.controller
             .set_occlusion_input(OcclusionInput::default());
+    }
+
+    fn update_live_hold_interaction(&mut self, config: &AppConfig) {
+        if self.live_hold_active {
+            let stage_scale =
+                (1.35 * config.scale.clamp(0.6, 1.5) * self.current_shrink_mult) as f64;
+            match config.pointer_style {
+                PointerStyle::YarnBall => {
+                    let r = 8.8 * config.pointer_scale as f64;
+                    let height = (r * 1.45 / stage_scale).clamp(4.0, 34.0);
+                    let dy = r * COS_ELEV;
+                    let standoff = (r * 0.55 / stage_scale).clamp(1.0, 14.0);
+                    self.controller
+                        .grab_with_standoff(height, dy, standoff, None);
+                    self.controller.set_laser_stalk(false);
+                }
+                PointerStyle::Bone => {
+                    let s = config.pointer_scale as f64;
+                    let height = (4.2 * s / stage_scale).clamp(1.5, 16.0);
+                    let dy = 2.0 * s * COS_ELEV;
+                    let standoff = (3.5 * s / stage_scale).clamp(0.5, 10.0);
+                    self.controller
+                        .grab_with_standoff(height, dy, standoff, None);
+                    self.controller.set_laser_stalk(false);
+                }
+                PointerStyle::LaserDot => {
+                    self.controller.drop_grab();
+                    self.controller.set_laser_stalk(true);
+                }
+                PointerStyle::SoftDot => {
+                    self.controller.grab_with_standoff(2.0, 0.0, 0.0, None);
+                    self.controller.set_laser_stalk(false);
+                }
+                PointerStyle::System => {
+                    self.controller.drop_grab();
+                    self.controller.set_laser_stalk(false);
+                }
+            }
+        } else {
+            self.controller.drop_grab();
+            self.controller.set_laser_stalk(false);
+        }
+    }
+
+    fn update_stage_pointer_physics(
+        &mut self,
+        config: &AppConfig,
+        left_down: bool,
+        dt: f32,
+    ) -> bool {
+        if config.pointer_style.is_custom() {
+            self.pointer_snapshot = self.pointer_physics.update(
+                config.pointer_style,
+                self.sim_cursor_local,
+                left_down,
+                config.pointer_scale,
+                dt,
+            );
+            self.pointer_physics.is_active()
+        } else {
+            self.pointer_physics.reset(self.sim_cursor_local);
+            self.pointer_snapshot = PointerPhysicsSnapshot::default();
+            false
+        }
     }
 
     pub fn select_clip(&mut self, clip: ClipId) {
@@ -241,15 +335,15 @@ impl PetPreviewState {
 
     /// Renders the full 2-column Hero Studio Stage (left: 22° turntable stage;
     /// right: 16 action pills, transport scrubber, 8-direction vector compass, speed & `Show bones`).
-    /// Returns `Some(action)` when the user triggers an interaction to mirror live via IPC.
+    /// Returns emitted actions and whether the shared pointer-style picker changed config.
     pub fn ui(
         &mut self,
         ui: &mut Ui,
         pack: &LoadedPetPack,
-        config: &AppConfig,
+        config: &mut AppConfig,
         lang: Lang,
-    ) -> Option<PetAction> {
-        let mut emitted_action = None;
+    ) -> StageEvents {
+        let mut events = StageEvents::default();
 
         let now = Instant::now();
         let dt = now
@@ -288,14 +382,8 @@ impl PetPreviewState {
         // Keep Replace-mode cursor morph alive inside the stage.
         self.cursor_morph
             .set_dot_radius(pack.manifest.cursor.dot_radius);
-        self.cursor_morph.set_target(self.cursor_kind, None);
-        self.cursor_morph.update(
-            matches!(
-                self.clip,
-                ClipId::PawLeft | ClipId::PawRight | ClipId::PawBoth
-            ),
-            dt,
-        );
+        self.cursor_morph.set_target(CursorKind::Arrow, None);
+        self.cursor_morph.update(dt);
 
         let avail = ui.available_size();
         let right_w = 408.0_f32.min((avail.x * 0.44).max(340.0));
@@ -308,7 +396,9 @@ impl PetPreviewState {
                 EguiVec2::new(left_w, avail.y.max(460.0)),
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
-                    emitted_action = self.render_hero_stage(ui, pack, config, lang, dt, left_w);
+                    let stage_events = self.render_hero_stage(ui, pack, config, lang, dt, left_w);
+                    events.action = stage_events.action;
+                    events.config_changed = stage_events.config_changed;
                 },
             );
 
@@ -320,25 +410,30 @@ impl PetPreviewState {
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     if let Some(act) = self.render_inspector_panel(ui, pack, lang, right_w) {
-                        emitted_action = Some(act);
+                        events.action = Some(act);
                     }
                 },
             );
         });
 
-        emitted_action
+        if self.pointer_physics.is_active() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        events
     }
 
     fn render_hero_stage(
         &mut self,
         ui: &mut Ui,
         pack: &LoadedPetPack,
-        config: &AppConfig,
+        config: &mut AppConfig,
         lang: Lang,
         dt: f32,
         col_w: f32,
-    ) -> Option<PetAction> {
-        let mut emitted = None;
+    ) -> StageEvents {
+        let mut events = StageEvents::default();
         let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
         if self.mode != StageMode::Live || !is_procedural {
             self.reset_occlusion_feedback();
@@ -382,9 +477,22 @@ impl PetPreviewState {
                 );
             });
         });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(lang.t("指针样式", "Pointer style"))
+                .size(12.0)
+                .color(palette::INK_MUTED),
+        );
+        if pointer_style_picker(ui, &mut config.pointer_style, lang, true) {
+            events.config_changed = true;
+            self.reset_live_hold();
+            self.pointer_physics.reset(self.sim_cursor_local);
+            self.pointer_snapshot = PointerPhysicsSnapshot::default();
+            self.cursor_morph.set_progress(0.0);
+        }
         let live_active = self.mode == StageMode::Live && is_procedural;
 
-        ui.add_space(12.0);
+        ui.add_space(4.0);
 
         let stage_logical = (440u32, 340u32);
         let stage_dpi = 2.0f32;
@@ -402,6 +510,13 @@ impl PetPreviewState {
             Vec2::new(nx * stage_logical.0 as f32, ny * stage_logical.1 as f32)
         };
 
+        if let Some(hover_pos) = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos())
+        {
+            self.sim_cursor_local = to_logical(hover_pos);
+        }
+
         // Handle live pointer interactions inside the stage.
         let mut live_pointer_hovered = false;
         if live_active {
@@ -416,37 +531,47 @@ impl PetPreviewState {
                     local.y as f64,
                     Some(self.sim_time_ms),
                 );
+            }
 
-                if response.drag_started_by(egui::PointerButton::Primary) {
-                    self.live_grabbing = true;
-                    self.live_grab_anchor_y = local.y;
-                    self.controller.grab(14.0, 0.0, None);
-                } else if self.live_grabbing && response.dragged_by(egui::PointerButton::Primary) {
-                    let dy = (self.live_grab_anchor_y - local.y).clamp(-24.0, 34.0);
-                    let height = (14.0 + dy).clamp(0.0, 34.0);
-                    self.controller.grab(height as f64, dy as f64, None);
+            let global_primary_down = ui.input(|i| i.pointer.primary_down());
+            let primary_down = response.is_pointer_button_down_on()
+                || (self.sim_left_down_prev && global_primary_down);
+            let hold_was_active = self.live_hold_active;
+            if config.pointer_style.is_custom() && primary_down {
+                if !self.sim_left_down_prev || self.sim_left_press_ms.is_none() {
+                    self.sim_left_press_ms = Some(self.sim_time_ms);
+                    self.sim_left_press_pos = self.sim_cursor_local;
                 }
+                if let Some(press_ms) = self.sim_left_press_ms {
+                    if self.sim_time_ms - press_ms >= 160.0
+                        || self.sim_cursor_local.distance(self.sim_left_press_pos) >= 4.0
+                    {
+                        self.live_hold_active = true;
+                    }
+                }
+            } else {
+                self.sim_left_press_ms = None;
+                self.live_hold_active = false;
             }
-            if self.live_grabbing && !ui.input(|i| i.pointer.primary_down()) {
-                self.live_grabbing = false;
-                self.controller.drop_grab();
-            }
+            self.sim_left_down_prev = primary_down;
+            self.update_live_hold_interaction(config);
 
-            if response.clicked_by(egui::PointerButton::Primary) {
+            if !hold_was_active && response.clicked_by(egui::PointerButton::Primary) {
                 let p = response.interact_pointer_pos().map(to_logical);
                 self.controller
                     .press(PawSide::Left, p, Some(self.sim_time_ms));
-                emitted = Some(PetAction::PawLeft);
+                self.sim_left_until_ms = Some(self.sim_time_ms + 90.0);
+                events.action = Some(PetAction::PawLeft);
             } else if response.clicked_by(egui::PointerButton::Secondary) {
                 let p = response.interact_pointer_pos().map(to_logical);
                 self.controller
                     .press(PawSide::Right, p, Some(self.sim_time_ms));
-                emitted = Some(PetAction::PawRight);
+                events.action = Some(PetAction::PawRight);
             } else if response.clicked_by(egui::PointerButton::Middle) {
                 let p = response.interact_pointer_pos().map(to_logical);
                 self.controller
                     .press(PawSide::Both, p, Some(self.sim_time_ms));
-                emitted = Some(PetAction::PawBoth);
+                events.action = Some(PetAction::PawBoth);
             }
 
             if response.hovered() {
@@ -459,8 +584,10 @@ impl PetPreviewState {
                     );
                 }
             }
-            live_pointer_hovered =
-                response.hovered() || response.is_pointer_button_down_on() || self.live_grabbing;
+            live_pointer_hovered = response.hovered()
+                || response.is_pointer_button_down_on()
+                || self.live_hold_active
+                || self.sim_left_down_prev;
         } else {
             // Inspect mode: horizontal drag orbits the 360° turntable; click triggers 3-click paw combo!
             if response.dragged_by(egui::PointerButton::Primary) {
@@ -483,13 +610,14 @@ impl PetPreviewState {
                     _ => PetAction::PawBoth,
                 };
                 self.trigger_simulated(action, 0.55);
-                emitted = Some(action);
+                self.sim_left_until_ms = Some(self.sim_time_ms + 90.0);
+                events.action = Some(action);
             } else if response.clicked_by(egui::PointerButton::Secondary) {
                 self.trigger_simulated(PetAction::PawRight, 0.50);
-                emitted = Some(PetAction::PawRight);
+                events.action = Some(PetAction::PawRight);
             } else if response.clicked_by(egui::PointerButton::Middle) {
                 self.trigger_simulated(PetAction::PawBoth, 0.58);
-                emitted = Some(PetAction::PawBoth);
+                events.action = Some(PetAction::PawBoth);
             }
         }
 
@@ -513,32 +641,39 @@ impl PetPreviewState {
                     let dot_pos = turntable_dot_pos(disc_center, disc_rx, disc_ry, dir);
                     if pos.distance(dot_pos) < 18.0 {
                         self.set_direction(dir);
-                        emitted = None;
+                        events.action = None;
                         break;
                     }
                 }
             }
         }
 
+        let pointer_left_down = response.is_pointer_button_down_on()
+            || self.live_hold_active
+            || self.sim_left_down_prev
+            || self
+                .sim_left_until_ms
+                .is_some_and(|until| self.sim_time_ms < until);
+        if self.update_stage_pointer_physics(config, pointer_left_down, dt) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
         // Render the 3D procedural cat (or custom sprite-sheet pack) into our reusable HiDPI Pixmap.
         let rendered = if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
             if live_active {
-                let primary_down = response.is_pointer_button_down_on() || self.live_grabbing;
-                let interactive_kind = is_interactive_cursor(self.cursor_kind);
-                let target_shrink = if config.text_auto_shrink
-                    && live_pointer_hovered
-                    && matches!(self.cursor_kind, CursorKind::IBeam | CursorKind::Crosshair)
-                {
-                    config.text_shrink_scale
-                } else {
-                    1.0
-                };
+                let primary_down = pointer_left_down;
+                let interactive_kind = is_interactive_cursor(CursorKind::Arrow);
+                let target_shrink = 1.0;
                 self.current_shrink_mult = damp(self.current_shrink_mult, target_shrink, dt, 0.10);
                 let stage_scale =
                     (1.35 * config.scale.clamp(0.6, 1.5) * self.current_shrink_mult) as f64;
                 self.controller.set_scale(stage_scale);
 
-                let suppress = self.live_petting_or_spinning;
+                let toy_interacting_pre = self.live_hold_active
+                    || self.live_last_grip_weight > 0.05
+                    || self.live_last_stalk_weight > 0.05;
+                let suppress = self.live_petting_or_spinning || toy_interacting_pre;
                 let cursor_in_body = live_pointer_hovered
                     && !suppress
                     && config.occlusion_on_hover
@@ -563,8 +698,27 @@ impl PetPreviewState {
                 self.live_body_center_local = Some(out.body_center_screen);
                 self.live_body_radius = out.body_radius_px;
                 self.live_petting_or_spinning = out.petting_or_spinning;
+                self.live_last_grip_weight = out.grip_weight;
+                self.live_last_stalk_weight = out.stalk_weight;
+                let cat_pressing = matches!(
+                    config.pointer_style,
+                    PointerStyle::YarnBall | PointerStyle::Bone
+                ) && out.grip_weight > 0.15;
+                self.pointer_physics.set_cat_pressing(cat_pressing);
+                if out.paw_hit.is_some() {
+                    let mut swat_dir =
+                        (self.sim_cursor_local - out.root_screen_pos).normalized_or_zero();
+                    if swat_dir.length_sq() <= f32::EPSILON {
+                        swat_dir = Vec2::new(1.0, 0.0);
+                    }
+                    self.pointer_physics
+                        .on_paw_hit(config.pointer_style, swat_dir);
+                    self.pointer_snapshot = self.pointer_physics.snapshot();
+                }
 
-                let suppress_now = out.petting_or_spinning;
+                let toy_interacting_now =
+                    self.live_hold_active || out.grip_weight > 0.05 || out.stalk_weight > 0.05;
+                let suppress_now = out.petting_or_spinning || toy_interacting_now;
                 let cursor_distance = self.sim_cursor_local.distance(out.body_center_screen);
                 let hover_now = live_pointer_hovered
                     && !suppress_now
@@ -599,20 +753,8 @@ impl PetPreviewState {
                     interactive_hit_now,
                 );
 
-                let cursor_overlay =
-                    (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
-                        hotspot_pos: self.sim_cursor_local,
-                        dot_radius: pack.manifest.cursor.dot_radius,
-                        dot_rim: pack.manifest.cursor.dot_rim,
-                        morph_t: self.cursor_morph.progress(),
-                        shape_rows: self.cursor_morph.sample_rows(),
-                    });
-                let distant_hotspot =
-                    (config.cursor_mode == CursorMode::Replace && out.away_px > 48.0).then(|| {
-                        let alpha = ((out.away_px - 48.0) / 48.0).clamp(0.0, 1.0);
-                        (self.sim_cursor_local, alpha)
-                    });
-
+                // Do not draw a duplicate cursor inside the stage canvas: the live resident
+                // cursor overlay already renders the active pointer directly at the real cursor.
                 let proc_req = ProceduralRenderRequest {
                     logical_size: stage_logical,
                     dpi_scale: stage_dpi,
@@ -625,8 +767,9 @@ impl PetPreviewState {
                     fx: config.effects_enabled,
                     debug_bones: self.show_bones,
                     pet_opacity,
-                    cursor_overlay,
-                    distant_hotspot,
+                    under_pet_cursor: None,
+                    cursor_overlay: None,
+                    distant_hotspot: None,
                     click_ripples: out.click_ripples,
                 };
                 self.compositor.render_procedural(&out.pose, &proc_req)
@@ -647,15 +790,6 @@ impl PetPreviewState {
                     stage_logical.0 as f32 * 0.50,
                     stage_logical.1 as f32 * 0.725,
                 );
-                let cursor_overlay =
-                    (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
-                        hotspot_pos: Vec2::new(pet_anchor.x + 88.0, pet_anchor.y - 36.0),
-                        dot_radius: pack.manifest.cursor.dot_radius,
-                        dot_rim: pack.manifest.cursor.dot_rim,
-                        morph_t: self.cursor_morph.progress(),
-                        shape_rows: self.cursor_morph.sample_rows(),
-                    });
-
                 let proc_req = ProceduralRenderRequest {
                     logical_size: stage_logical,
                     dpi_scale: stage_dpi,
@@ -668,7 +802,8 @@ impl PetPreviewState {
                     fx: config.effects_enabled,
                     debug_bones: self.show_bones,
                     pet_opacity: PetOpacityParams::default(),
-                    cursor_overlay,
+                    under_pet_cursor: None,
+                    cursor_overlay: None,
                     distant_hotspot: None,
                     click_ripples: Vec::new(),
                 };
@@ -762,7 +897,7 @@ impl PetPreviewState {
                 .color(palette::INK_MUTED),
         );
 
-        emitted
+        events
     }
 
     fn render_inspector_panel(
@@ -963,6 +1098,7 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
         fx: false,
         debug_bones: false,
         pet_opacity: PetOpacityParams::default(),
+        under_pet_cursor: None,
         cursor_overlay: None,
         distant_hotspot: None,
         click_ripples: Vec::new(),
@@ -1252,6 +1388,7 @@ fn pet_opacity_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use petxcursor_core::config::PointerStyle;
     use petxcursor_pack::{builtin_pack, BUILTIN_BLACK_CAT_ID};
 
     #[test]
@@ -1333,5 +1470,101 @@ mod tests {
         assert!(is_interactive_cursor(CursorKind::IBeam));
         assert!(is_interactive_cursor(CursorKind::PointingHand));
         assert!(!is_interactive_cursor(CursorKind::Arrow));
+    }
+
+    #[test]
+    fn stage_pointer_physics_tracks_motion_press_release_and_idles_for_system_style() {
+        let mut state = PetPreviewState::new();
+        let mut config = AppConfig {
+            pointer_style: PointerStyle::SoftDot,
+            pointer_scale: 1.25,
+            ..Default::default()
+        };
+        state.sim_cursor_local = Vec2::new(100.0, 100.0);
+        state.pointer_physics.reset(state.sim_cursor_local);
+
+        for step in 1..=5 {
+            state.sim_cursor_local = Vec2::new(100.0 + step as f32 * 10.0, 100.0);
+            assert!(state.update_stage_pointer_physics(&config, true, 1.0 / 60.0));
+        }
+        assert!(state.pointer_snapshot.velocity.x > 0.0);
+        assert!(state.pointer_snapshot.press_scale < 1.0);
+
+        state.update_stage_pointer_physics(&config, false, 1.0 / 60.0);
+        assert!(state.pointer_snapshot.release_pulse > 0.9);
+        for _ in 0..16 {
+            state.update_stage_pointer_physics(&config, false, 1.0 / 60.0);
+        }
+        assert!(!state.pointer_physics.is_active());
+
+        config.pointer_style = PointerStyle::System;
+        assert!(!state.update_stage_pointer_physics(&config, true, 1.0 / 60.0));
+        assert!(!state.pointer_physics.is_active());
+        assert_eq!(state.pointer_snapshot, PointerPhysicsSnapshot::default());
+    }
+
+    #[test]
+    fn live_hold_dispatches_yarn_grab_and_laser_pounce() {
+        let cursor = Vec2::new(220.0, 225.0);
+        let mut t = 0.0;
+
+        let mut yarn = PetPreviewState::new();
+        yarn.controller.set_bounds(440.0, 340.0);
+        yarn.sim_cursor_local = cursor;
+        yarn.controller
+            .pointer_move(cursor.x as f64, cursor.y as f64, Some(t));
+        let _ = yarn.controller.update(0.016, Some(t));
+        let yarn_cfg = AppConfig {
+            pointer_style: PointerStyle::YarnBall,
+            ..Default::default()
+        };
+        yarn.live_hold_active = true;
+        yarn.update_live_hold_interaction(&yarn_cfg);
+        assert!(yarn.controller.is_grabbing());
+        let mut yarn_grip = 0.0;
+        for _ in 0..12 {
+            t += 16.0;
+            yarn.controller
+                .pointer_move(cursor.x as f64, cursor.y as f64, Some(t));
+            yarn_grip = yarn.controller.update(0.016, Some(t)).grip_weight;
+        }
+        assert!(yarn_grip > 0.5);
+
+        let mut laser = PetPreviewState::new();
+        laser.controller.set_bounds(440.0, 340.0);
+        laser.sim_cursor_local = cursor;
+        laser
+            .controller
+            .pointer_move(cursor.x as f64, cursor.y as f64, Some(t));
+        let _ = laser.controller.update(0.016, Some(t));
+        let laser_cfg = AppConfig {
+            pointer_style: PointerStyle::LaserDot,
+            ..Default::default()
+        };
+        laser.live_hold_active = true;
+        laser.update_live_hold_interaction(&laser_cfg);
+        assert!(laser.controller.is_laser_stalking());
+        let mut stalk = 0.0;
+        for _ in 0..12 {
+            t += 16.0;
+            laser
+                .controller
+                .pointer_move(cursor.x as f64, cursor.y as f64, Some(t));
+            stalk = laser.controller.update(0.016, Some(t)).stalk_weight;
+        }
+        assert!(stalk > 0.35);
+        laser.live_hold_active = false;
+        laser.update_live_hold_interaction(&laser_cfg);
+        t += 16.0;
+        let pounced = laser.controller.update(0.016, Some(t));
+        assert_eq!(pounced.state, PetAction::PawBoth);
+
+        let mut system = PetPreviewState::new();
+        system.controller.set_bounds(440.0, 340.0);
+        system.sim_cursor_local = cursor;
+        system.live_hold_active = true;
+        system.update_live_hold_interaction(&AppConfig::default());
+        assert!(!system.controller.is_grabbing());
+        assert!(!system.controller.is_laser_stalking());
     }
 }

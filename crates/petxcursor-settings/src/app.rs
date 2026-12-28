@@ -4,8 +4,8 @@ use crate::preview::{render_coat_avatar_image, PetPreviewState};
 use crate::theme::palette;
 use crate::widgets::{
     coat_avatar_button, compact_pill_button, draw_cat_logo_mark, ghost_circle_button,
-    hairline_section, paint_speaker_icon, pill_button, segmented_control, studio_slider,
-    studio_text_input, studio_toggle,
+    hairline_section, paint_speaker_icon, pill_button, pointer_style_picker, segmented_control,
+    studio_slider, studio_text_input, studio_toggle,
 };
 use crate::SoundAuditionCallback;
 use egui::{
@@ -13,8 +13,9 @@ use egui::{
     Vec2,
 };
 use petxcursor_core::blacklist::{COMMON_CREATIVE_APPS, COMMON_GAME_APPS};
-use petxcursor_core::config::{AppConfig, CursorMode, Language, OcclusionFadeStyle, OcclusionMode};
-use petxcursor_core::cursor_morph::CursorKind;
+use petxcursor_core::config::{
+    AppConfig, CursorMode, Language, OcclusionFadeStyle, OcclusionMode, PointerStyle,
+};
 use petxcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
@@ -59,6 +60,8 @@ pub struct SettingsApp {
     ipc: SettingsIpcBridge,
     on_test_sound: Option<SoundAuditionCallback>,
     resident_paused: bool,
+    resident_pointer_style: Option<PointerStyle>,
+    resident_cursor_mode: Option<CursorMode>,
     auto_paused_reason: Option<String>,
     autostart: Option<PlatformAutostart>,
     autostart_status_note: Option<String>,
@@ -110,6 +113,8 @@ impl SettingsApp {
             ipc,
             on_test_sound,
             resident_paused: false,
+            resident_pointer_style: None,
+            resident_cursor_mode: None,
             auto_paused_reason: None,
             autostart,
             autostart_status_note: None,
@@ -281,13 +286,16 @@ impl SettingsApp {
                 }
                 MainToSettings::StatusUpdate {
                     active_pack_id,
+                    pointer_style,
                     cursor_mode,
                     paused,
                     auto_paused_reason,
                 } => {
                     self.resident_paused = paused;
+                    self.resident_pointer_style = Some(pointer_style);
+                    self.resident_cursor_mode = Some(cursor_mode);
                     self.auto_paused_reason = auto_paused_reason;
-                    self.config.cursor_mode = cursor_mode;
+                    self.config.pointer_style = pointer_style;
                     if active_pack_id != self.config.active_pack_id {
                         self.config.active_pack_id = active_pack_id;
                         self.active_pack = load_pack_for_preview(
@@ -470,8 +478,13 @@ impl SettingsApp {
 
     fn render_stage_view(&mut self, ui: &mut Ui) {
         let lang = self.lang();
-        let emitted = self.preview.ui(ui, &self.active_pack, &self.config, lang);
-        if let Some(action) = emitted {
+        let events = self
+            .preview
+            .ui(ui, &self.active_pack, &mut self.config, lang);
+        if events.config_changed {
+            self.on_config_changed(true);
+        }
+        if let Some(action) = events.action {
             self.ipc.send(&SettingsToMain::PreviewAction { action });
         }
     }
@@ -493,59 +506,81 @@ impl SettingsApp {
                     ui.vertical(|ui| {
                         ui.set_width(max_w);
 
-                        // 1. Cursor Mode & Hotspot Cue
+                        // 1. Pointer Style
+                        let pointer_subtitle = if self.config.pointer_style.is_custom()
+                            && self.resident_pointer_style == Some(self.config.pointer_style)
+                            && self.resident_cursor_mode == Some(CursorMode::Companion)
+                        {
+                            lang.t(
+                                "当前环境无法隐藏系统光标，已安全回退到系统光标",
+                                "System cursor hiding is unavailable; safely using the native cursor",
+                            )
+                        } else {
+                            match self.config.pointer_style {
+                                PointerStyle::System => lang.t(
+                                    "保留系统光标，小猫在指针旁跟随互动",
+                                    "Keeps the native cursor while your pet follows alongside",
+                                ),
+                                PointerStyle::SoftDot => lang.t(
+                                    "隐藏系统光标，显示柔和圆点；暂停或异常时自动恢复系统光标",
+                                    "Replaces the cursor with a soft dot and restores the system cursor on pause or failure",
+                                ),
+                                PointerStyle::LaserDot => lang.t(
+                                    "隐藏系统光标，显示可拖尾、点击增强的红色激光点；异常时自动恢复",
+                                    "Replaces the cursor with a trailing red laser dot and restores the system cursor on failure",
+                                ),
+                                PointerStyle::YarnBall => lang.t(
+                                    "隐藏系统光标，显示随移动滚动、按压变形的毛线球；异常时自动恢复",
+                                    "Replaces the cursor with a rolling, squishy yarn ball and restores the system cursor on failure",
+                                ),
+                                PointerStyle::Bone => lang.t(
+                                    "隐藏系统光标，显示随移动摆动、点击轻弹的小骨头；异常时自动恢复",
+                                    "Replaces the cursor with a springy dog bone and restores the system cursor on failure",
+                                ),
+                            }
+                        };
                         hairline_section(
                             ui,
                             true,
-                            lang.t("光标模式", "Cursor"),
-                            Some(match self.config.cursor_mode {
-                                CursorMode::Companion => lang.t(
-                                    "保留系统光标，小猫在指针旁跟随互动",
-                                    "Keeps native cursor while your pet follows alongside",
-                                ),
-                                CursorMode::Replace => lang.t(
-                                    "隐藏系统光标，使用柔和热点圆点与自动恢复保护",
-                                    "Replaces native cursor with a soft hotspot cue",
-                                ),
-                            }),
+                            lang.t("指针样式", "Pointer style"),
+                            Some(pointer_subtitle),
                             |ui| {
-                                ui.horizontal(|ui| {
-                                    if segmented_control(
+                                if pointer_style_picker(
+                                    ui,
+                                    &mut self.config.pointer_style,
+                                    lang,
+                                    false,
+                                ) {
+                                    changed_immediate = true;
+                                }
+
+                                if self.config.pointer_style.is_custom() {
+                                    ui.add_space(10.0);
+                                    let slider_w = (max_w - 240.0).clamp(180.0, 380.0);
+                                    if slider_row(
                                         ui,
-                                        &mut self.config.cursor_mode,
-                                        &[
-                                            (CursorMode::Companion, lang.t("伴随模式", "Companion")),
-                                            (CursorMode::Replace, lang.t("替换光标", "Replace cursor")),
-                                        ],
-                                        36.0,
+                                        lang.t("指针大小", "Pointer size"),
+                                        &mut self.config.pointer_scale,
+                                        0.70..=1.60,
+                                        0.05,
+                                        slider_w,
+                                        |v| format!("{v:.2}x"),
+                                        &mut changed_slider,
                                     ) {
                                         changed_immediate = true;
                                     }
 
-                                    if self.config.cursor_mode == CursorMode::Replace {
-                                        ui.add_space(16.0);
-                                        ui.label(
-                                            RichText::new(lang.t("热点形态", "Hotspot"))
-                                                .size(13.0)
-                                                .color(palette::INK_MUTED),
-                                        );
-                                        for (kind, zh, en) in [
-                                            (CursorKind::Arrow, "圆点", "Dot"),
-                                            (CursorKind::IBeam, "输入", "I-Beam"),
-                                            (CursorKind::PointingHand, "手形", "Hand"),
-                                        ] {
-                                            if compact_pill_button(
-                                                ui,
-                                                lang.t(zh, en),
-                                                self.preview.cursor_kind == kind,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.preview.cursor_kind = kind;
-                                            }
-                                        }
+                                    if toggle_row(
+                                        ui,
+                                        lang.t(
+                                            "输入 / 缩放时自动切回系统光标",
+                                            "Auto-switch to native cursor (text / resize)",
+                                        ),
+                                        &mut self.config.pointer_semantic_morph,
+                                    ) {
+                                        changed_immediate = true;
                                     }
-                                });
+                                }
                             },
                         );
 
