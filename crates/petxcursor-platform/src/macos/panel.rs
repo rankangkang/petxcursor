@@ -57,6 +57,17 @@ pub struct MacOverlay {
 
 impl MacOverlay {
     pub fn new(mtm: MainThreadMarker) -> Result<Self, PlatformError> {
+        Self::new_with_level_offset(mtm, 0)
+    }
+
+    pub fn new_cursor_overlay(mtm: MainThreadMarker) -> Result<Self, PlatformError> {
+        Self::new_with_level_offset(mtm, 1)
+    }
+
+    fn new_with_level_offset(
+        mtm: MainThreadMarker,
+        level_offset: isize,
+    ) -> Result<Self, PlatformError> {
         let initial_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(160.0, 160.0));
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
 
@@ -81,7 +92,8 @@ impl MacOverlay {
         // `releasedWhenClosed` prevents double-free when `close()` runs in `Drop`.
         unsafe { panel.setReleasedWhenClosed(false) };
 
-        let overlay_level = CGWindowLevelForKey(CGWindowLevelKey::OverlayWindowLevelKey) as isize;
+        let overlay_level =
+            CGWindowLevelForKey(CGWindowLevelKey::OverlayWindowLevelKey) as isize + level_offset;
         panel.setLevel(overlay_level);
 
         panel.setCollectionBehavior(

@@ -9,16 +9,16 @@ use egui::{
     Vec2 as EguiVec2,
 };
 use petxcursor_core::clips::{eval_clip, ClipId};
-use petxcursor_core::config::{AppConfig, CursorMode};
-use petxcursor_core::controller::{CatController, PawSide, SIN_ELEV};
+use petxcursor_core::config::{AppConfig, CursorMode, OcclusionFadeStyle, OcclusionMode};
+use petxcursor_core::controller::{CatController, OcclusionInput, PawSide, SIN_ELEV};
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
 use petxcursor_core::pose::wrap_angle_f64;
 use petxcursor_core::state_machine::{OverlayEffect, PetAction};
 use petxcursor_core::{Direction8, Vec2};
 use petxcursor_pack::LoadedPetPack;
 use petxcursor_render::{
-    Compositor, CursorDrawParams, PositionedEffect, ProceduralCoat, ProceduralRenderRequest,
-    RenderRequest,
+    Compositor, CursorDrawParams, PetOpacityParams, PositionedEffect, ProceduralCoat,
+    ProceduralRenderRequest, RenderRequest, SpotlightFade,
 };
 use std::f32::consts::FRAC_PI_4;
 use std::f64::consts::PI;
@@ -57,6 +57,11 @@ pub struct PetPreviewState {
     last_click_at: Option<Instant>,
     live_grabbing: bool,
     live_grab_anchor_y: f32,
+    live_body_center_local: Option<Vec2>,
+    live_body_radius: f32,
+    live_petting_or_spinning: bool,
+    current_opacity: f32,
+    current_shrink_mult: f32,
     sim_time_ms: f64,
     last_frame_time: Instant,
 
@@ -98,6 +103,11 @@ impl PetPreviewState {
             last_click_at: None,
             live_grabbing: false,
             live_grab_anchor_y: 0.0,
+            live_body_center_local: None,
+            live_body_radius: 0.0,
+            live_petting_or_spinning: false,
+            current_opacity: 1.0,
+            current_shrink_mult: 1.0,
             sim_time_ms: 0.0,
             last_frame_time: Instant::now(),
 
@@ -106,6 +116,21 @@ impl PetPreviewState {
             cursor_morph: CursorMorph::new(5.0),
             texture: None,
         }
+    }
+
+    fn reset_occlusion_feedback(&mut self) {
+        if self.live_grabbing {
+            self.live_grabbing = false;
+            self.controller.drop_grab();
+        }
+        self.live_grab_anchor_y = 0.0;
+        self.live_body_center_local = None;
+        self.live_body_radius = 0.0;
+        self.live_petting_or_spinning = false;
+        self.current_opacity = 1.0;
+        self.current_shrink_mult = 1.0;
+        self.controller
+            .set_occlusion_input(OcclusionInput::default());
     }
 
     pub fn select_clip(&mut self, clip: ClipId) {
@@ -315,6 +340,9 @@ impl PetPreviewState {
     ) -> Option<PetAction> {
         let mut emitted = None;
         let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
+        if self.mode != StageMode::Live || !is_procedural {
+            self.reset_occlusion_feedback();
+        }
 
         // Top-left subtle stage mode switch: Inspect | Live (only procedural supports full Live CatController).
         ui.horizontal(|ui| {
@@ -334,6 +362,7 @@ impl PetPreviewState {
                         self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
                         self.controller.set_bounds(440.0, 340.0);
                     }
+                    self.reset_occlusion_feedback();
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -353,6 +382,7 @@ impl PetPreviewState {
                 );
             });
         });
+        let live_active = self.mode == StageMode::Live && is_procedural;
 
         ui.add_space(12.0);
 
@@ -373,7 +403,8 @@ impl PetPreviewState {
         };
 
         // Handle live pointer interactions inside the stage.
-        if self.mode == StageMode::Live && is_procedural {
+        let mut live_pointer_hovered = false;
+        if live_active {
             if let Some(hover_pos) = response
                 .hover_pos()
                 .or_else(|| response.interact_pointer_pos())
@@ -428,6 +459,8 @@ impl PetPreviewState {
                     );
                 }
             }
+            live_pointer_hovered =
+                response.hovered() || response.is_pointer_button_down_on() || self.live_grabbing;
         } else {
             // Inspect mode: horizontal drag orbits the 360° turntable; click triggers 3-click paw combo!
             if response.dragged_by(egui::PointerButton::Primary) {
@@ -489,11 +522,82 @@ impl PetPreviewState {
 
         // Render the 3D procedural cat (or custom sprite-sheet pack) into our reusable HiDPI Pixmap.
         let rendered = if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
-            if self.mode == StageMode::Live {
-                let stage_scale = (1.35 * config.scale.clamp(0.6, 1.5)) as f64;
+            if live_active {
+                let primary_down = response.is_pointer_button_down_on() || self.live_grabbing;
+                let interactive_kind = is_interactive_cursor(self.cursor_kind);
+                let target_shrink = if config.text_auto_shrink
+                    && live_pointer_hovered
+                    && matches!(self.cursor_kind, CursorKind::IBeam | CursorKind::Crosshair)
+                {
+                    config.text_shrink_scale
+                } else {
+                    1.0
+                };
+                self.current_shrink_mult = damp(self.current_shrink_mult, target_shrink, dt, 0.10);
+                let stage_scale =
+                    (1.35 * config.scale.clamp(0.6, 1.5) * self.current_shrink_mult) as f64;
                 self.controller.set_scale(stage_scale);
+
+                let suppress = self.live_petting_or_spinning;
+                let cursor_in_body = live_pointer_hovered
+                    && !suppress
+                    && config.occlusion_on_hover
+                    && self.live_body_center_local.is_some_and(|center| {
+                        self.sim_cursor_local.distance(center) < self.live_body_radius
+                    });
+                let interactive_hit = live_pointer_hovered
+                    && !suppress
+                    && config.occlusion_on_interactive_cursor
+                    && (interactive_kind || primary_down);
+                self.controller.set_occlusion_input(OcclusionInput {
+                    dodge_enabled: matches!(
+                        config.occlusion_mode,
+                        OcclusionMode::Dodge | OcclusionMode::DodgeAndFade
+                    ),
+                    interactive_cursor: interactive_hit,
+                    cursor_in_body,
+                });
+
                 let out = self.controller.update(dt as f64, Some(self.sim_time_ms));
                 self.clip = out.clip;
+                self.live_body_center_local = Some(out.body_center_screen);
+                self.live_body_radius = out.body_radius_px;
+                self.live_petting_or_spinning = out.petting_or_spinning;
+
+                let suppress_now = out.petting_or_spinning;
+                let cursor_distance = self.sim_cursor_local.distance(out.body_center_screen);
+                let hover_now = live_pointer_hovered
+                    && !suppress_now
+                    && config.occlusion_on_hover
+                    && cursor_distance < out.body_radius_px;
+                let interactive_hit_now = live_pointer_hovered
+                    && !suppress_now
+                    && config.occlusion_on_interactive_cursor
+                    && (interactive_kind || primary_down);
+                let rest_hit = config.occlusion_on_rest
+                    && matches!(out.state, PetAction::Sit | PetAction::Sleep);
+                let target_opacity = occlusion_target_opacity(
+                    config,
+                    hover_now,
+                    interactive_hit_now,
+                    cursor_distance < out.body_radius_px * 2.15,
+                    rest_hit,
+                );
+                let opacity_tau = if target_opacity < self.current_opacity {
+                    0.08
+                } else {
+                    0.18
+                };
+                self.current_opacity = damp(self.current_opacity, target_opacity, dt, opacity_tau);
+                let pet_opacity = pet_opacity_params(
+                    config,
+                    self.current_opacity,
+                    out.scale as f32,
+                    self.sim_cursor_local,
+                    rest_hit,
+                    hover_now,
+                    interactive_hit_now,
+                );
 
                 let cursor_overlay =
                     (config.cursor_mode == CursorMode::Replace).then(|| CursorDrawParams {
@@ -520,6 +624,7 @@ impl PetPreviewState {
                     shadow: config.shadow_enabled,
                     fx: config.effects_enabled,
                     debug_bones: self.show_bones,
+                    pet_opacity,
                     cursor_overlay,
                     distant_hotspot,
                     click_ripples: out.click_ripples,
@@ -562,6 +667,7 @@ impl PetPreviewState {
                     shadow: config.shadow_enabled,
                     fx: config.effects_enabled,
                     debug_bones: self.show_bones,
+                    pet_opacity: PetOpacityParams::default(),
                     cursor_overlay,
                     distant_hotspot: None,
                     click_ripples: Vec::new(),
@@ -605,6 +711,7 @@ impl PetPreviewState {
                 filter: pack.manifest.display.filter,
                 anchor: pack.manifest.display.anchor,
                 shadow,
+                pet_opacity: PetOpacityParams::default(),
                 cursor_overlay: None,
                 effects,
             };
@@ -855,6 +962,7 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
         shadow: false,
         fx: false,
         debug_bones: false,
+        pet_opacity: PetOpacityParams::default(),
         cursor_overlay: None,
         distant_hotspot: None,
         click_ripples: Vec::new(),
@@ -1055,6 +1163,92 @@ fn preview_effects_for(
     out
 }
 
+fn is_interactive_cursor(kind: CursorKind) -> bool {
+    matches!(
+        kind,
+        CursorKind::PointingHand
+            | CursorKind::IBeam
+            | CursorKind::Crosshair
+            | CursorKind::ResizeNS
+            | CursorKind::ResizeEW
+            | CursorKind::ResizeNWSE
+            | CursorKind::ResizeNESW
+    )
+}
+
+fn damp(current: f32, target: f32, dt: f32, tau: f32) -> f32 {
+    if !current.is_finite() {
+        return target;
+    }
+    current + (target - current) * (1.0 - (-dt / tau).exp())
+}
+
+fn occlusion_target_opacity(
+    config: &AppConfig,
+    hover_now: bool,
+    interactive_hit: bool,
+    interactive_near: bool,
+    rest_hit: bool,
+) -> f32 {
+    let target = config.occlusion_opacity;
+    match config.occlusion_mode {
+        OcclusionMode::Off | OcclusionMode::Dodge => 1.0,
+        OcclusionMode::Fade => {
+            if hover_now || interactive_hit {
+                target
+            } else if rest_hit {
+                target.max(0.45)
+            } else {
+                1.0
+            }
+        }
+        OcclusionMode::DodgeAndFade => {
+            if hover_now || (interactive_hit && interactive_near) {
+                target
+            } else if rest_hit {
+                target.max(0.45)
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+fn pet_opacity_params(
+    config: &AppConfig,
+    current_opacity: f32,
+    pet_scale: f32,
+    cursor_local: Vec2,
+    rest_hit: bool,
+    hover_now: bool,
+    interactive_hit: bool,
+) -> PetOpacityParams {
+    if config.occlusion_fade_style == OcclusionFadeStyle::Spotlight {
+        if current_opacity < 0.995 {
+            PetOpacityParams {
+                opacity: if rest_hit && !hover_now && !interactive_hit {
+                    current_opacity
+                } else {
+                    1.0
+                },
+                spotlight: Some(SpotlightFade {
+                    center_local: cursor_local,
+                    inner_radius: (28.0 * pet_scale).max(16.0),
+                    outer_radius: (86.0 * pet_scale).max(48.0),
+                    min_opacity: current_opacity,
+                }),
+            }
+        } else {
+            PetOpacityParams::default()
+        }
+    } else {
+        PetOpacityParams {
+            opacity: current_opacity,
+            spotlight: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,5 +1281,57 @@ mod tests {
 
         let avatar = render_coat_avatar_image(ProceduralCoat::Orange, 96);
         assert!(avatar.is_some());
+    }
+
+    #[test]
+    fn live_occlusion_feedback_matches_modes_spotlight_and_damping() {
+        let mut config = AppConfig {
+            occlusion_mode: OcclusionMode::Fade,
+            occlusion_opacity: 0.30,
+            occlusion_fade_style: OcclusionFadeStyle::Whole,
+            ..Default::default()
+        };
+        assert!((occlusion_target_opacity(&config, true, false, false, false) - 0.30).abs() < 1e-6);
+        assert!((occlusion_target_opacity(&config, false, true, false, false) - 0.30).abs() < 1e-6);
+        assert!((occlusion_target_opacity(&config, false, false, false, true) - 0.45).abs() < 1e-6);
+
+        config.occlusion_mode = OcclusionMode::DodgeAndFade;
+        assert!((occlusion_target_opacity(&config, false, true, false, false) - 1.0).abs() < 1e-6);
+        assert!((occlusion_target_opacity(&config, false, true, true, false) - 0.30).abs() < 1e-6);
+
+        config.occlusion_mode = OcclusionMode::Dodge;
+        assert!((occlusion_target_opacity(&config, true, true, true, true) - 1.0).abs() < 1e-6);
+
+        config.occlusion_fade_style = OcclusionFadeStyle::Spotlight;
+        let cursor = Vec2::new(10.0, 20.0);
+        let spotlight = pet_opacity_params(&config, 0.30, 1.5, cursor, false, true, false);
+        assert!((spotlight.opacity - 1.0).abs() < 1e-6);
+        let spot = spotlight.spotlight.expect("spotlight fade parameters");
+        assert!((spot.center_local.x - cursor.x).abs() < 1e-6);
+        assert!((spot.center_local.y - cursor.y).abs() < 1e-6);
+        assert!((spot.inner_radius - 42.0).abs() < 1e-4);
+        assert!((spot.outer_radius - 129.0).abs() < 1e-4);
+        assert!((spot.min_opacity - 0.30).abs() < 1e-6);
+
+        let resting = pet_opacity_params(&config, 0.45, 1.5, cursor, true, false, false);
+        assert!((resting.opacity - 0.45).abs() < 1e-6);
+
+        let mut state = PetPreviewState::new();
+        state.current_opacity = 0.30;
+        state.current_shrink_mult = 0.62;
+        state.live_petting_or_spinning = true;
+        state.reset_occlusion_feedback();
+        assert!((state.current_opacity - 1.0).abs() < 1e-6);
+        assert!((state.current_shrink_mult - 1.0).abs() < 1e-6);
+        assert!(!state.live_petting_or_spinning);
+        assert!(state.live_body_center_local.is_none());
+
+        let first_shrink = damp(1.0, 0.62, 1.0 / 60.0, 0.10);
+        let second_shrink = damp(first_shrink, 0.62, 1.0 / 60.0, 0.10);
+        assert!(first_shrink < 1.0 && first_shrink > 0.62);
+        assert!(second_shrink < first_shrink && second_shrink > 0.62);
+        assert!(is_interactive_cursor(CursorKind::IBeam));
+        assert!(is_interactive_cursor(CursorKind::PointingHand));
+        assert!(!is_interactive_cursor(CursorKind::Arrow));
     }
 }

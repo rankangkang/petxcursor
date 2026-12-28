@@ -17,6 +17,26 @@ pub enum CursorMode {
     Replace,
 }
 
+/// How the companion yields visual space around the cursor and interactive surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcclusionMode {
+    Off,
+    Fade,
+    Dodge,
+    #[default]
+    DodgeAndFade,
+}
+
+/// Visual treatment used when occlusion fading is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcclusionFadeStyle {
+    #[default]
+    Whole,
+    Spotlight,
+}
+
 /// UI localization preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +112,8 @@ pub struct AppConfig {
     pub offset: [f32; 2],
     pub follow_distance: f32,
     pub follow_speed: f32,
+    #[serde(default = "default_follow_responsiveness")]
+    pub follow_responsiveness: f32,
     pub shadow_enabled: bool,
     pub effects_enabled: bool,
     pub low_power_idle: bool,
@@ -103,6 +125,42 @@ pub struct AppConfig {
     pub pause_on_fullscreen: bool,
     pub blacklist_apps: Vec<String>,
     pub language: Language,
+    #[serde(default)]
+    pub occlusion_mode: OcclusionMode,
+    #[serde(default = "default_occlusion_opacity")]
+    pub occlusion_opacity: f32,
+    #[serde(default)]
+    pub occlusion_fade_style: OcclusionFadeStyle,
+    #[serde(default = "default_true")]
+    pub occlusion_on_hover: bool,
+    #[serde(default = "default_true")]
+    pub occlusion_on_interactive_cursor: bool,
+    #[serde(default)]
+    pub occlusion_on_rest: bool,
+    #[serde(default = "default_true")]
+    pub text_auto_shrink: bool,
+    #[serde(default = "default_text_shrink_scale")]
+    pub text_shrink_scale: f32,
+}
+
+#[inline]
+fn default_true() -> bool {
+    true
+}
+
+#[inline]
+fn default_occlusion_opacity() -> f32 {
+    0.30
+}
+
+#[inline]
+fn default_text_shrink_scale() -> f32 {
+    0.62
+}
+
+#[inline]
+fn default_follow_responsiveness() -> f32 {
+    0.85
 }
 
 impl Default for AppConfig {
@@ -115,6 +173,7 @@ impl Default for AppConfig {
             offset: [0.0, 0.0],
             follow_distance: 1.0,
             follow_speed: 1.0,
+            follow_responsiveness: default_follow_responsiveness(),
             shadow_enabled: true,
             effects_enabled: true,
             low_power_idle: true,
@@ -125,6 +184,14 @@ impl Default for AppConfig {
             pause_on_fullscreen: true,
             blacklist_apps: Vec::new(),
             language: Language::Auto,
+            occlusion_mode: OcclusionMode::DodgeAndFade,
+            occlusion_opacity: 0.30,
+            occlusion_fade_style: OcclusionFadeStyle::Whole,
+            occlusion_on_hover: true,
+            occlusion_on_interactive_cursor: true,
+            occlusion_on_rest: false,
+            text_auto_shrink: true,
+            text_shrink_scale: 0.62,
         }
     }
 }
@@ -163,7 +230,15 @@ impl AppConfig {
         self.offset[1] = sanitize_finite(self.offset[1], 0.0, -256.0, 256.0);
         self.follow_distance = sanitize_finite(self.follow_distance, 1.0, 0.3, 3.0);
         self.follow_speed = sanitize_finite(self.follow_speed, 1.0, 0.25, 3.0);
+        self.follow_responsiveness = sanitize_finite(
+            self.follow_responsiveness,
+            default_follow_responsiveness(),
+            0.0,
+            1.0,
+        );
         self.sound_volume = sanitize_finite(self.sound_volume, 0.7, 0.0, 1.0);
+        self.occlusion_opacity = sanitize_finite(self.occlusion_opacity, 0.30, 0.10, 0.85);
+        self.text_shrink_scale = sanitize_finite(self.text_shrink_scale, 0.62, 0.40, 0.95);
         if self.pause_hotkey.trim().is_empty() {
             self.pause_hotkey = "Ctrl+Alt+Shift+P".to_string();
         }
@@ -319,7 +394,16 @@ mod tests {
         let loaded = AppConfig::load_from_path(&path).expect("load legacy");
         assert_eq!(loaded.active_pack_id, "builtin-calico-cat");
         assert_eq!(loaded.follow_distance, 1.0);
+        assert_eq!(loaded.follow_responsiveness, 0.85);
         assert!(loaded.effects_enabled);
+        assert_eq!(loaded.occlusion_mode, OcclusionMode::DodgeAndFade);
+        assert_eq!(loaded.occlusion_opacity, 0.30);
+        assert_eq!(loaded.occlusion_fade_style, OcclusionFadeStyle::Whole);
+        assert!(loaded.occlusion_on_hover);
+        assert!(loaded.occlusion_on_interactive_cursor);
+        assert!(!loaded.occlusion_on_rest);
+        assert!(loaded.text_auto_shrink);
+        assert_eq!(loaded.text_shrink_scale, 0.62);
 
         let mut cfg = AppConfig {
             follow_distance: 99.0,
@@ -342,5 +426,61 @@ mod tests {
         std::fs::write(&legacy_path, "pause_in_fullscreen = false\n").expect("write");
         let loaded_legacy = AppConfig::load_from_path(&legacy_path).expect("load");
         assert!(!loaded_legacy.pause_on_fullscreen);
+    }
+
+    #[test]
+    fn occlusion_and_text_fields_clamp_and_default_non_finite_values() {
+        let mut low = AppConfig {
+            occlusion_opacity: 0.01,
+            text_shrink_scale: 0.1,
+            ..Default::default()
+        };
+        low.sanitize();
+        assert_eq!(low.occlusion_opacity, 0.10);
+        assert_eq!(low.text_shrink_scale, 0.40);
+
+        let mut high = AppConfig {
+            occlusion_opacity: 4.0,
+            text_shrink_scale: 9.0,
+            ..Default::default()
+        };
+        high.sanitize();
+        assert_eq!(high.occlusion_opacity, 0.85);
+        assert_eq!(high.text_shrink_scale, 0.95);
+
+        let mut non_finite = AppConfig {
+            occlusion_opacity: f32::NAN,
+            text_shrink_scale: f32::INFINITY,
+            ..Default::default()
+        };
+        non_finite.sanitize();
+        assert_eq!(non_finite.occlusion_opacity, 0.30);
+        assert_eq!(non_finite.text_shrink_scale, 0.62);
+    }
+
+    #[test]
+    fn follow_responsiveness_clamps_and_defaults_non_finite_values() {
+        let mut low = AppConfig {
+            follow_responsiveness: -0.5,
+            ..Default::default()
+        };
+        low.sanitize();
+        assert_eq!(low.follow_responsiveness, 0.0);
+
+        let mut high = AppConfig {
+            follow_responsiveness: 2.5,
+            ..Default::default()
+        };
+        high.sanitize();
+        assert_eq!(high.follow_responsiveness, 1.0);
+
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = AppConfig {
+                follow_responsiveness: invalid,
+                ..Default::default()
+            };
+            cfg.sanitize();
+            assert_eq!(cfg.follow_responsiveness, 0.85);
+        }
     }
 }

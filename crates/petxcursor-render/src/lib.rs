@@ -6,8 +6,8 @@ pub mod rig3d_fx;
 pub mod skeleton3d;
 
 pub use compositor::{
-    rgba_to_bgra_in_place, Compositor, ProceduralRenderRequest, RenderError, RenderRequest,
-    MAX_LOGICAL_CANVAS_SIZE,
+    rgba_to_bgra_in_place, Compositor, PetOpacityParams, ProceduralRenderRequest, RenderError,
+    RenderRequest, SpotlightFade, MAX_LOGICAL_CANVAS_SIZE,
 };
 pub use cursor_draw::{draw_cursor, CursorDrawParams};
 pub use effects::{draw_effects, PositionedEffect};

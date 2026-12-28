@@ -13,7 +13,7 @@ use egui::{
     Vec2,
 };
 use petxcursor_core::blacklist::{COMMON_CREATIVE_APPS, COMMON_GAME_APPS};
-use petxcursor_core::config::{AppConfig, CursorMode, Language};
+use petxcursor_core::config::{AppConfig, CursorMode, Language, OcclusionFadeStyle, OcclusionMode};
 use petxcursor_core::cursor_morph::CursorKind;
 use petxcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petxcursor_core::state_machine::PetAction;
@@ -597,6 +597,28 @@ impl SettingsApp {
                                     changed_immediate = true;
                                 }
 
+                                let mut responsiveness_pct =
+                                    (self.config.follow_responsiveness * 100.0).round();
+                                let mut responsiveness_changed = false;
+                                let responsiveness_released = slider_row(
+                                    ui,
+                                    lang.t("跟手程度", "Follow responsiveness"),
+                                    &mut responsiveness_pct,
+                                    0.0..=100.0,
+                                    5.0,
+                                    slider_w,
+                                    |v| format!("{v:.0}%"),
+                                    &mut responsiveness_changed,
+                                );
+                                if responsiveness_changed {
+                                    self.config.follow_responsiveness =
+                                        (responsiveness_pct / 100.0).clamp(0.0, 1.0);
+                                    changed_slider = true;
+                                }
+                                if responsiveness_released {
+                                    changed_immediate = true;
+                                }
+
                                 if slider_row(
                                     ui,
                                     lang.t("水平偏移 X", "Offset X"),
@@ -634,13 +656,169 @@ impl SettingsApp {
                                     self.config.scale = 1.0;
                                     self.config.follow_distance = 1.0;
                                     self.config.follow_speed = 1.0;
+                                    self.config.follow_responsiveness = 0.85;
                                     self.config.offset = [0.0, 0.0];
                                     changed_immediate = true;
                                 }
                             },
                         );
 
-                        // 3. Visuals & Audio
+                        // 3. Occlusion, Fade Style & Text Auto-Shrink
+                        hairline_section(
+                            ui,
+                            false,
+                            lang.t("遮挡与避让", "Occlusion & avoidance"),
+                            Some(lang.t(
+                                "避免猫猫遮挡按钮、文字与操作落点",
+                                "Keep buttons, text, and targets unobstructed",
+                            )),
+                            |ui| {
+                                let slider_w = (max_w - 240.0).clamp(180.0, 380.0);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(lang.t("避让模式", "Avoidance mode"))
+                                            .size(14.0)
+                                            .color(palette::INK),
+                                    );
+                                    ui.add_space(12.0);
+                                    if segmented_control(
+                                        ui,
+                                        &mut self.config.occlusion_mode,
+                                        &[
+                                            (OcclusionMode::Off, lang.t("关闭", "Off")),
+                                            (OcclusionMode::Fade, lang.t("半透明", "Fade")),
+                                            (OcclusionMode::Dodge, lang.t("让路", "Dodge")),
+                                            (
+                                                OcclusionMode::DodgeAndFade,
+                                                lang.t("让路+透明", "Smart"),
+                                            ),
+                                        ],
+                                        34.0,
+                                    ) {
+                                        changed_immediate = true;
+                                    }
+                                });
+
+                                let show_fade = matches!(
+                                    self.config.occlusion_mode,
+                                    OcclusionMode::Fade | OcclusionMode::DodgeAndFade
+                                );
+                                if show_fade {
+                                    ui.add_space(6.0);
+                                    let mut opacity_pct =
+                                        (self.config.occlusion_opacity * 100.0).round();
+                                    if slider_row(
+                                        ui,
+                                        lang.t("遮挡不透明度", "Occlusion opacity"),
+                                        &mut opacity_pct,
+                                        10.0..=85.0,
+                                        1.0,
+                                        slider_w,
+                                        |v| format!("{v:.0}%"),
+                                        &mut changed_slider,
+                                    ) {
+                                        self.config.occlusion_opacity =
+                                            (opacity_pct / 100.0).clamp(0.10, 0.85);
+                                        changed_immediate = true;
+                                    } else if changed_slider {
+                                        self.config.occlusion_opacity =
+                                            (opacity_pct / 100.0).clamp(0.10, 0.85);
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(lang.t("淡出样式", "Fade style"))
+                                                .size(14.0)
+                                                .color(palette::INK),
+                                        );
+                                        ui.add_space(12.0);
+                                        if segmented_control(
+                                            ui,
+                                            &mut self.config.occlusion_fade_style,
+                                            &[
+                                                (
+                                                    OcclusionFadeStyle::Whole,
+                                                    lang.t("整猫淡出", "Whole pet"),
+                                                ),
+                                                (
+                                                    OcclusionFadeStyle::Spotlight,
+                                                    lang.t("鼠标附近局部淡出", "Near cursor"),
+                                                ),
+                                            ],
+                                            34.0,
+                                        ) {
+                                            changed_immediate = true;
+                                        }
+                                    });
+                                }
+
+                                if self.config.occlusion_mode != OcclusionMode::Off {
+                                    ui.add_space(6.0);
+                                    if toggle_row(
+                                        ui,
+                                        lang.t(
+                                            "鼠标靠近猫身时避让",
+                                            "Avoid when pointer nears pet",
+                                        ),
+                                        &mut self.config.occlusion_on_hover,
+                                    ) {
+                                        changed_immediate = true;
+                                    }
+                                    if toggle_row(
+                                        ui,
+                                        lang.t(
+                                            "悬停按钮、文本或拖拽时避让",
+                                            "Avoid on links, text, or drag",
+                                        ),
+                                        &mut self.config.occlusion_on_interactive_cursor,
+                                    ) {
+                                        changed_immediate = true;
+                                    }
+                                    if show_fade
+                                        && toggle_row(
+                                            ui,
+                                            lang.t(
+                                                "静坐或睡觉时轻度半透明",
+                                                "Soft fade while resting",
+                                            ),
+                                            &mut self.config.occlusion_on_rest,
+                                        )
+                                    {
+                                        changed_immediate = true;
+                                    }
+                                }
+
+                                ui.add_space(6.0);
+                                if toggle_row(
+                                    ui,
+                                    lang.t(
+                                        "文本 / 精细区域自动缩小",
+                                        "Auto-shrink in text & precision zones",
+                                    ),
+                                    &mut self.config.text_auto_shrink,
+                                ) {
+                                    changed_immediate = true;
+                                }
+                                if self.config.text_auto_shrink
+                                    && slider_row(
+                                        ui,
+                                        lang.t("缩小比例", "Shrink scale"),
+                                        &mut self.config.text_shrink_scale,
+                                        0.40..=0.95,
+                                        0.02,
+                                        slider_w,
+                                        |v| format!("{v:.2}x"),
+                                        &mut changed_slider,
+                                    )
+                                {
+                                    changed_immediate = true;
+                                }
+                            },
+                        );
+
+                        // 4. Visuals & Audio
                         hairline_section(
                             ui,
                             false,
@@ -721,7 +899,7 @@ impl SettingsApp {
                             },
                         );
 
-                        // 4. Focus & App Blacklist
+                        // 5. Focus & App Blacklist
                         hairline_section(
                             ui,
                             false,
@@ -826,7 +1004,7 @@ impl SettingsApp {
                             },
                         );
 
-                        // 5. System & Hotkey
+                        // 6. System & Hotkey
                         hairline_section(
                             ui,
                             false,

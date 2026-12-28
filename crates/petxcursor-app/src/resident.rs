@@ -58,9 +58,15 @@ fn open_directory_in_file_manager(dir: &Path) {
     let _ = Command::new("explorer").arg(dir).spawn();
 }
 
-struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMonitor>
-{
+struct ResidentState<
+    O: PlatformOverlay,
+    O2: PlatformOverlay,
+    S: InputSampler,
+    C: CursorController,
+    F: ForegroundMonitor,
+> {
     overlay: O,
+    cursor_overlay: O2,
     sampler: S,
     cursor_ctrl: C,
     foreground: F,
@@ -76,8 +82,13 @@ struct ResidentState<O: PlatformOverlay, S: InputSampler, C: CursorController, F
     last_foreground_poll: Instant,
 }
 
-impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMonitor>
-    ResidentState<O, S, C, F>
+impl<
+        O: PlatformOverlay,
+        O2: PlatformOverlay,
+        S: InputSampler,
+        C: CursorController,
+        F: ForegroundMonitor,
+    > ResidentState<O, O2, S, C, F>
 {
     fn step(&mut self, lifecycle: PlatformLifecycleEvents) -> TickControl {
         let now = Instant::now();
@@ -89,16 +100,20 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
         self.last_tick = now;
 
         if lifecycle.any() {
-            self.engine.apply_lifecycle_events(
+            self.engine.apply_lifecycle_events_with_cursor_overlay(
                 &lifecycle,
                 &mut self.overlay,
+                Some(&mut self.cursor_overlay),
                 &mut self.cursor_ctrl,
             );
             if lifecycle.terminating {
                 self.audio.release_now();
                 self.settings_proc.shutdown();
-                self.engine
-                    .shutdown(&mut self.overlay, &mut self.cursor_ctrl);
+                self.engine.shutdown_with_cursor_overlay(
+                    &mut self.overlay,
+                    Some(&mut self.cursor_overlay),
+                    &mut self.cursor_ctrl,
+                );
                 self.save_config();
                 return TickControl::exit();
             }
@@ -107,10 +122,12 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
         // 1. Poll global pause/show hotkey (also immediately restores system cursor when pausing).
         if self.hotkey.poll_triggered() {
             let next_paused = !self.engine.is_paused();
-            if let Err(err) =
-                self.engine
-                    .set_paused(next_paused, &mut self.overlay, &mut self.cursor_ctrl)
-            {
+            if let Err(err) = self.engine.set_paused_with_cursor_overlay(
+                next_paused,
+                &mut self.overlay,
+                Some(&mut self.cursor_overlay),
+                &mut self.cursor_ctrl,
+            ) {
                 warn!(error = %err, "failed to toggle pause state from hotkey");
             } else {
                 info!(
@@ -186,9 +203,10 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
                 }
                 TrayCommand::TogglePaused => {
                     let next_paused = !self.engine.is_paused();
-                    if let Err(err) = self.engine.set_paused(
+                    if let Err(err) = self.engine.set_paused_with_cursor_overlay(
                         next_paused,
                         &mut self.overlay,
+                        Some(&mut self.cursor_overlay),
                         &mut self.cursor_ctrl,
                     ) {
                         warn!(error = %err, "failed to toggle pause state from tray");
@@ -238,8 +256,11 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
                     );
                     self.audio.release_now();
                     self.settings_proc.shutdown();
-                    self.engine
-                        .shutdown(&mut self.overlay, &mut self.cursor_ctrl);
+                    self.engine.shutdown_with_cursor_overlay(
+                        &mut self.overlay,
+                        Some(&mut self.cursor_overlay),
+                        &mut self.cursor_ctrl,
+                    );
                     self.save_config();
                     return TickControl::exit();
                 }
@@ -316,10 +337,12 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
         {
             self.last_foreground_poll = now;
             let fg = self.foreground.poll_foreground();
-            if self
-                .engine
-                .update_foreground_app(&fg, &mut self.overlay, &mut self.cursor_ctrl)
-            {
+            if self.engine.update_foreground_app_with_cursor_overlay(
+                &fg,
+                &mut self.overlay,
+                Some(&mut self.cursor_overlay),
+                &mut self.cursor_ctrl,
+            ) {
                 if let Some(reason) = self.engine.auto_paused_reason() {
                     info!(
                         reason = ?reason,
@@ -360,12 +383,13 @@ impl<O: PlatformOverlay, S: InputSampler, C: CursorController, F: ForegroundMoni
         self.engine.set_desktop_bounds(desk_min, desk_max);
         let cursor_in_bounds = self.sampler.is_point_on_screen(input.cursor_pos);
 
-        match self.engine.tick(
+        match self.engine.tick_with_cursor_overlay(
             input,
             screen,
             cursor_in_bounds,
             dt,
             &mut self.overlay,
+            Some(&mut self.cursor_overlay),
             &mut self.cursor_ctrl,
         ) {
             Ok(outcome) => {
@@ -546,6 +570,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     let mut overlay = MacOverlay::new(mtm).map_err(|e| e.to_string())?;
     overlay.show().map_err(|e| e.to_string())?;
+    let mut cursor_overlay = MacOverlay::new_cursor_overlay(mtm).map_err(|e| e.to_string())?;
     let mut sampler = MacInputSampler::new(mtm);
     let initial_input = sampler.sample();
     let mut cursor_ctrl = MacCursorController::new();
@@ -565,7 +590,12 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     // Evaluate initial foreground app immediately on startup.
     let initial_fg = foreground.poll_foreground();
-    engine.update_foreground_app(&initial_fg, &mut overlay, &mut cursor_ctrl);
+    engine.update_foreground_app_with_cursor_overlay(
+        &initial_fg,
+        &mut overlay,
+        Some(&mut cursor_overlay),
+        &mut cursor_ctrl,
+    );
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
@@ -604,6 +634,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let now = Instant::now();
     let mut state = ResidentState {
         overlay,
+        cursor_overlay,
         sampler,
         cursor_ctrl,
         foreground,
@@ -639,6 +670,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     let mut overlay = WindowsOverlay::new().map_err(|e| e.to_string())?;
     overlay.show().map_err(|e| e.to_string())?;
+    let mut cursor_overlay = WindowsOverlay::new_cursor_overlay().map_err(|e| e.to_string())?;
     let mut sampler = WindowsInputSampler::new();
     let initial_input = sampler.sample();
     let mut cursor_ctrl = WindowsCursorController::new();
@@ -656,7 +688,12 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     }
 
     let initial_fg = foreground.poll_foreground();
-    engine.update_foreground_app(&initial_fg, &mut overlay, &mut cursor_ctrl);
+    engine.update_foreground_app_with_cursor_overlay(
+        &initial_fg,
+        &mut overlay,
+        Some(&mut cursor_overlay),
+        &mut cursor_ctrl,
+    );
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
@@ -694,6 +731,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     let now = Instant::now();
     let mut state = ResidentState {
         overlay,
+        cursor_overlay,
         sampler,
         cursor_ctrl,
         foreground,
@@ -712,6 +750,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     run_event_loop(16, move |events| {
         if events.display_changed {
             state.overlay.refresh_monitors();
+            state.cursor_overlay.refresh_monitors();
             state.sampler.refresh_monitors();
         }
         state.step(events)
