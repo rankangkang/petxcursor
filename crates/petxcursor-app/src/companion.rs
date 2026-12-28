@@ -1,3 +1,5 @@
+#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+
 use petxcursor_core::blacklist::{evaluate_auto_pause, AutoPauseReason, ForegroundApp};
 use petxcursor_core::config::{
     AppConfig, CursorMode, OcclusionFadeStyle, OcclusionMode, PointerStyle,
