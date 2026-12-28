@@ -29,7 +29,7 @@ impl SettingsProcessManager {
     }
 
     /// Returns the active `--settings` subprocess PID if it is still running.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn active_pid(&mut self) -> Option<u32> {
         self.reap_if_exited();
         self.active.as_ref().map(|a| a.pid)
