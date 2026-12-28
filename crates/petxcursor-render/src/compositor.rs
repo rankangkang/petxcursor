@@ -28,6 +28,29 @@ pub enum RenderError {
     AllocationFailed(u32, u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotlightFade {
+    pub center_local: Vec2,
+    pub inner_radius: f32,
+    pub outer_radius: f32,
+    pub min_opacity: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PetOpacityParams {
+    pub opacity: f32,
+    pub spotlight: Option<SpotlightFade>,
+}
+
+impl Default for PetOpacityParams {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            spotlight: None,
+        }
+    }
+}
+
 /// Complete per-frame render parameters in logical canvas coordinates.
 #[derive(Debug, Clone)]
 pub struct RenderRequest {
@@ -41,6 +64,7 @@ pub struct RenderRequest {
     /// Normalized anchor `[ax, ay]` inside the sprite frame (from `pack.toml`).
     pub anchor: [f32; 2],
     pub shadow: ShadowConfig,
+    pub pet_opacity: PetOpacityParams,
     /// Present in `Replace` mode to draw the anti-aliased hotspot dot or morphed OS cursor.
     pub cursor_overlay: Option<CursorDrawParams>,
     pub effects: Vec<PositionedEffect>,
@@ -61,6 +85,7 @@ pub struct ProceduralRenderRequest {
     pub shadow: bool,
     pub fx: bool,
     pub debug_bones: bool,
+    pub pet_opacity: PetOpacityParams,
     /// Optional hotspot cursor overlay in Replace mode.
     pub cursor_overlay: Option<CursorDrawParams>,
     /// Optional distant 3-ring hotspot cue dot `(logical_pos, alpha)` when cat lags cursor.
@@ -73,6 +98,7 @@ pub struct ProceduralRenderRequest {
 /// and a pre-allocated `Rig3dRenderer` for built-in procedural cats.
 pub struct Compositor {
     pixmap: Option<Pixmap>,
+    cursor_pixmap: Option<Pixmap>,
     reallocations: usize,
     rig3d: Rig3dRenderer,
     last_skeleton: Option<SkeletonDebug>,
@@ -88,6 +114,7 @@ impl Compositor {
     pub fn new() -> Self {
         Self {
             pixmap: None,
+            cursor_pixmap: None,
             reallocations: 0,
             rig3d: Rig3dRenderer::new(),
             last_skeleton: None,
@@ -179,7 +206,10 @@ impl Compositor {
             draw_effects(pixmap, &req.effects, dpi);
         }
 
-        // 4. Hotspot dot / morphed cursor silhouette drawn topmost so the pointer is never occluded.
+        // 4. Fade only pet content so cursor overlays never inherit the pet's alpha.
+        apply_pet_opacity(pixmap, &req.pet_opacity, dpi);
+
+        // 5. Hotspot dot / morphed cursor silhouette drawn topmost so the pointer is never occluded.
         if let Some(cursor) = &req.cursor_overlay {
             draw_cursor(pixmap, cursor, dpi);
         }
@@ -254,18 +284,114 @@ impl Compositor {
         let skel_debug = self.rig3d.draw(pixmap, pose, &opts);
         self.last_skeleton = Some(skel_debug);
 
-        // 3. Distant 3-ring hotspot cue dot when cat lags behind the pointer.
+        // 3. Fade the complete cat frame before drawing cursor-only overlays.
+        apply_pet_opacity(pixmap, &req.pet_opacity, dpi);
+
+        // 4. Distant 3-ring hotspot cue dot when cat lags behind the pointer.
         if let Some((pos, alpha)) = req.distant_hotspot {
             draw_distant_hotspot_dot(pixmap, pos.x, pos.y, alpha, dpi);
         }
 
-        // 4. Hotspot dot / morphed cursor silhouette drawn topmost in Replace mode.
+        // 5. Hotspot dot / morphed cursor silhouette drawn topmost in Replace mode.
         if let Some(cursor) = &req.cursor_overlay {
             draw_cursor(pixmap, cursor, dpi);
         }
 
         Ok(pixmap.as_ref())
     }
+
+    /// Renders a compact cursor-only overlay without touching the cat pixmap or allocation count.
+    pub fn render_cursor_only(
+        &mut self,
+        logical_size: (u32, u32),
+        dpi_scale: f32,
+        cursor_overlay: &CursorDrawParams,
+        distant_hotspot: Option<(Vec2, f32)>,
+    ) -> Result<PixmapRef<'_>, RenderError> {
+        let (lw, lh) = logical_size;
+        if lw == 0 || lh == 0 || lw > MAX_LOGICAL_CANVAS_SIZE || lh > MAX_LOGICAL_CANVAS_SIZE {
+            return Err(RenderError::InvalidCanvasSize(lw, lh));
+        }
+        if !dpi_scale.is_finite() || dpi_scale <= 0.0 || dpi_scale > 4.0 {
+            return Err(RenderError::InvalidDpiScale(dpi_scale));
+        }
+
+        let phys_w = ((lw as f32) * dpi_scale).round().max(1.0) as u32;
+        let phys_h = ((lh as f32) * dpi_scale).round().max(1.0) as u32;
+        let needs_alloc = self
+            .cursor_pixmap
+            .as_ref()
+            .is_none_or(|p| p.width() != phys_w || p.height() != phys_h);
+        if needs_alloc {
+            let pm =
+                Pixmap::new(phys_w, phys_h).ok_or(RenderError::AllocationFailed(phys_w, phys_h))?;
+            self.cursor_pixmap = Some(pm);
+        }
+
+        let pixmap = self.cursor_pixmap.as_mut().expect("cursor pixmap ensured");
+        pixmap.fill(Color::TRANSPARENT);
+        if let Some((pos, alpha)) = distant_hotspot {
+            draw_distant_hotspot_dot(pixmap, pos.x, pos.y, alpha, dpi_scale);
+        }
+        draw_cursor(pixmap, cursor_overlay, dpi_scale);
+        Ok(pixmap.as_ref())
+    }
+}
+
+fn apply_pet_opacity(pixmap: &mut Pixmap, params: &PetOpacityParams, dpi: f32) {
+    let opacity = params.opacity.clamp(0.0, 1.0);
+    if opacity >= 0.998 && params.spotlight.is_none() {
+        return;
+    }
+
+    let width = pixmap.width() as usize;
+    if let Some(spotlight) = params.spotlight {
+        let min_opacity = spotlight.min_opacity.clamp(0.0, 1.0);
+        let inner = spotlight.inner_radius.max(0.0);
+        let outer = spotlight.outer_radius.max(inner);
+        for (index, px) in pixmap
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            if px[3] == 0 {
+                continue;
+            }
+            let x = (index % width) as f32;
+            let y = (index / width) as f32;
+            let lx = (x + 0.5) / dpi;
+            let ly = (y + 0.5) / dpi;
+            let dist = (lx - spotlight.center_local.x).hypot(ly - spotlight.center_local.y);
+            let t = if outer > inner {
+                ((dist - inner) / (outer - inner)).clamp(0.0, 1.0)
+            } else if dist >= outer {
+                1.0
+            } else {
+                0.0
+            };
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let spot_alpha = min_opacity + (1.0 - min_opacity) * smooth;
+            scale_premultiplied_pixel(px, opacity * spot_alpha);
+        }
+    } else {
+        for px in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+            if px[3] != 0 {
+                scale_premultiplied_pixel(px, opacity);
+            }
+        }
+    }
+}
+
+#[inline]
+fn scale_premultiplied_pixel(px: &mut [u8], factor: f32) {
+    let factor = factor.clamp(0.0, 1.0);
+    let alpha = ((px[3] as f32) * factor).round().clamp(0.0, 255.0) as u8;
+    px[0] = (((px[0] as f32) * factor).round().clamp(0.0, 255.0) as u8).min(alpha);
+    px[1] = (((px[1] as f32) * factor).round().clamp(0.0, 255.0) as u8).min(alpha);
+    px[2] = (((px[2] as f32) * factor).round().clamp(0.0, 255.0) as u8).min(alpha);
+    px[3] = alpha;
 }
 
 fn draw_ground_shadow(
@@ -342,6 +468,7 @@ mod tests {
             filter: FilterMode::Bilinear,
             anchor: pack.manifest.display.anchor,
             shadow: pack.manifest.display.shadow,
+            pet_opacity: PetOpacityParams::default(),
             cursor_overlay: Some(CursorDrawParams {
                 hotspot_pos: Vec2::new(150.0, 100.0),
                 dot_radius: 5.0,
@@ -403,6 +530,215 @@ mod tests {
         assert_eq!(px, [30, 20, 10, 255, 3, 2, 1, 128]);
     }
 
+    fn cursor_params(hotspot_pos: Vec2) -> CursorDrawParams {
+        let mut morph = CursorMorph::new(5.0);
+        morph.set_target(CursorKind::IBeam, None);
+        morph.set_progress(0.0);
+        CursorDrawParams {
+            hotspot_pos,
+            dot_radius: 5.0,
+            dot_rim: 2.5,
+            morph_t: 0.0,
+            shape_rows: morph.sample_rows(),
+        }
+    }
+
+    #[test]
+    fn whole_cat_opacity_fades_pet_but_keeps_cursor_opaque() {
+        let pack = builtin_pack(BUILTIN_BLACK_CAT_ID).expect("builtin black cat");
+        let sampled = pack.sample_frame(PetAction::Idle, Direction8::East, false, 0.0);
+        let mut compositor = Compositor::new();
+        let base = RenderRequest {
+            logical_size: (200, 200),
+            dpi_scale: 1.0,
+            pet_pos: Vec2::new(100.0, 140.0),
+            pet_scale: 1.0,
+            flip_x: false,
+            filter: FilterMode::Bilinear,
+            anchor: pack.manifest.display.anchor,
+            shadow: pack.manifest.display.shadow,
+            pet_opacity: PetOpacityParams::default(),
+            cursor_overlay: None,
+            effects: Vec::new(),
+        };
+        let baseline = compositor
+            .render(sampled.frame, &base)
+            .expect("baseline render")
+            .data()
+            .to_vec();
+
+        let cursor_pos = Vec2::new(170.0, 40.0);
+        let mut faded_req = base.clone();
+        faded_req.pet_opacity = PetOpacityParams {
+            opacity: 0.5,
+            spotlight: None,
+        };
+        faded_req.cursor_overlay = Some(cursor_params(cursor_pos));
+        let faded = compositor
+            .render(sampled.frame, &faded_req)
+            .expect("faded render")
+            .data()
+            .to_vec();
+
+        let mut opaque_req = base.clone();
+        opaque_req.cursor_overlay = Some(cursor_params(cursor_pos));
+        let opaque = compositor
+            .render(sampled.frame, &opaque_req)
+            .expect("opaque cursor render")
+            .data()
+            .to_vec();
+
+        let mut checked_cat_pixels = 0usize;
+        for i in (0..baseline.len()).step_by(4) {
+            let x = ((i / 4) % 200) as f32;
+            let y = ((i / 4) / 200) as f32;
+            let base_px = &baseline[i..i + 4];
+            let fade_px = &faded[i..i + 4];
+            assert!(fade_px[0] <= fade_px[3]);
+            assert!(fade_px[1] <= fade_px[3]);
+            assert!(fade_px[2] <= fade_px[3]);
+            if base_px[3] > 0 && (x - cursor_pos.x).hypot(y - cursor_pos.y) > 20.0 {
+                checked_cat_pixels += 1;
+                assert!(
+                    (fade_px[3] as i16 - ((base_px[3] as f32) * 0.5).round() as i16).abs() <= 1
+                );
+            }
+        }
+        assert!(
+            checked_cat_pixels > 100,
+            "expected substantial cat pixels to inspect"
+        );
+
+        let cursor_i = ((cursor_pos.y as usize) * 200 + cursor_pos.x as usize) * 4;
+        assert!(faded[cursor_i + 3] > 240);
+        assert_eq!(
+            &faded[cursor_i..cursor_i + 4],
+            &opaque[cursor_i..cursor_i + 4]
+        );
+    }
+
+    #[test]
+    fn spotlight_fade_is_strongest_at_cursor_and_opaque_beyond_outer_radius() {
+        let pack = builtin_pack(BUILTIN_BLACK_CAT_ID).expect("builtin black cat");
+        let sampled = pack.sample_frame(PetAction::Idle, Direction8::East, false, 0.0);
+        let mut compositor = Compositor::new();
+        let center = Vec2::new(100.0, 132.0);
+        let base = RenderRequest {
+            logical_size: (200, 200),
+            dpi_scale: 1.0,
+            pet_pos: Vec2::new(100.0, 140.0),
+            pet_scale: 1.0,
+            flip_x: false,
+            filter: FilterMode::Bilinear,
+            anchor: pack.manifest.display.anchor,
+            shadow: pack.manifest.display.shadow,
+            pet_opacity: PetOpacityParams::default(),
+            cursor_overlay: None,
+            effects: Vec::new(),
+        };
+        let baseline = compositor
+            .render(sampled.frame, &base)
+            .expect("baseline render")
+            .data()
+            .to_vec();
+
+        let mut spot_req = base.clone();
+        spot_req.pet_opacity = PetOpacityParams {
+            opacity: 1.0,
+            spotlight: Some(SpotlightFade {
+                center_local: center,
+                inner_radius: 18.0,
+                outer_radius: 42.0,
+                min_opacity: 0.25,
+            }),
+        };
+        let faded = compositor
+            .render(sampled.frame, &spot_req)
+            .expect("spotlight render")
+            .data()
+            .to_vec();
+
+        let mut checked_near = false;
+        let mut checked_far = false;
+        for i in (0..baseline.len()).step_by(4) {
+            let base_px = &baseline[i..i + 4];
+            let fade_px = &faded[i..i + 4];
+            assert!(fade_px[0] <= fade_px[3]);
+            assert!(fade_px[1] <= fade_px[3]);
+            assert!(fade_px[2] <= fade_px[3]);
+            if base_px[3] < 150 {
+                continue;
+            }
+            let x = ((i / 4) % 200) as f32 + 0.5;
+            let y = ((i / 4) / 200) as f32 + 0.5;
+            let dist = (x - center.x).hypot(y - center.y);
+            if dist <= 10.0 {
+                checked_near = true;
+                let expected = ((base_px[3] as f32) * 0.25).round() as u8;
+                assert!(
+                    (fade_px[3] as i16 - expected as i16).abs() <= 2,
+                    "near pixel alpha {} expected about {}",
+                    fade_px[3],
+                    expected
+                );
+            } else if dist >= 48.0 {
+                checked_far = true;
+                assert_eq!(fade_px, base_px);
+            }
+        }
+        assert!(
+            checked_near,
+            "expected an opaque cat pixel near the spotlight"
+        );
+        assert!(
+            checked_far,
+            "expected an opaque cat pixel outside the spotlight"
+        );
+    }
+
+    #[test]
+    fn cursor_only_render_is_crisp_without_reallocating_cat_pixmap() {
+        let pack = builtin_pack(BUILTIN_BLACK_CAT_ID).expect("builtin black cat");
+        let sampled = pack.sample_frame(PetAction::Idle, Direction8::East, false, 0.0);
+        let mut compositor = Compositor::new();
+        let req = RenderRequest {
+            logical_size: (200, 200),
+            dpi_scale: 1.0,
+            pet_pos: Vec2::new(100.0, 140.0),
+            pet_scale: 1.0,
+            flip_x: false,
+            filter: FilterMode::Bilinear,
+            anchor: pack.manifest.display.anchor,
+            shadow: pack.manifest.display.shadow,
+            pet_opacity: PetOpacityParams::default(),
+            cursor_overlay: None,
+            effects: Vec::new(),
+        };
+        let first_cat = compositor
+            .render(sampled.frame, &req)
+            .expect("first cat render")
+            .data()
+            .to_vec();
+        assert_eq!(compositor.reallocations(), 1);
+
+        let cursor = cursor_params(Vec2::new(48.0, 48.0));
+        let cursor_frame = compositor
+            .render_cursor_only((96, 96), 1.0, &cursor, Some((Vec2::new(48.0, 48.0), 0.8)))
+            .expect("cursor-only render");
+        assert_eq!((cursor_frame.width(), cursor_frame.height()), (96, 96));
+        let center_i = (48 * 96 + 48) * 4;
+        assert!(cursor_frame.data()[center_i + 3] > 240);
+        assert_eq!(compositor.reallocations(), 1);
+
+        let second_cat = compositor
+            .render(sampled.frame, &req)
+            .expect("second cat render")
+            .data()
+            .to_vec();
+        assert_eq!(compositor.reallocations(), 1);
+        assert_eq!(first_cat, second_cat);
+    }
+
     #[test]
     fn procedural_3d_renderer_covers_all_coats_and_reuses_buffers() {
         use petxcursor_core::clips::{eval_clip, ClipId, DEFAULT_PAW_YAW};
@@ -427,6 +763,7 @@ mod tests {
                 shadow: true,
                 fx: true,
                 debug_bones: coat == ProceduralCoat::Black,
+                pet_opacity: PetOpacityParams::default(),
                 cursor_overlay: None,
                 distant_hotspot: Some((Vec2::new(190.0, 140.0), 0.8)),
                 click_ripples: vec![ClickRipple {

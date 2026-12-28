@@ -116,6 +116,7 @@ pub struct WindowsOverlay {
     dib_bits: *mut u8,
     dib_size: (u32, u32),
     visible: bool,
+    keep_topmost: bool,
     layout: MonitorLayout,
 }
 
@@ -166,9 +167,16 @@ impl WindowsOverlay {
                 dib_bits: std::ptr::null_mut(),
                 dib_size: (0, 0),
                 visible: false,
+                keep_topmost: false,
                 layout: query_monitor_layout(),
             })
         }
+    }
+
+    pub fn new_cursor_overlay() -> Result<Self, PlatformError> {
+        let mut overlay = Self::new()?;
+        overlay.keep_topmost = true;
+        Ok(overlay)
     }
 
     /// Refreshes the cached Per-Monitor DPI layout (e.g. after `WM_DISPLAYCHANGE`).
@@ -343,6 +351,17 @@ impl PlatformOverlay for WindowsOverlay {
                 ULW_ALPHA,
             )
             .map_err(|e| PlatformError::OsFailure(format!("UpdateLayeredWindow failed: {e}")))?;
+            if self.keep_topmost && self.visible {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
         }
         Ok(())
     }

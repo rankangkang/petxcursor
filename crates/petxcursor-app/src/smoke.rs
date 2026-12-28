@@ -16,7 +16,9 @@ use petxcursor_platform::{
     CursorController, InputSampler, PlatformOverlay, ScreenInfo, StubCursorController,
     StubInputSampler, StubOverlay,
 };
-use petxcursor_render::{Compositor, CursorDrawParams, PositionedEffect, RenderRequest};
+use petxcursor_render::{
+    Compositor, CursorDrawParams, PetOpacityParams, PositionedEffect, RenderRequest,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tiny_skia::{
@@ -267,7 +269,8 @@ fn run_procedural_ux_verification() -> Result<ProceduralSmokeMetrics, String> {
             .map_err(|e| e.to_string())?;
     }
     let neg_center = engine.last_root_screen_pos();
-    if (neg_center.x - neg_target.x).abs() >= 60.0 || (neg_center.y - neg_target.y).abs() >= 60.0 {
+    // Perspective-aware upward clearance intentionally keeps the cat offset beside and below the cursor.
+    if (neg_center.x - neg_target.x).abs() >= 90.0 || (neg_center.y - neg_target.y).abs() >= 90.0 {
         return Err(format!(
             "negative multi-monitor tracking failed: pet=({:.1}, {:.1}), target=({:.1}, {:.1})",
             neg_center.x, neg_center.y, neg_target.x, neg_target.y
@@ -419,6 +422,7 @@ fn run_simulation_verification(
             filter: pack.manifest.display.filter,
             anchor: pack.manifest.display.anchor,
             shadow: pack.manifest.display.shadow,
+            pet_opacity: PetOpacityParams::default(),
             cursor_overlay: Some(CursorDrawParams {
                 hotspot_pos: hotspot_local,
                 dot_radius: pack.manifest.cursor.dot_radius,
@@ -490,6 +494,7 @@ fn render_transparent_strip(pack: &LoadedPetPack, out_path: &Path) -> Result<(),
             filter: pack.manifest.display.filter,
             anchor: pack.manifest.display.anchor,
             shadow: pack.manifest.display.shadow,
+            pet_opacity: PetOpacityParams::default(),
             cursor_overlay: None,
             effects,
         };
@@ -655,6 +660,7 @@ fn render_showcase_sheet(cats: &[&LoadedPetPack], out_path: &Path) -> Result<(),
                 filter: pack.manifest.display.filter,
                 anchor: pack.manifest.display.anchor,
                 shadow: pack.manifest.display.shadow,
+                pet_opacity: PetOpacityParams::default(),
                 cursor_overlay,
                 effects,
             };

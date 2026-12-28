@@ -1,7 +1,7 @@
 //! Full real-time 3D cat simulation controller (`JA.CatController`) and stroke-chain
 //! shake detector (`Wq`):
 //! - 22° orthographic ground plane mapping
-//! - <= 6ms sub-stepped steering, critically damped yaw turning, tow, teleport dash, backing & sidestepping
+//! - <= 6ms sub-stepped steering, critically damped yaw turning, bounded fast-run chase, backing & sidestepping
 //! - Stride-coupled walk/run gait with hysteresis & high-speed airborne hop
 //! - World-space foot-locking + opposite-leg corrective stepping
 //! - 4x sub-stepped secondary inertia springs (body + tail whip) & cursor head/eye look-at
@@ -9,7 +9,8 @@
 //! - 3-click combo queue, additive walk-swat & paw target reach
 //! - Stroke-chain ShakeDetector (soft -> purr360, hard -> spinFall, midpoint cursor anchoring)
 //! - Velocity-coupled scroll roll with upright 0.9-phase landing
-//! - Dual-speed wake + startled hop, additive drag stretch, additive meow, loading spinner.
+//! - Dual-speed wake + startled hop, additive drag stretch, additive meow, loading spinner
+//! - Smart cursor dodge with body geometry exposure for occlusion handling.
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
@@ -34,6 +35,10 @@ pub const COS_ELEV: f64 = 0.927_183_854_566_787_4;
 pub const GROUND_Z_METRIC: f64 = 0.544_056_180_805_852;
 /// Default resting heading (`-35°` three-quarter pose).
 pub const DEFAULT_HEADING: f64 = -35.0 * DEG;
+
+const BODY_Y_OFFSET: f64 = 24.0;
+const BODY_RADIUS: f64 = 32.0;
+const BASE_CLEARANCE: f64 = 18.0;
 
 #[inline]
 fn soft_sat(v: f64, limit: f64) -> f64 {
@@ -482,12 +487,6 @@ fn clip_facts() -> &'static ClipFacts {
 // --- Controller internal state types ---
 
 #[derive(Debug, Clone, Copy)]
-struct DashState {
-    v: f64,
-    max: f64,
-}
-
-#[derive(Debug, Clone, Copy)]
 struct TurnGoal {
     to: f64,
     w: f64,
@@ -653,6 +652,14 @@ impl Default for ControllerTiming {
     }
 }
 
+/// Per-frame occlusion context supplied by the platform layer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OcclusionInput {
+    pub dodge_enabled: bool,
+    pub interactive_cursor: bool,
+    pub cursor_in_body: bool,
+}
+
 /// Events emitted on a single `CatController::update()` tick.
 #[derive(Debug, Clone, Copy)]
 pub struct PawHitEvent {
@@ -673,6 +680,8 @@ pub struct ClickRipple {
 pub struct ControllerTickOutput {
     pub pose: CatPose,
     pub root_screen_pos: Vec2,
+    pub body_center_screen: Vec2,
+    pub body_radius_px: f32,
     pub hotspot: Vec2,
     pub scale: f64,
     pub state: PetAction,
@@ -689,6 +698,7 @@ pub struct ControllerTickOutput {
     pub grab_started: bool,
     pub grab_dropped: bool,
     pub is_low_power: bool,
+    pub petting_or_spinning: bool,
 }
 
 /// Complete procedural 3D cat controller (`JA.CatController`).
@@ -701,7 +711,11 @@ pub struct CatController {
     bounds_max_y: f64,
     follow_distance_mult: f64,
     follow_speed_mult: f64,
+    follow_responsiveness: f64,
+    catchup_active: bool,
     timing: ControllerTiming,
+    occlusion_input: OcclusionInput,
+    safe_ring_expand: f64,
 
     // Cursor history
     cur_x: f64,
@@ -734,10 +748,11 @@ pub struct CatController {
     turn_dir: f64,
     target_yaw: f64,
 
-    // Target tracking & dash / turn / demo orbit
+    // Target tracking & fast-run chase / turn / demo orbit
     tgt_x: f64,
     tgt_z: f64,
-    dash: Option<DashState>,
+    chase_speed: f64,
+    reset_chase_target: bool,
     back_accum: f64,
     retreat_mode: bool,
     sidestep_dir: f64,
@@ -768,7 +783,7 @@ pub struct CatController {
     spinner_alpha: f64,
     paw: Option<PawState>,
     paw_queue: VecDeque<PawSide>,
-    dash_clicks: Option<Vec<PawSide>>,
+    pending_clicks: Vec<PawSide>,
     reported_state: PetAction,
     meow: Option<MeowState>,
     grab: Option<GrabState>,
@@ -818,7 +833,11 @@ impl CatController {
             bounds_max_y: f64::INFINITY,
             follow_distance_mult: 1.0,
             follow_speed_mult: 1.0,
+            follow_responsiveness: 0.85,
+            catchup_active: false,
             timing: ControllerTiming::default(),
+            occlusion_input: OcclusionInput::default(),
+            safe_ring_expand: 1.0,
             cur_x: cx,
             cur_y: cy,
             cur_t: None,
@@ -846,7 +865,8 @@ impl CatController {
             target_yaw: yaw,
             tgt_x: wx,
             tgt_z: wz,
-            dash: None,
+            chase_speed: 0.0,
+            reset_chase_target: false,
             back_accum: 0.0,
             retreat_mode: false,
             sidestep_dir: 0.0,
@@ -883,7 +903,7 @@ impl CatController {
             spinner_alpha: 0.0,
             paw: None,
             paw_queue: VecDeque::new(),
-            dash_clicks: None,
+            pending_clicks: Vec::new(),
             reported_state: PetAction::Idle,
             meow: None,
             grab: None,
@@ -915,6 +935,17 @@ impl CatController {
         if speed_mult.is_finite() {
             self.follow_speed_mult = clamp_f64(speed_mult, 0.25, 3.0);
         }
+    }
+
+    /// Configures normal-motion responsiveness (`0.0..=1.0`) independently of held-state catch-up.
+    pub fn set_follow_responsiveness(&mut self, responsiveness: f64) {
+        if responsiveness.is_finite() {
+            self.follow_responsiveness = clamp_f64(responsiveness, 0.0, 1.0);
+        }
+    }
+
+    pub fn set_occlusion_input(&mut self, input: OcclusionInput) {
+        self.occlusion_input = input;
     }
 
     #[inline]
@@ -981,7 +1012,8 @@ impl CatController {
             self.cur_y = ny;
             self.hist.clear();
             self.shake.reset();
-            self.start_dash();
+            self.chase_speed = 0.0;
+            self.catchup_active = true;
         }
     }
 
@@ -1060,11 +1092,216 @@ impl CatController {
         matches!(clip, ClipId::Sit | ClipId::LieDown | ClipId::Sleep)
     }
 
+    #[inline]
+    fn holds_chase_target(clip: ClipId, wake_full: bool) -> bool {
+        matches!(
+            clip,
+            ClipId::SpinFall
+                | ClipId::Purr360
+                | ClipId::Sit
+                | ClipId::LieDown
+                | ClipId::Sleep
+                | ClipId::Loading
+        ) || (clip == ClipId::Wake && wake_full)
+    }
+
+    #[inline]
+    fn is_petting_or_spinning(&self) -> bool {
+        Self::is_spin_or_purr(self.clip_state.clip) || self.shake_hold > 0.25
+    }
+
+    #[inline]
+    fn dodge_suppressed(&self) -> bool {
+        self.is_petting_or_spinning() || self.grab.is_some() || self.demo_orbit.is_some()
+    }
+
+    #[inline]
+    fn safe_ring_active(&self) -> bool {
+        self.occlusion_input.dodge_enabled
+            && !self.dodge_suppressed()
+            && self.paw.is_none()
+            && self.grab.is_none()
+            && self.demo_orbit.is_none()
+            && self.shake_hold < 0.25
+            && !Self::is_spin_or_purr(self.clip_state.clip)
+    }
+
+    #[inline]
+    fn paw_away_px(&self) -> f64 {
+        let reach = self.effective_reach();
+        let reach_sx = self.wx_to_px(self.pos_x + reach * self.yaw.sin());
+        let reach_sy = self.wz_to_py(self.pos_z + reach * self.yaw.cos());
+        (reach_sx - self.cur_x).hypot(reach_sy - self.cur_y)
+    }
+
+    #[inline]
+    fn screen_excess_to(&self, tx: f64, tz: f64) -> f64 {
+        let dx = tx - self.pos_x;
+        let dz = tz - self.pos_z;
+        let dist = dx.hypot(dz);
+        if dist <= 1e-6 {
+            return 0.0;
+        }
+        let px_per_world = self.scale * (dx / dist).hypot((dz / dist) * SIN_ELEV);
+        ((dist - self.effective_reach()) * px_per_world).max(0.0)
+    }
+
+    fn screen_error_to(&self, tx: f64, tz: f64) -> f64 {
+        let dx = tx - self.pos_x;
+        let dz = tz - self.pos_z;
+        let dist = dx.hypot(dz);
+        if dist <= 1e-9 {
+            return 0.0;
+        }
+        dist * (self.scale * (dx / dist).hypot((dz / dist) * SIN_ELEV))
+    }
+
+    fn safe_ring_desired_root_world(
+        &self,
+        cursor_x: f64,
+        cursor_y: f64,
+        cursor_vx: f64,
+        cursor_vy: f64,
+    ) -> (f64, f64, f64, f64) {
+        let scale = self.scale;
+        let r_safe = (BODY_RADIUS + BASE_CLEARANCE)
+            * self.safe_ring_expand
+            * self.follow_distance_mult.max(0.75)
+            * scale;
+        let body_x = self.wx_to_px(self.pos_x);
+        let body_y = self.wz_to_py(self.pos_z) - BODY_Y_OFFSET * scale;
+        let ox = body_x - cursor_x;
+        let oy = body_y - cursor_y;
+        let body_dist_px = ox.hypot(oy);
+        let cursor_speed = cursor_vx.hypot(cursor_vy);
+        let margin = (BODY_RADIUS + 10.0) * scale;
+        let bound_clearance = |x: f64, y: f64| -> f64 {
+            let mut clearance = f64::INFINITY;
+            if self.bounds_min_x.is_finite() {
+                clearance = clearance.min(x - self.bounds_min_x);
+            }
+            if self.bounds_max_x.is_finite() {
+                clearance = clearance.min(self.bounds_max_x - x);
+            }
+            if self.bounds_min_y.is_finite() {
+                clearance = clearance.min(y - self.bounds_min_y);
+            }
+            if self.bounds_max_y.is_finite() {
+                clearance = clearance.min(self.bounds_max_y - y);
+            }
+            clearance
+        };
+
+        let (mut ux_s, mut uy_s) = if body_dist_px > 2.0 {
+            let mut ux = ox / body_dist_px;
+            let mut uy = oy / body_dist_px;
+            if cursor_speed > 40.0 && body_dist_px < r_safe * 1.08 {
+                let vcx = cursor_vx / cursor_speed;
+                let vcy = cursor_vy / cursor_speed;
+                if vcx * ux + vcy * uy > 0.85 {
+                    let perp_x = -vcy;
+                    let perp_y = vcx;
+                    let plus_x = ux + perp_x * 0.24;
+                    let plus_y = uy + perp_y * 0.24;
+                    let plus_len = plus_x.hypot(plus_y).max(1e-9);
+                    let minus_x = ux - perp_x * 0.24;
+                    let minus_y = uy - perp_y * 0.24;
+                    let minus_len = minus_x.hypot(minus_y).max(1e-9);
+                    let plus_clearance = bound_clearance(
+                        cursor_x + plus_x / plus_len * r_safe,
+                        cursor_y + plus_y / plus_len * r_safe,
+                    );
+                    let minus_clearance = bound_clearance(
+                        cursor_x + minus_x / minus_len * r_safe,
+                        cursor_y + minus_y / minus_len * r_safe,
+                    );
+                    if plus_clearance + 1e-6 >= minus_clearance {
+                        ux = plus_x / plus_len;
+                        uy = plus_y / plus_len;
+                    } else {
+                        ux = minus_x / minus_len;
+                        uy = minus_y / minus_len;
+                    }
+                }
+            }
+            (ux, uy)
+        } else {
+            let mut ux = 0.72;
+            let mut uy = 0.69;
+            let target_x = cursor_x + ux * r_safe;
+            let target_y = cursor_y + uy * r_safe;
+            if self.bounds_max_x.is_finite() && target_x > self.bounds_max_x - margin {
+                ux = -ux;
+            } else if self.bounds_min_x.is_finite() && target_x < self.bounds_min_x + margin {
+                ux = ux.abs();
+            }
+            if self.bounds_max_y.is_finite() && target_y > self.bounds_max_y - margin {
+                uy = -uy;
+            } else if self.bounds_min_y.is_finite() && target_y < self.bounds_min_y + margin {
+                uy = uy.abs();
+            }
+            (ux, uy)
+        };
+
+        let clamp_x = self.bounds_min_x.is_finite()
+            && self.bounds_max_x.is_finite()
+            && self.bounds_max_x - self.bounds_min_x > 2.0 * margin;
+        let clamp_y = self.bounds_min_y.is_finite()
+            && self.bounds_max_y.is_finite()
+            && self.bounds_max_y - self.bounds_min_y > 2.0 * margin;
+        let clamp_target = |x: f64, y: f64| -> (f64, f64, bool, bool) {
+            let cx = if clamp_x {
+                clamp_f64(x, self.bounds_min_x + margin, self.bounds_max_x - margin)
+            } else {
+                x
+            };
+            let cy = if clamp_y {
+                clamp_f64(y, self.bounds_min_y + margin, self.bounds_max_y - margin)
+            } else {
+                y
+            };
+            (cx, cy, (cx - x).abs() > 1e-9, (cy - y).abs() > 1e-9)
+        };
+        let (mut target_bx, mut target_by, clamped_x, clamped_y) =
+            clamp_target(cursor_x + ux_s * r_safe, cursor_y + uy_s * r_safe);
+        if (clamped_x || clamped_y)
+            && (target_bx - cursor_x).hypot(target_by - cursor_y) < r_safe * 0.78
+        {
+            let ax = ux_s.abs().max(if clamped_x { 0.12 } else { 0.0 });
+            let ay = uy_s.abs().max(if clamped_y { 0.12 } else { 0.0 });
+            let norm = ax.hypot(ay).max(1e-9);
+            if clamped_x {
+                let center_x = 0.5 * (self.bounds_min_x + self.bounds_max_x);
+                ux_s = if cursor_x <= center_x { 1.0 } else { -1.0 } * ax / norm;
+            } else {
+                ux_s = ux_s.signum() * ax / norm;
+            }
+            if clamped_y {
+                let center_y = 0.5 * (self.bounds_min_y + self.bounds_max_y);
+                uy_s = if cursor_y <= center_y { 1.0 } else { -1.0 } * ay / norm;
+            } else {
+                uy_s = uy_s.signum() * ay / norm;
+            }
+            (target_bx, target_by, _, _) =
+                clamp_target(cursor_x + ux_s * r_safe, cursor_y + uy_s * r_safe);
+        }
+
+        let desired_root_x = target_bx;
+        let desired_root_y = target_by + BODY_Y_OFFSET * scale;
+        (
+            self.px_to_wx(desired_root_x),
+            self.py_to_wz(desired_root_y),
+            body_dist_px,
+            r_safe,
+        )
+    }
+
     fn begin_blend(&mut self, dur: f64) {
         self.blender.schedule(dur);
     }
 
     fn switch_clip(&mut self, clip: ClipId, blend_dur: f64, start_t: f64) {
+        let was_hold = Self::holds_chase_target(self.clip_state.clip, self.clip_state.full);
         if Self::is_spin_or_purr(self.clip_state.clip) || self.clip_state.clip == ClipId::LieDown {
             let extra_yaw = self.blender.absorb_root_yaw();
             if extra_yaw.is_finite() {
@@ -1076,19 +1313,13 @@ impl CatController {
         self.clip_state.clip = clip;
         self.clip_state.t = start_t;
         self.clip_state.full = false;
+        if Self::holds_chase_target(clip, true) {
+            self.catchup_active = false;
+        }
+        if was_hold && !Self::holds_chase_target(clip, false) {
+            self.reset_chase_target = true;
+        }
         self.blender.schedule(blend_dur);
-    }
-
-    fn start_dash(&mut self) {
-        let reach = self.effective_reach();
-        let dash_dur = (0.3 / self.follow_speed_mult).clamp(0.1, 1.2);
-        let dist = (self.px_to_wx(self.cur_x) - self.pos_x)
-            .hypot(self.py_to_wz(self.cur_y) - self.pos_z)
-            - reach;
-        self.dash = Some(DashState {
-            v: 0.0,
-            max: clamp_f64(dist / dash_dur, 500.0 * self.follow_speed_mult, 9000.0),
-        });
     }
 
     /// Feeds cursor movement in logical pixels and optional timestamp in ms.
@@ -1109,15 +1340,15 @@ impl CatController {
                 t = prev;
             }
         }
-        // Only treat large discontinuities after long stalls (e.g., display wake/teleport)
-        // as dash triggers so waking from 50ms low-power idle never misfires a sluggish dash.
+        // Large discontinuities after a stall clear stale smoothing history.
         let teleport = (dist > 360.0 && dt > 120.0) || (!self.cur_seen && dist > 150.0);
         self.cur_x = cx;
         self.cur_y = cy;
         self.cur_t = Some(t);
         self.cur_seen = true;
         if teleport {
-            self.start_dash();
+            self.chase_speed = 0.0;
+            self.catchup_active = true;
             self.shake.reset();
             self.hist.clear();
         }
@@ -1193,16 +1424,16 @@ impl CatController {
         if self.clip_state.clip == ClipId::SpinFall || self.grab.as_ref().is_some_and(|g| g.on) {
             return;
         }
-        if let Some(q) = &mut self.dash_clicks {
-            q.push(side);
-            if q.len() > 3 {
-                q.remove(0);
+        if !self.pending_clicks.is_empty() {
+            if self.pending_clicks.len() >= 3 {
+                self.pending_clicks.remove(0);
             }
+            self.pending_clicks.push(side);
             return;
         }
-        if self.dash.is_some() {
+        if self.paw_away_px() > 56.0 * self.scale {
             self.wake_from_rest(true);
-            self.dash_clicks = Some(vec![side]);
+            self.pending_clicks.push(side);
             return;
         }
         self.enqueue_paw(side);
@@ -1237,6 +1468,7 @@ impl CatController {
                 to_idle(self, 0.16);
             } else {
                 self.clip_state.full = false;
+                self.reset_chase_target = true;
             }
         }
     }
@@ -1337,7 +1569,7 @@ impl CatController {
         self.demo_orbit = None;
         self.turn_goal = None;
         self.queued_rest = None;
-        self.dash_clicks = None;
+        self.pending_clicks.clear();
         self.paw = None;
         self.paw_queue.clear();
         self.wake_slop = 0.0;
@@ -1384,7 +1616,7 @@ impl CatController {
             self.drop_grab();
         }
         self.demo_orbit = None;
-        self.dash = None;
+        self.pending_clicks.clear();
         self.turn_goal = None;
         self.queued_rest = None;
 
@@ -1422,7 +1654,6 @@ impl CatController {
 
         self.paw = None;
         self.paw_queue.clear();
-        self.dash_clicks = None;
 
         if Self::is_spin_or_purr(clip) {
             self.pending_shake = Some(clip);
@@ -1588,7 +1819,79 @@ impl CatController {
         best_ang
     }
 
-    fn step_kinematics(&mut self, dt: f64, tx: f64, tz: f64, mvx: f64, mvz: f64) {
+    fn follow_step_px(
+        &mut self,
+        dt: f64,
+        screen_error: f64,
+        cursor_screen_v: f64,
+        facing_cos: f64,
+        allow_catchup: bool,
+        cursor_feedforward: f64,
+    ) -> f64 {
+        let speed_mult = self.follow_speed_mult;
+        let responsiveness = self.follow_responsiveness.clamp(0.0, 1.0);
+        if self.catchup_active && allow_catchup {
+            let catchup_scale = 0.75 + 0.35 * responsiveness;
+            let accel = 11000.0 * speed_mult;
+            let decel = 9000.0 * speed_mult;
+            let max_cap = 2800.0 * speed_mult * catchup_scale;
+            let cruise = (1450.0 + smoothstep_f64(350.0, 1400.0, screen_error) * 1350.0)
+                * speed_mult
+                * catchup_scale;
+            let brake_floor = 28.0 * speed_mult;
+            let v_brake = (2.0 * decel * screen_error).sqrt() + brake_floor;
+            let desired = cruise.min(v_brake).min(max_cap);
+            let near_limit = 42.0 * self.scale;
+            let step_px = if screen_error <= near_limit {
+                let tau = (0.028 / speed_mult).clamp(0.010, 0.12);
+                let exp_step = screen_error * (1.0 - (-dt / tau).exp());
+                let step = exp_step.min(desired * dt);
+                self.chase_speed = step / dt;
+                step
+            } else {
+                self.chase_speed = if desired > self.chase_speed {
+                    (self.chase_speed + accel * dt).min(desired)
+                } else {
+                    (self.chase_speed - decel * dt).max(desired)
+                };
+                (self.chase_speed * dt).min(screen_error)
+            };
+            let turn_scale = if screen_error > 40.0 {
+                mix_f64(0.32, 1.0, smoothstep_f64(-0.3, 0.65, facing_cos))
+            } else {
+                1.0
+            };
+            step_px * turn_scale
+        } else {
+            let tau = (mix_f64(0.11, 0.016, responsiveness) / speed_mult).clamp(0.008, 0.20);
+            let max_lag_px = mix_f64(240.0, 18.0, responsiveness.powf(0.85)) * self.scale;
+            let normal_cap = (mix_f64(850.0, 5200.0, responsiveness)
+                + cursor_screen_v * mix_f64(0.25, 1.35, responsiveness))
+                * speed_mult;
+            let exp_step = screen_error * (1.0 - (-dt / tau).exp());
+            let tether_step = if screen_error > max_lag_px {
+                let tether_tau = (tau * 0.65).max(1e-4);
+                (screen_error - max_lag_px) * (1.0 - (-dt / tether_tau).exp())
+            } else {
+                0.0
+            };
+            let feedforward_step = cursor_screen_v * cursor_feedforward * dt;
+            (exp_step + tether_step + feedforward_step)
+                .min(normal_cap * dt)
+                .min(screen_error)
+        }
+    }
+
+    fn step_kinematics(
+        &mut self,
+        dt: f64,
+        tx: f64,
+        tz: f64,
+        mvx: f64,
+        mvz: f64,
+        cursor_velocity: (f64, f64),
+    ) {
+        let (cur_vx, cur_vy) = cursor_velocity;
         let reach = self.effective_reach();
         let speed_mult = self.follow_speed_mult;
         let speed_sqrt = speed_mult.sqrt();
@@ -1596,21 +1899,45 @@ impl CatController {
         let mut dz = tz - self.pos_z;
         let mut dist = dx.hypot(dz).max(1e-6);
         let m_spd = mvx.hypot(mvz * GROUND_Z_METRIC);
+        let safe_ring_active = self.safe_ring_active();
+        let cursor_px = self.wx_to_px(tx);
+        let cursor_py = self.wz_to_py(tz);
+        let (ring_goal_x, ring_goal_z, body_dist_px, r_safe) = if safe_ring_active {
+            self.safe_ring_desired_root_world(cursor_px, cursor_py, cur_vx, cur_vy)
+        } else {
+            (tx, tz, 0.0, 0.0)
+        };
+        let ring_dx = ring_goal_x - self.pos_x;
+        let ring_dz = ring_goal_z - self.pos_z;
+        let ring_edist = ring_dx.hypot(ring_dz);
+        let ring_screen_err = if ring_edist > 1e-9 {
+            let ux = ring_dx / ring_edist;
+            let uz = ring_dz / ring_edist;
+            ring_edist * (self.scale * ux.hypot(uz * SIN_ELEV))
+        } else {
+            0.0
+        };
 
-        if !self.retreat_mode
-            && self.back_accum > 7.0
-            && m_spd > 110.0
-            && self.shake_hold == 0.0
-            && self.turn_goal.is_none()
-        {
-            self.retreat_mode = true;
-        }
-        if self.retreat_mode
-            && (m_spd < 70.0
-                || self.shake_hold > 0.0
-                || dx * mvx + dz * mvz > 0.3 * reach * mvx.hypot(mvz))
-        {
+        if safe_ring_active {
             self.retreat_mode = false;
+            self.back_accum = 0.0;
+            self.sidestep_dir = 0.0;
+        } else {
+            if !self.retreat_mode
+                && self.back_accum > 7.0
+                && m_spd > 110.0
+                && self.shake_hold == 0.0
+                && self.turn_goal.is_none()
+            {
+                self.retreat_mode = true;
+            }
+            if self.retreat_mode
+                && (m_spd < 70.0
+                    || self.shake_hold > 0.0
+                    || dx * mvx + dz * mvz > 0.3 * reach * mvx.hypot(mvz))
+            {
+                self.retreat_mode = false;
+            }
         }
 
         let lead =
@@ -1635,6 +1962,12 @@ impl CatController {
                         tg.w * dt,
                     ),
             );
+        } else if safe_ring_active {
+            let chasing = body_dist_px >= r_safe && mvx * dx + mvz * dz >= 0.0;
+            let (face_x, face_z) = if chasing { (aim_x, aim_z) } else { (dx, dz) };
+            if face_x.hypot(face_z) > 1e-9 {
+                self.target_yaw = face_x.atan2(face_z);
+            }
         } else if self.retreat_mode {
             self.target_yaw = mvx.atan2(mvz);
         } else if self.shake_hold < 0.3
@@ -1653,7 +1986,23 @@ impl CatController {
             self.turn_dir = if dyaw.abs() > 0.6 { dyaw.signum() } else { 0.0 };
         }
 
-        let turn_k = 21.0 * speed_sqrt;
+        let ux = dx / dist;
+        let uz = dz / dist;
+        let px_per_world = (self.scale * ux.hypot(uz * SIN_ELEV)).max(1e-6);
+        let screen_dist = dist * px_per_world;
+        let screen_excess = (screen_dist - reach * px_per_world).max(0.0);
+        let facing_cos = dyaw.cos();
+        let turn_error = if safe_ring_active {
+            ring_screen_err
+        } else {
+            screen_excess
+        };
+        let turn_boost = if self.turn_goal.is_none() && turn_error > 40.0 && facing_cos < 0.35 {
+            1.45
+        } else {
+            1.0
+        };
+        let turn_k = 21.0 * speed_sqrt * turn_boost;
         let turn_max = 17.0 * speed_sqrt;
         let yaw_acc = turn_k * turn_k * dyaw - 2.0 * turn_k * self.yaw_vel;
         self.yaw_vel = clamp_f64(self.yaw_vel + yaw_acc * dt, -turn_max, turn_max);
@@ -1669,31 +2018,50 @@ impl CatController {
             let frac_step = (700.0 * speed_mult * dt / len).min(1.0);
             self.pos_x += rx * frac_step;
             self.pos_z += rz * frac_step;
-        } else if dist > reach {
-            let excess = dist - reach;
-            let tow_tau = (0.026 / speed_mult).clamp(0.008, 0.12);
-            let tow_max = (34.0 / speed_sqrt).clamp(12.0, 68.0);
-            let rem = if let Some(d) = &mut self.dash {
-                let dash_dur = (0.35 / speed_mult).clamp(0.12, 1.4);
-                d.max = d.max.max(excess / dash_dur);
-                d.v = (d.v + d.max / 0.07 * dt)
-                    .min(d.max)
-                    .min(excess / 0.055 + 40.0 * speed_mult);
-                let next_rem = (excess - d.v * dt).max(0.0);
-                if next_rem < 5.0 {
-                    self.dash = None;
-                }
-                next_rem
+            self.chase_speed = 0.0;
+        } else if safe_ring_active {
+            if ring_screen_err > 0.25 && ring_edist > 1e-9 {
+                let step_px = if body_dist_px < r_safe {
+                    let tau_repel = (0.045 / speed_mult).clamp(0.015, 0.12);
+                    (ring_screen_err * (1.0 - (-dt / tau_repel).exp()))
+                        .min(1200.0 * speed_mult * dt)
+                        .min(ring_screen_err)
+                } else {
+                    let cursor_screen_v = cur_vx.hypot(cur_vy);
+                    let cursor_feedforward =
+                        mix_f64(0.25, 1.35, self.follow_responsiveness.clamp(0.0, 1.0));
+                    self.follow_step_px(
+                        dt,
+                        ring_screen_err,
+                        cursor_screen_v,
+                        facing_cos,
+                        body_dist_px > r_safe,
+                        cursor_feedforward,
+                    )
+                };
+                self.chase_speed = step_px / dt;
+                let err_px_per_world = (self.scale
+                    * (ring_dx / ring_edist).hypot((ring_dz / ring_edist) * SIN_ELEV))
+                .max(1e-6);
+                let step_world = (step_px / err_px_per_world).min(ring_edist);
+                self.pos_x += ring_dx / ring_edist * step_world;
+                self.pos_z += ring_dz / ring_edist * step_world;
             } else {
-                (excess * (-dt / tow_tau).exp()).min(tow_max)
-            };
-            self.pos_x += dx / dist * (excess - rem);
-            self.pos_z += dz / dist * (excess - rem);
+                self.chase_speed = 0.0;
+            }
+        } else if screen_excess > 0.0 {
+            let cursor_screen_v = (mvx * self.scale).hypot(mvz * self.scale * SIN_ELEV);
+            let step_px =
+                self.follow_step_px(dt, screen_excess, cursor_screen_v, facing_cos, true, 0.0);
+            self.chase_speed = step_px / dt;
+            let step_world = (step_px / px_per_world).min((dist - reach).max(0.0));
+            self.pos_x += ux * step_world;
+            self.pos_z += uz * step_world;
         } else {
-            self.dash = None;
+            self.chase_speed = 0.0;
         }
 
-        if self.turn_goal.is_none() && self.dash.is_none() {
+        if self.turn_goal.is_none() && !safe_ring_active {
             dx = tx - self.pos_x;
             dz = tz - self.pos_z;
             dist = dx.hypot(dz).max(1e-6);
@@ -1938,7 +2306,8 @@ impl CatController {
     ) {
         let clip = self.clip_state.clip;
         let is_active_idle = clip == ClipId::Idle && !self.reduced_motion;
-        let target_w = if is_active_idle {
+        let is_dodging = self.safe_ring_active() && self.occlusion_input.cursor_in_body;
+        let target_w = if is_active_idle || is_dodging {
             1.0
         } else if matches!(clip, ClipId::Sit | ClipId::Loading) {
             0.25
@@ -1947,13 +2316,21 @@ impl CatController {
         };
         self.look.w += (target_w - self.look.w) * exp_alpha(dt, 0.09);
 
+        let velocity = self.vel_x.hypot(self.vel_z);
+        let spring_scale = if velocity > 900.0 {
+            900.0 / velocity
+        } else {
+            1.0
+        };
+        let spring_vx = self.vel_x * spring_scale;
+        let spring_vz = self.vel_z * spring_scale;
         let sub = dt * 0.25;
         let k = &mut self.body_spring;
         let ts = &mut self.tail_spring;
         for _ in 0..4 {
             let a = exp_alpha(sub, 0.03);
-            k.vx += (self.vel_x - k.vx) * a;
-            k.vz += (self.vel_z - k.vz) * a;
+            k.vx += (spring_vx - k.vx) * a;
+            k.vz += (spring_vz - k.vz) * a;
             k.ax += ((k.vx - k.tx) * 300.0 - k.ax * 17.0) * sub;
             k.az += ((k.vz - k.tz) * 300.0 - k.az * 17.0) * sub;
             k.tx += k.ax * sub;
@@ -1998,9 +2375,10 @@ impl CatController {
         let lz = wz + mvz * 0.12 - self.pos_z;
         let ldist = lx.hypot(lz);
         let (mut want_yaw, mut want_ex, mut want_ey) = (0.0, 0.0, 0.0);
-        if is_active_idle && ldist > 0.5 * reach {
+        if (is_active_idle || is_dodging) && ldist > 0.5 * reach {
             let rel = wrap_angle_f64(lx.atan2(lz) - self.yaw);
-            want_yaw = clamp_f64(rel, -0.85, 0.85) * if rel.abs() > 2.6 { 0.3 } else { 1.0 };
+            let rear_scale = if is_dodging { 1.0 } else { 0.3 };
+            want_yaw = clamp_f64(rel, -0.85, 0.85) * if rel.abs() > 2.6 { rear_scale } else { 1.0 };
             want_ex = clamp_f64(rel * 1.4, -1.0, 1.0);
             want_ey = -clamp_f64((reach - ldist) / reach, 0.0, 0.6)
                 + if self.paw.is_some() { -0.35 } else { 0.0 };
@@ -2248,6 +2626,7 @@ impl CatController {
 
         let (cur_vx, cur_vy) = self.cursor_velocity();
         let cur_speed = cur_vx.hypot(cur_vy);
+        let was_shaking = self.shake_hold > 0.0;
         let moved_since_still = (self.cur_x - self.still_x).hypot(self.cur_y - self.still_y);
         self.still_sec += dt;
 
@@ -2284,10 +2663,9 @@ impl CatController {
             if !(sh == ClipId::Purr360 && self.clip_state.clip == ClipId::SpinFall) {
                 self.paw = None;
                 self.paw_queue.clear();
-                self.dash_clicks = None;
+                self.pending_clicks.clear();
                 self.turn_goal = None;
                 self.demo_orbit = None;
-                self.dash = None;
                 self.switch_clip(sh, 0.1, 0.0);
                 self.clip_state.hx = if self.shake_hold > 0.0 {
                     self.anchor_x
@@ -2322,7 +2700,7 @@ impl CatController {
             && self.clip_state.clip != ClipId::Roll
             && self.clip_state.clip != ClipId::SpinFall
             && self.paw.is_none()
-            && self.dash_clicks.is_none()
+            && self.pending_clicks.is_empty()
             && self.grab.is_none()
         {
             self.demo_orbit = None;
@@ -2332,12 +2710,27 @@ impl CatController {
             self.clip_state.roll_v = 0.0;
             self.clip_state.roll_sum = 0.0;
             let side_yaw = 65.0 * DEG * if self.yaw.sin() > 0.0 { 1.0 } else { -1.0 };
-            if self.dash.is_none() && self.speed_smooth < 20.0 {
+            if self.speed_smooth < 20.0 {
                 let eff_reach = self.effective_reach();
                 self.turn_goal = Some(TurnGoal {
                     to: side_yaw,
                     w: 260.0 / eff_reach,
                 });
+            }
+        }
+
+        if self.safe_ring_active() && Self::is_resting_clip(self.clip_state.clip) {
+            let body_x = self.wx_to_px(self.pos_x);
+            let body_y = self.wz_to_py(self.pos_z) - BODY_Y_OFFSET * self.scale;
+            if (body_x - self.cur_x).hypot(body_y - self.cur_y) < BODY_RADIUS * self.scale {
+                self.wake_from_rest(false);
+                if self.clip_state.clip == ClipId::Wake {
+                    self.clip_state.full = false;
+                }
+                self.gait = ClipId::Idle;
+                self.idle_phase = 0.0;
+                self.turn_goal = None;
+                self.queued_rest = None;
             }
         }
 
@@ -2361,11 +2754,6 @@ impl CatController {
                     self.idle_phase = 0.0;
                     self.spin_cooldown_ms = self.now_ms + 1200.0;
                     self.shake_armed = false;
-                    let dist = (self.px_to_wx(self.cur_x) - self.pos_x)
-                        .hypot(self.py_to_wz(self.cur_y) - self.pos_z);
-                    if dist > facts.reach + 30.0 {
-                        self.start_dash();
-                    }
                 }
             }
             ClipId::Purr360 => {
@@ -2474,7 +2862,7 @@ impl CatController {
                 self.turn_goal = None;
             }
         }
-        if self.paw.is_some() || self.dash.is_some() || self.demo_orbit.is_some() {
+        if self.paw.is_some() || !self.pending_clicks.is_empty() || self.demo_orbit.is_some() {
             self.still_sec = self.still_sec.min(0.05);
         }
 
@@ -2516,6 +2904,9 @@ impl CatController {
         if self.shake_hold < 0.003 {
             self.shake_hold = 0.0;
         }
+        if was_shaking && self.shake_hold == 0.0 {
+            self.reset_chase_target = true;
+        }
         if self.shake_hold > 0.0 {
             goal_x = mix_f64(goal_x, self.anchor_x, self.shake_hold);
             goal_z = mix_f64(goal_z, self.anchor_z, self.shake_hold);
@@ -2547,6 +2938,50 @@ impl CatController {
             }
         }
 
+        let ring_expand_target = if self.occlusion_input.interactive_cursor {
+            1.36
+        } else {
+            1.0
+        };
+        let ring_expand_tau = if ring_expand_target > self.safe_ring_expand {
+            0.085
+        } else {
+            0.18
+        };
+        self.safe_ring_expand +=
+            (ring_expand_target - self.safe_ring_expand) * exp_alpha(dt, ring_expand_tau);
+        let safe_ring_active = self.safe_ring_active();
+        let safe_ring_error = if safe_ring_active {
+            let (gx, gz, _, _) = self.safe_ring_desired_root_world(
+                self.wx_to_px(goal_x),
+                self.wz_to_py(goal_z),
+                cur_vx,
+                cur_vy,
+            );
+            self.screen_error_to(gx, gz)
+        } else {
+            0.0
+        };
+
+        let holds_target = Self::holds_chase_target(self.clip_state.clip, self.clip_state.full)
+            || self.shake_hold > 0.0;
+        let approach_error = if safe_ring_active {
+            safe_ring_error
+        } else {
+            self.screen_excess_to(goal_x, goal_z)
+        };
+        if self.reset_chase_target && !holds_target {
+            self.tgt_x = goal_x;
+            self.tgt_z = goal_z;
+            if approach_error > 65.0 * self.scale {
+                self.catchup_active = true;
+            }
+            self.reset_chase_target = false;
+        }
+        if holds_target || approach_error < 24.0 * self.scale {
+            self.catchup_active = false;
+        }
+
         if self.queued_rest.is_some() && (moved || self.clip_state.clip != ClipId::Idle) {
             self.queued_rest = None;
         }
@@ -2572,12 +3007,13 @@ impl CatController {
         let idle_calm = self.clip_state.clip == ClipId::Idle
             && self.grab.is_none()
             && self.paw.is_none()
-            && self.dash.is_none()
+            && self.pending_clicks.is_empty()
             && self.shake_hold == 0.0
             && self.gait == ClipId::Idle
             && self.queued_rest.is_none();
 
         if idle_calm
+            && !safe_ring_active
             && self.turn_goal.is_none()
             && !Self::is_spin_or_purr(self.clip_state.clip)
             && self.still_sec > if want_loading { 0.2 } else { 0.5 }
@@ -2591,6 +3027,7 @@ impl CatController {
             }
         }
         if idle_calm
+            && !safe_ring_active
             && self.turn_goal.is_none()
             && self.meow.as_ref().is_some_and(|m| m.t < 0.5)
             && self.yaw.cos() < 0.45
@@ -2635,6 +3072,7 @@ impl CatController {
                     mix_f64(start_tz, goal_z, u),
                     mvx,
                     mvz,
+                    (cur_vx, cur_vy),
                 );
                 sum_vx += self.vel_x / sub_n as f64;
                 sum_vz += self.vel_z / sub_n as f64;
@@ -2644,6 +3082,7 @@ impl CatController {
         } else {
             self.vel_x = 0.0;
             self.vel_z = 0.0;
+            self.chase_speed = 0.0;
             self.yaw_vel *= (-dt / 0.05).exp();
         }
         self.tgt_x = goal_x;
@@ -2658,16 +3097,11 @@ impl CatController {
         let total_v = self.vel_x.hypot(self.vel_z);
         self.speed_smooth += (fwd_v.hypot(0.45 * lat_v) - self.speed_smooth) * exp_alpha(dt, 0.045);
 
-        if let Some(clicks) = &self.dash_clicks {
-            let rem = (wx - self.pos_x).hypot(wz - self.pos_z) - eff_reach;
-            let eta = match self.dash {
-                Some(d) => rem / d.v.max(1.0),
-                None => 0.0,
-            };
-            if self.dash.is_none() || eta < 0.07 {
-                let queued = clicks.clone();
-                self.dash_clicks = None;
-                for side in queued {
+        if !self.pending_clicks.is_empty() {
+            let screen_excess = self.screen_excess_to(wx, wz);
+            let eta = screen_excess / self.chase_speed.max(1.0);
+            if screen_excess < 44.0 || eta < 0.075 {
+                for side in std::mem::take(&mut self.pending_clicks) {
                     self.enqueue_paw(side);
                 }
             }
@@ -2779,8 +3213,7 @@ impl CatController {
         // Idle -> Sit / Loading transition
         if self.clip_state.clip == ClipId::Idle
             && self.paw.is_none()
-            && self.dash_clicks.is_none()
-            && self.dash.is_none()
+            && self.pending_clicks.is_empty()
             && self.demo_orbit.is_none()
             && self.turn_goal.is_none()
             && self.shake_hold == 0.0
@@ -2870,8 +3303,7 @@ impl CatController {
 
         // Overlay 2: Grab / Drag Stretch
         if let Some(g) = &mut self.grab {
-            let near =
-                self.dash.is_none() && (wx - self.pos_x).hypot(wz - self.pos_z) < eff_reach + 34.0;
+            let near = (wx - self.pos_x).hypot(wz - self.pos_z) < eff_reach + 34.0;
             g.t += dt;
             let want_g = if g.on && near && clip_now == ClipId::Idle {
                 1.0
@@ -3078,6 +3510,12 @@ impl CatController {
 
         let root_sx = self.wx_to_px(self.pos_x);
         let root_sy = self.wz_to_py(self.pos_z);
+        let body_center_screen = Vec2::new(
+            root_sx as f32,
+            (root_sy - BODY_Y_OFFSET * self.scale) as f32,
+        );
+        let body_radius_px = (BODY_RADIUS * self.scale) as f32;
+        let petting_or_spinning = self.is_petting_or_spinning();
         let reach_sx = self.wx_to_px(self.pos_x + eff_reach * self.yaw.sin());
         let reach_sy = self.wz_to_py(self.pos_z + eff_reach * self.yaw.cos());
         let away_px = (reach_sx - self.cur_x).hypot(reach_sy - self.cur_y) as f32;
@@ -3094,6 +3532,8 @@ impl CatController {
         ControllerTickOutput {
             pose,
             root_screen_pos: Vec2::new(root_sx as f32, root_sy as f32),
+            body_center_screen,
+            body_radius_px,
             hotspot: Vec2::new(self.cur_x as f32, self.cur_y as f32),
             scale: self.scale,
             state: new_state,
@@ -3112,6 +3552,7 @@ impl CatController {
                 && !self.blender.is_active()
                 && self.meow.is_none()
                 && self.paw.is_none(),
+            petting_or_spinning,
         }
     }
 }
@@ -3231,6 +3672,7 @@ mod tests {
         // Now drive Idle -> Walk -> Run -> Walk -> Idle while tracking yaw continuity every frame.
         let mut prev_yaw = ctrl.last_pose.root.yaw;
         let mut prev_state = ctrl.reported_state;
+        let mut state_sequence = vec![prev_state];
         let mut gait_switches = 0usize;
         let mut max_yaw_step = 0.0_f64;
         let mut min_abs_yaw = f64::INFINITY;
@@ -3245,6 +3687,7 @@ mod tests {
             if out.state != prev_state {
                 gait_switches += 1;
                 prev_state = out.state;
+                state_sequence.push(prev_state);
             }
             prev_yaw = out.pose.root.yaw;
         }
@@ -3268,6 +3711,7 @@ mod tests {
                 if out.state != prev_state {
                     gait_switches += 1;
                     prev_state = out.state;
+                    state_sequence.push(prev_state);
                 }
                 prev_yaw = out.pose.root.yaw;
             }
@@ -3276,6 +3720,17 @@ mod tests {
         assert!(
             gait_switches >= 3,
             "expected multiple gait transitions, got {gait_switches}"
+        );
+        assert!(
+            state_sequence.windows(5).any(|states| states
+                == [
+                    PetAction::Idle,
+                    PetAction::Walk,
+                    PetAction::Run,
+                    PetAction::Walk,
+                    PetAction::Idle
+                ]),
+            "expected Idle -> Walk -> Run -> Walk -> Idle, got {state_sequence:?}"
         );
         assert!(
             max_yaw_step < 0.35,
@@ -3313,24 +3768,28 @@ mod tests {
     }
 
     #[test]
-    fn low_power_wake_flick_does_not_misfire_sluggish_dash() {
+    fn discontinuous_pointer_jumps_clear_history_without_teleporting() {
         let mut ctrl = CatController::new(Vec2::new(400.0, 400.0), 1.0);
         ctrl.pointer_move(400.0, 400.0, Some(0.0));
-        let _ = ctrl.update(0.016, Some(0.0));
+        let first = ctrl.update(0.016, Some(0.0));
 
-        // 85ms gap (typical low-power 50ms wake + scheduling) and 220px quick flick -> no dash.
+        // A quick flick after an 85ms low-power gap stays in the continuous chase path.
         ctrl.pointer_move(620.0, 400.0, Some(85.0));
+        assert_eq!(ctrl.hist.len(), 2);
+        let after_flick = ctrl.update(0.016, Some(85.0));
+        let flick_step = (after_flick.root_screen_pos - first.root_screen_pos).length();
         assert!(
-            ctrl.dash.is_none(),
-            "quick mouse flick after low-power idle should use crisp tow, not sluggish dash"
+            flick_step < 90.0,
+            "quick flick teleported {flick_step:.1}px"
         );
 
-        // True teleport (>360px after >120ms stall) still triggers dash.
+        // A true discontinuity clears stale history and still accelerates smoothly from rest.
         ctrl.pointer_move(1100.0, 400.0, Some(300.0));
-        assert!(
-            ctrl.dash.is_some(),
-            "large discontinuity after long stall should still dash"
-        );
+        assert_eq!(ctrl.hist.len(), 1);
+        assert_eq!(ctrl.chase_speed, 0.0);
+        let after_jump = ctrl.update(0.016, Some(300.0));
+        let jump_step = (after_jump.root_screen_pos - after_flick.root_screen_pos).length();
+        assert!(jump_step < 60.0, "pointer jump teleported {jump_step:.1}px");
     }
 
     #[test]
@@ -3357,6 +3816,588 @@ mod tests {
         assert!(
             d_close + 25.0 < d_far,
             "expected follow_distance/follow_speed tuning to tighten tracking: close={d_close:.1}, far={d_far:.1}"
+        );
+    }
+
+    #[test]
+    fn purr_exit_runs_to_distant_cursor_without_teleport() {
+        let mut ctrl = CatController::new(Vec2::new(300.0, 300.0), 1.0);
+        ctrl.set_follow_responsiveness(0.95);
+        let mut t = 0.0;
+        ctrl.pointer_move(300.0, 300.0, Some(t));
+        let mut previous_root = ctrl.update(0.016, Some(t)).root_screen_pos;
+
+        ctrl.trigger(PetAction::Purr);
+        t += 16.0;
+        let purr = ctrl.update(0.016, Some(t));
+        assert_eq!(purr.state, PetAction::Purr);
+        assert!(purr.petting_or_spinning);
+
+        let target = Vec2::new(900.0, 300.0);
+        t += 16.0;
+        ctrl.pointer_move(target.x as f64, target.y as f64, Some(t));
+        let moved_at = t;
+        let mut max_step = 0.0_f32;
+        let mut saw_run = false;
+        let mut saw_catchup = false;
+        let mut arrived = None;
+
+        for _ in 0..70 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            max_step = max_step.max((out.root_screen_pos - previous_root).length());
+            previous_root = out.root_screen_pos;
+            saw_run |= out.state == PetAction::Run;
+            saw_catchup |= ctrl.catchup_active;
+            if out.away_px < 12.0 && arrived.is_none() {
+                arrived = Some((t - moved_at) / 1000.0);
+            }
+        }
+
+        assert!(max_step < 60.0, "Purr exit teleported by {max_step:.1}px");
+        assert!(saw_run, "distant chase should transition into Run gait");
+        assert!(saw_catchup, "Purr exit should enter catch-up regime");
+        let elapsed = arrived.expect("cat should arrive near the distant cursor");
+        assert!(
+            (0.3..=0.85).contains(&elapsed),
+            "distant chase arrived in {elapsed:.3}s"
+        );
+    }
+
+    fn normal_sweep_max_gap(responsiveness: f64) -> f32 {
+        let mut ctrl = CatController::new(Vec2::new(200.0, 400.0), 1.0);
+        ctrl.set_follow_responsiveness(responsiveness);
+        let mut t = 0.0;
+        let mut x = 200.0;
+        ctrl.pointer_move(x, 400.0, Some(t));
+        let _ = ctrl.update(0.016, Some(t));
+        let mut max_gap = 0.0_f32;
+        for _ in 0..90 {
+            t += 16.0;
+            x += 28.8;
+            ctrl.pointer_move(x, 400.0, Some(t));
+            let _ = ctrl.update(0.016, Some(t));
+            let gap = ctrl.screen_excess_to(ctrl.px_to_wx(x), ctrl.py_to_wz(400.0)) as f32;
+            max_gap = max_gap.max(gap);
+        }
+        max_gap
+    }
+
+    #[test]
+    fn normal_fast_sweep_tracks_tightly_at_high_responsiveness_and_lags_more_at_low() {
+        let high_gap = normal_sweep_max_gap(0.90);
+        let low_gap = normal_sweep_max_gap(0.15);
+        assert!(
+            high_gap < 70.0,
+            "high-responsiveness sweep lagged {high_gap:.1}px"
+        );
+        assert!(
+            low_gap > high_gap + 60.0,
+            "low responsiveness should trail further: high={high_gap:.1}px low={low_gap:.1}px"
+        );
+    }
+
+    fn place_body_center(ctrl: &mut CatController, center: Vec2) {
+        let scale = ctrl.scale;
+        ctrl.pos_x = center.x as f64 / scale;
+        ctrl.pos_z = (center.y as f64 + BODY_Y_OFFSET * scale) / (scale * SIN_ELEV);
+        ctrl.feet = [None; 4];
+    }
+
+    fn snap_cursor_for_test(ctrl: &mut CatController, cursor: Vec2, t: f64) {
+        ctrl.pointer_move(cursor.x as f64, cursor.y as f64, Some(t));
+        ctrl.tgt_x = ctrl.px_to_wx(cursor.x as f64);
+        ctrl.tgt_z = ctrl.py_to_wz(cursor.y as f64);
+    }
+
+    fn face_cursor_for_test(ctrl: &mut CatController, cursor: Vec2) {
+        let yaw = (ctrl.px_to_wx(cursor.x as f64) - ctrl.pos_x)
+            .atan2(ctrl.py_to_wz(cursor.y as f64) - ctrl.pos_z);
+        ctrl.yaw = yaw;
+        ctrl.target_yaw = yaw;
+        ctrl.yaw_vel = 0.0;
+        ctrl.turn_dir = 0.0;
+    }
+
+    #[test]
+    fn safe_ring_approaches_cleanly_in_all_8_directions_without_overshoot_or_arc() {
+        let inv_sqrt2 = 0.5_f32.sqrt();
+        let directions = [
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (-inv_sqrt2, -inv_sqrt2),
+            (inv_sqrt2, -inv_sqrt2),
+            (-inv_sqrt2, inv_sqrt2),
+            (inv_sqrt2, inv_sqrt2),
+        ];
+        let center = Vec2::new(800.0, 600.0);
+        let r_safe = (BODY_RADIUS + BASE_CLEARANCE) as f32;
+
+        for (dx, dy) in directions {
+            let mut ctrl = CatController::new(center, 1.0);
+            ctrl.set_bounds(1600.0, 1200.0);
+            place_body_center(
+                &mut ctrl,
+                Vec2::new(center.x - dx * r_safe, center.y - dy * r_safe),
+            );
+            ctrl.pointer_move(center.x as f64, center.y as f64, Some(0.0));
+            face_cursor_for_test(&mut ctrl, center);
+            ctrl.set_occlusion_input(OcclusionInput {
+                dodge_enabled: true,
+                interactive_cursor: false,
+                cursor_in_body: false,
+            });
+
+            let mut t = 0.0;
+            let mut cursor = center;
+            let mut last = ctrl.update(0.016, Some(t));
+            let mut max_step = 0.0_f32;
+            let mut max_backtrack = 0.0_f32;
+            let mut min_body_dist = last.body_center_screen.distance(cursor);
+
+            for _ in 0..60 {
+                let previous = last.body_center_screen;
+                t += 16.0;
+                cursor = Vec2::new(cursor.x + dx * 8.0, cursor.y + dy * 8.0);
+                ctrl.pointer_move(cursor.x as f64, cursor.y as f64, Some(t));
+                last = ctrl.update(0.016, Some(t));
+                let delta = last.body_center_screen - previous;
+                max_step = max_step.max(delta.length());
+                max_backtrack = max_backtrack.max(-(delta.x * dx + delta.y * dy));
+                min_body_dist = min_body_dist.min(last.body_center_screen.distance(cursor));
+            }
+            for _ in 0..50 {
+                let previous = last.body_center_screen;
+                t += 16.0;
+                last = ctrl.update(0.016, Some(t));
+                let delta = last.body_center_screen - previous;
+                max_step = max_step.max(delta.length());
+                max_backtrack = max_backtrack.max(-(delta.x * dx + delta.y * dy));
+                min_body_dist = min_body_dist.min(last.body_center_screen.distance(cursor));
+            }
+
+            let final_dist = last.body_center_screen.distance(cursor);
+            assert!(
+                max_step < 24.0,
+                "direction ({dx:.2}, {dy:.2}) jumped {max_step:.1}px"
+            );
+            assert!(
+                max_backtrack < 0.2,
+                "direction ({dx:.2}, {dy:.2}) bounced backwards {max_backtrack:.2}px"
+            );
+            assert!(
+                min_body_dist >= last.body_radius_px,
+                "direction ({dx:.2}, {dy:.2}) entered body radius: {min_body_dist:.1}px"
+            );
+            assert!(
+                (final_dist - r_safe).abs() < 2.0,
+                "direction ({dx:.2}, {dy:.2}) settled at {final_dist:.1}px, expected {r_safe:.1}px"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_ring_magnetic_repulsion_slides_out_radially_while_facing_cursor() {
+        let body = Vec2::new(800.0, 600.0);
+        let cases = [
+            (Vec2::new(-12.0, 0.0), Vec2::new(1.0, 0.0)),
+            (Vec2::new(12.0, 0.0), Vec2::new(-1.0, 0.0)),
+            (Vec2::new(0.0, -12.0), Vec2::new(0.0, 1.0)),
+            (Vec2::new(0.0, 12.0), Vec2::new(0.0, -1.0)),
+        ];
+        let r_safe = (BODY_RADIUS + BASE_CLEARANCE) as f32;
+
+        for (offset, expected_dir) in cases {
+            let cursor = Vec2::new(body.x + offset.x, body.y + offset.y);
+            let mut ctrl = CatController::new(body, 1.0);
+            ctrl.set_bounds(1600.0, 1200.0);
+            place_body_center(&mut ctrl, body);
+            snap_cursor_for_test(&mut ctrl, cursor, 0.0);
+            face_cursor_for_test(&mut ctrl, cursor);
+            ctrl.set_occlusion_input(OcclusionInput {
+                dodge_enabled: true,
+                interactive_cursor: false,
+                cursor_in_body: true,
+            });
+
+            let mut t = 0.0;
+            let mut previous = body;
+            let mut last = ctrl.update(0.016, Some(t));
+            let mut max_step = 0.0_f32;
+            let mut settled_window = 0.0_f32;
+            for frame in 0..55 {
+                let delta = last.body_center_screen - previous;
+                max_step = max_step.max(delta.length());
+                if frame >= 40 {
+                    settled_window = settled_window.max(delta.length());
+                }
+                previous = last.body_center_screen;
+                t += 16.0;
+                last = ctrl.update(0.016, Some(t));
+            }
+
+            let displacement = last.body_center_screen - body;
+            let along = displacement.x * expected_dir.x + displacement.y * expected_dir.y;
+            let lateral = (displacement.x * expected_dir.y - displacement.y * expected_dir.x).abs();
+            let distance = last.body_center_screen.distance(cursor);
+            let expected_travel = r_safe - body.distance(cursor);
+            let to_cursor_x = ctrl.px_to_wx(cursor.x as f64) - ctrl.pos_x;
+            let to_cursor_z = ctrl.py_to_wz(cursor.y as f64) - ctrl.pos_z;
+            let to_cursor_len = to_cursor_x.hypot(to_cursor_z).max(1e-9);
+            let facing_dot = (last.pose.root.yaw.sin() * to_cursor_x
+                + last.pose.root.yaw.cos() * to_cursor_z)
+                / to_cursor_len;
+
+            assert!(max_step < 25.0, "offset {offset:?} jumped {max_step:.1}px");
+            assert!(
+                settled_window < 0.25,
+                "offset {offset:?} kept oscillating by {settled_window:.2}px"
+            );
+            assert!(
+                along >= expected_travel - 4.0 && lateral < 2.0,
+                "offset {offset:?} took a curved path: along={along:.1}px lateral={lateral:.1}px"
+            );
+            assert!(
+                distance >= r_safe - 4.0,
+                "offset {offset:?} stopped too close: {distance:.1}px"
+            );
+            assert!(
+                facing_dot > 0.95,
+                "offset {offset:?} did not face cursor: dot={facing_dot:.3}"
+            );
+
+            let mut saw_sit = false;
+            let mut saw_sleep = false;
+            for _ in 0..260 {
+                t += 16.0;
+                let out = ctrl.update(0.016, Some(t));
+                saw_sit |= out.state == PetAction::Sit;
+                saw_sleep |= out.state == PetAction::Sleep;
+                if saw_sleep {
+                    break;
+                }
+            }
+            assert!(
+                saw_sit,
+                "offset {offset:?} could not settle into Sit outside the ring"
+            );
+            assert!(
+                saw_sleep,
+                "offset {offset:?} could not settle into Sleep outside the ring"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_ring_handles_screen_bounds_and_interactive_expansion() {
+        let mut ctrl = CatController::new(Vec2::new(400.0, 300.0), 1.0);
+        ctrl.set_bounds(800.0, 600.0);
+
+        // A cursor inside the right safety margin must push the body back into the screen.
+        place_body_center(&mut ctrl, Vec2::new(780.0, 300.0));
+        let (gx, gz, body_dist, r_safe) = ctrl.safe_ring_desired_root_world(770.0, 300.0, 0.0, 0.0);
+        let target_bx = ctrl.wx_to_px(gx);
+        let target_by = ctrl.wz_to_py(gz) - BODY_Y_OFFSET;
+        assert!((body_dist - 10.0).abs() < 1e-6);
+        assert!((r_safe - 50.0).abs() < 1e-6);
+        assert!(
+            (720.0 - 1e-6..758.0).contains(&target_bx)
+                && (target_bx - 770.0).hypot(target_by - 300.0) >= 49.0,
+            "corner fallback failed to turn inward: target=({target_bx:.2}, {target_by:.2})"
+        );
+
+        // A head-on cursor near the top edge gets the perpendicular nudge toward open space.
+        place_body_center(&mut ctrl, Vec2::new(440.0, 100.0));
+        let (gx, gz, body_dist, r_safe) =
+            ctrl.safe_ring_desired_root_world(400.0, 100.0, 300.0, 0.0);
+        let target_bx = ctrl.wx_to_px(gx);
+        let target_by = ctrl.wz_to_py(gz) - BODY_Y_OFFSET;
+        assert!((body_dist - 40.0).abs() < 1e-6);
+        assert!((r_safe - 50.0).abs() < 1e-6);
+        assert!(
+            target_by > 100.5 && (target_bx - 400.0).hypot(target_by - 100.0) <= 50.001,
+            "head-on nudge should deflect into the screen: target=({target_bx:.2}, {target_by:.2})"
+        );
+
+        ctrl.set_occlusion_input(OcclusionInput {
+            dodge_enabled: true,
+            interactive_cursor: true,
+            cursor_in_body: false,
+        });
+        let mut t = 0.0;
+        for _ in 0..40 {
+            t += 16.0;
+            let _ = ctrl.update(0.016, Some(t));
+        }
+        assert!(
+            (ctrl.safe_ring_expand - 1.36).abs() < 0.005,
+            "interactive cursor did not expand the ring: {}",
+            ctrl.safe_ring_expand
+        );
+        let (_, _, _, expanded_r) = ctrl.safe_ring_desired_root_world(400.0, 300.0, 0.0, 0.0);
+        assert!((expanded_r - 68.0).abs() < 0.4);
+
+        let expanded = ctrl.safe_ring_expand;
+        ctrl.set_occlusion_input(OcclusionInput {
+            dodge_enabled: true,
+            interactive_cursor: false,
+            cursor_in_body: false,
+        });
+        t += 16.0;
+        let _ = ctrl.update(0.016, Some(t));
+        assert!(
+            ctrl.safe_ring_expand < expanded && ctrl.safe_ring_expand > 1.0,
+            "ring did not relax smoothly after leaving the interactive cursor"
+        );
+    }
+
+    #[test]
+    fn safe_ring_catchup_engages_after_purr_exit_to_distant_cursor() {
+        let mut ctrl = CatController::new(Vec2::new(300.0, 300.0), 1.0);
+        ctrl.set_follow_responsiveness(0.95);
+        ctrl.set_bounds(1600.0, 1200.0);
+        let mut t = 0.0;
+        ctrl.pointer_move(300.0, 300.0, Some(t));
+        let _ = ctrl.update(0.016, Some(t));
+        ctrl.set_occlusion_input(OcclusionInput {
+            dodge_enabled: true,
+            interactive_cursor: false,
+            cursor_in_body: false,
+        });
+        ctrl.trigger(PetAction::Purr);
+        t += 16.0;
+        assert_eq!(ctrl.update(0.016, Some(t)).state, PetAction::Purr);
+
+        let target = Vec2::new(1000.0, 300.0);
+        t += 16.0;
+        ctrl.pointer_move(target.x as f64, target.y as f64, Some(t));
+        let mut previous = ctrl.update(0.016, Some(t)).root_screen_pos;
+        let mut saw_catchup = false;
+        let mut max_step = 0.0_f32;
+        let mut last = None;
+        for _ in 0..120 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            max_step = max_step.max((out.root_screen_pos - previous).length());
+            previous = out.root_screen_pos;
+            saw_catchup |= ctrl.catchup_active;
+            last = Some(out);
+        }
+        assert!(saw_catchup, "Purr exit did not engage safe-ring catch-up");
+        assert!(max_step < 90.0, "safe-ring catch-up jumped {max_step:.1}px");
+        let final_dist = last
+            .expect("updated controller")
+            .body_center_screen
+            .distance(target);
+        assert!(
+            (final_dist - 50.0).abs() < 3.0,
+            "safe-ring catch-up settled at {final_dist:.1}px from cursor"
+        );
+    }
+
+    #[test]
+    fn sleep_wake_fast_run_is_smooth_and_reaches_cursor() {
+        let mut ctrl = CatController::new(Vec2::new(300.0, 300.0), 1.0);
+        let mut t = 0.0;
+        let mut slept = false;
+        for _ in 0..350 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            if out.state == PetAction::Sleep {
+                slept = true;
+                break;
+            }
+        }
+        assert!(slept, "controller should reach Sleep before wake test");
+        let sleep_root = ctrl.update(0.016, Some(t + 16.0)).root_screen_pos;
+
+        let target = Vec2::new(800.0, 300.0);
+        t += 32.0;
+        ctrl.pointer_move(target.x as f64, target.y as f64, Some(t));
+        let moved_at = t;
+        let mut previous_root = sleep_root;
+        let mut max_step = 0.0_f32;
+        let mut saw_run = false;
+        let mut arrived = None;
+
+        for _ in 0..70 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            max_step = max_step.max((out.root_screen_pos - previous_root).length());
+            previous_root = out.root_screen_pos;
+            saw_run |= out.state == PetAction::Run;
+            if out.away_px < 12.0 && arrived.is_none() {
+                arrived = Some((t - moved_at) / 1000.0);
+            }
+        }
+
+        assert!(max_step < 60.0, "Sleep wake teleported by {max_step:.1}px");
+        assert!(saw_run, "Sleep wake should transition into Run gait");
+        let elapsed = arrived.expect("cat should reach cursor after waking");
+        assert!(
+            (0.25..=0.85).contains(&elapsed),
+            "Sleep wake chase arrived in {elapsed:.3}s"
+        );
+        assert!(
+            (previous_root - target).length() < 65.0,
+            "cat did not settle near distant target: {:?}",
+            previous_root
+        );
+    }
+
+    #[test]
+    fn remote_click_queues_until_cat_reaches_cursor() {
+        let mut ctrl = CatController::new(Vec2::new(300.0, 300.0), 1.0);
+        let mut t = 0.0;
+        ctrl.pointer_move(300.0, 300.0, Some(t));
+        let _ = ctrl.update(0.016, Some(t));
+        ctrl.trigger(PetAction::Purr);
+        t += 16.0;
+        assert_eq!(ctrl.update(0.016, Some(t)).state, PetAction::Purr);
+
+        let target = Vec2::new(900.0, 300.0);
+        t += 16.0;
+        ctrl.press(PawSide::Left, Some(target), Some(t));
+        for side in [PawSide::Right, PawSide::Both, PawSide::Left] {
+            ctrl.press(side, None, Some(t));
+        }
+        assert_eq!(ctrl.pending_clicks.len(), 3);
+        assert!(ctrl.paw.is_none());
+
+        let clicked_at = t;
+        let mut first_hit = None;
+        for _ in 0..80 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            if out.paw_hit.is_some() {
+                first_hit = Some(((t - clicked_at) / 1000.0, out.away_px));
+                break;
+            }
+        }
+
+        let (elapsed, away_px) = first_hit.expect("queued click should eventually paw-hit");
+        assert!(ctrl.pending_clicks.is_empty());
+        assert!(
+            elapsed > 0.35,
+            "far click hit too early after {elapsed:.3}s"
+        );
+        assert!(
+            away_px < 60.0,
+            "paw hit fired while {away_px:.1}px away from cursor"
+        );
+    }
+
+    #[test]
+    fn smart_dodge_steps_aside_but_stays_put_while_purring() {
+        let mut ctrl = CatController::new(Vec2::new(400.0, 300.0), 1.0);
+        let mut t = 0.0;
+        let initial = ctrl.update(0.016, Some(t));
+        let dodge_cursor = initial.body_center_screen;
+        t += 16.0;
+        snap_cursor_for_test(&mut ctrl, dodge_cursor, t);
+        ctrl.set_occlusion_input(OcclusionInput {
+            dodge_enabled: true,
+            interactive_cursor: false,
+            cursor_in_body: true,
+        });
+
+        let initial_distance = initial.body_center_screen.distance(dodge_cursor);
+        let mut previous_center = initial.body_center_screen;
+        let mut max_step = 0.0_f32;
+        let mut last = initial;
+        for _ in 0..40 {
+            t += 16.0;
+            last = ctrl.update(0.016, Some(t));
+            max_step = max_step.max((last.body_center_screen - previous_center).length());
+            previous_center = last.body_center_screen;
+        }
+
+        let distance = last.body_center_screen.distance(dodge_cursor);
+        assert!(
+            distance > initial_distance + 30.0,
+            "dodge should move body clear of cursor: {initial_distance:.1} -> {distance:.1}"
+        );
+        assert!(max_step < 60.0, "dodge teleported by {max_step:.1}px");
+        assert!(
+            last.body_center_screen.x > dodge_cursor.x
+                && last.body_center_screen.y > dodge_cursor.y,
+            "open-space dodge should prefer down-right: {:?}",
+            last.body_center_screen
+        );
+        assert!((last.body_radius_px - 32.0).abs() < 1e-3);
+
+        // Once clear of the cursor, turning off cursor_in_body while cursor stays still must NOT bounce back.
+        ctrl.set_occlusion_input(OcclusionInput {
+            dodge_enabled: true,
+            interactive_cursor: false,
+            cursor_in_body: false,
+        });
+        let settled_pos = last.body_center_screen;
+        for _ in 0..25 {
+            t += 16.0;
+            last = ctrl.update(0.016, Some(t));
+        }
+        let settled_distance = last.body_center_screen.distance(dodge_cursor);
+        assert!(
+            (settled_distance - (BODY_RADIUS + BASE_CLEARANCE) as f32).abs() < 2.0
+                && last.body_center_screen.distance(settled_pos) < 0.25,
+            "safe ring must hold clear of stationary cursor: {settled_distance:.1}px (was {:?}, now {:?})",
+            settled_pos,
+            last.body_center_screen
+        );
+
+        let mut purr = CatController::new(Vec2::new(400.0, 300.0), 1.0);
+        let mut t2 = 0.0;
+        let _ = purr.update(0.016, Some(t2));
+        purr.trigger(PetAction::Purr);
+        t2 += 16.0;
+        let purr_out = purr.update(0.016, Some(t2));
+        assert_eq!(purr_out.state, PetAction::Purr);
+        assert!(purr_out.petting_or_spinning);
+
+        // Move into the body without straying past Purr's stroke anchor radius.
+        let cursor = Vec2::new(408.0, 286.0);
+        assert!(purr_out.body_center_screen.distance(cursor) < purr_out.body_radius_px);
+        t2 += 16.0;
+        purr.pointer_move(cursor.x as f64, cursor.y as f64, Some(t2));
+        purr.set_occlusion_input(OcclusionInput {
+            dodge_enabled: true,
+            interactive_cursor: false,
+            cursor_in_body: true,
+        });
+        let mut previous_root = purr_out.root_screen_pos;
+        let mut max_move = 0.0_f32;
+        for _ in 0..30 {
+            t2 += 16.0;
+            let out = purr.update(0.016, Some(t2));
+            assert_eq!(out.state, PetAction::Purr);
+            assert!(out.petting_or_spinning);
+            max_move = max_move.max((out.root_screen_pos - previous_root).length());
+            previous_root = out.root_screen_pos;
+        }
+        assert!(
+            max_move < 1.0,
+            "cat dodged while Purr360 was active: {max_move:.2}px"
+        );
+    }
+
+    #[test]
+    fn vertical_fast_drag_tracks_within_thirty_five_pixels() {
+        let mut ctrl = CatController::new(Vec2::new(500.0, 200.0), 1.0);
+        let mut t = 0.0;
+        let mut max_y_error = 0.0_f32;
+        for step in 0..=40 {
+            t += 16.0;
+            let cursor_y = 200.0 + step as f32 * 10.0;
+            ctrl.pointer_move(500.0, cursor_y as f64, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            max_y_error = max_y_error.max((out.root_screen_pos.y - cursor_y).abs());
+        }
+        assert!(
+            max_y_error < 35.0,
+            "vertical fast drag diverged by {max_y_error:.1}px"
         );
     }
 }
