@@ -883,11 +883,17 @@ pub fn paint_close_icon(painter: &Painter, center: Pos2, r: f32, color: Color32)
     let d = r * 0.65;
     let st = Stroke::new(1.7, color);
     painter.line_segment(
-        [Pos2::new(center.x - d, center.y - d), Pos2::new(center.x + d, center.y + d)],
+        [
+            Pos2::new(center.x - d, center.y - d),
+            Pos2::new(center.x + d, center.y + d),
+        ],
         st,
     );
     painter.line_segment(
-        [Pos2::new(center.x + d, center.y - d), Pos2::new(center.x - d, center.y + d)],
+        [
+            Pos2::new(center.x + d, center.y - d),
+            Pos2::new(center.x - d, center.y + d),
+        ],
         st,
     );
 }

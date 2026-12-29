@@ -549,9 +549,8 @@ pub fn install_system_cjk_fonts(ctx: &egui::Context) -> Option<PathBuf> {
         else {
             continue;
         };
-        let (med_data, med_idx) =
-            build_font_data(&mut blob_cache, &spec.medium, cjk_tweak.clone())
-                .unwrap_or_else(|| (Arc::clone(&reg_data), reg_idx));
+        let (med_data, med_idx) = build_font_data(&mut blob_cache, &spec.medium, cjk_tweak.clone())
+            .unwrap_or_else(|| (Arc::clone(&reg_data), reg_idx));
         let (semi_data, semi_idx) = build_font_data(&mut blob_cache, &spec.semibold, cjk_tweak)
             .unwrap_or_else(|| (Arc::clone(&med_data), med_idx));
 
