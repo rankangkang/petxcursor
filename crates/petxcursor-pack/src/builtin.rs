@@ -135,6 +135,7 @@ pub fn builtin_summaries() -> Vec<PackSummary> {
                 builtin: true,
                 source_path: None,
                 animation_count: manifest.animations.len(),
+                rig: None,
             }
         })
         .collect()
@@ -232,6 +233,7 @@ pub fn builtin_manifest(id: &str) -> Option<PackManifest> {
         },
         follow: FollowConfig::default(),
         cursor: CursorConfig::default(),
+        rig: None,
         sheets,
         animations,
         sounds: BTreeMap::new(),

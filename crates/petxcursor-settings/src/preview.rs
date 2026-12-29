@@ -19,7 +19,7 @@ use petxcursor_core::{Direction8, Vec2};
 use petxcursor_pack::LoadedPetPack;
 use petxcursor_render::{
     Compositor, PetOpacityParams, PositionedEffect, ProceduralCoat, ProceduralRenderRequest,
-    RenderRequest, SpotlightFade,
+    ProceduralStyle, RenderRequest, SpotlightFade,
 };
 use std::f32::consts::FRAC_PI_4;
 use std::f64::consts::PI;
@@ -47,6 +47,7 @@ pub struct StageEvents {
 struct StageRenderKey {
     mode: StageMode,
     pack_hash: u64,
+    style_hash: u64,
     clip: ClipId,
     direction: Direction8,
     manual_frame: Option<usize>,
@@ -296,6 +297,7 @@ impl PetPreviewState {
         StageRenderKey {
             mode: self.mode,
             pack_hash: hash_stage_bytes(pack.id().as_bytes()),
+            style_hash: ProceduralStyle::from_pack(pack).map_or(0, |style| style.cache_hash()),
             clip: self.clip,
             direction: self.direction,
             manual_frame: self.manual_frame,
@@ -361,7 +363,7 @@ impl PetPreviewState {
 
     /// Number of discrete scrubber frames for the active clip (procedural or custom pack).
     pub fn frame_count(&self, pack: &LoadedPetPack) -> usize {
-        if ProceduralCoat::from_pack_id(pack.id()).is_some() {
+        if ProceduralStyle::from_pack(pack).is_some() {
             procedural_frame_count(self.clip)
         } else {
             let (clip, _) = pack.resolve_clip(self.clip.to_pet_action());
@@ -398,7 +400,7 @@ impl PetPreviewState {
     }
 
     fn clip_duration_secs(&self, pack: &LoadedPetPack) -> f32 {
-        if ProceduralCoat::from_pack_id(pack.id()).is_some() {
+        if ProceduralStyle::from_pack(pack).is_some() {
             self.clip.spec().duration as f32
         } else {
             let (clip, speed_mult) = pack.resolve_clip(self.clip.to_pet_action());
@@ -520,7 +522,7 @@ impl PetPreviewState {
         col_h: f32,
     ) -> StageEvents {
         let mut events = StageEvents::default();
-        let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
+        let is_procedural = ProceduralStyle::from_pack(pack).is_some();
         if self.mode != StageMode::Live || !is_procedural {
             self.reset_occlusion_feedback();
         }
@@ -768,7 +770,9 @@ impl PetPreviewState {
 
         // Render the 3D procedural cat (or custom sprite-sheet pack) into our reusable HiDPI Pixmap.
         let mut next_render_key: Option<StageRenderKey> = None;
-        let rendered = if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
+        let rendered = if let Some(style) = ProceduralStyle::from_pack(pack) {
+            let fallback_coat =
+                ProceduralCoat::from_pack_id(pack.id()).unwrap_or(ProceduralCoat::Black);
             if live_active {
                 let primary_down = pointer_left_down;
                 let interactive_kind = is_interactive_cursor(CursorKind::Arrow);
@@ -896,7 +900,7 @@ impl PetPreviewState {
                     dpi_scale: stage_dpi,
                     pet_pos: out.root_screen_pos,
                     pet_scale: out.scale as f32,
-                    coat,
+                    coat: fallback_coat,
                     outline: true,
                     rim: true,
                     shadow: config.shadow_enabled,
@@ -916,7 +920,7 @@ impl PetPreviewState {
                     0,
                     0,
                     hash_stage_pose(&out.pose),
-                    hash_procedural_render_request(&proc_req),
+                    hash_procedural_render_request(&proc_req, style.cache_hash()),
                 );
                 let settling_done = (target_opacity - self.current_opacity).abs() <= 0.005
                     && (1.0 - self.current_shrink_mult).abs() <= 0.005;
@@ -931,7 +935,11 @@ impl PetPreviewState {
                     None
                 } else {
                     next_render_key = Some(key);
-                    Some(self.compositor.render_procedural(&out.pose, &proc_req))
+                    Some(self.compositor.render_procedural_with_style(
+                        &out.pose,
+                        &proc_req,
+                        Some(style),
+                    ))
                 }
             } else {
                 let dur = self.clip.spec().duration.max(0.2);
@@ -955,7 +963,7 @@ impl PetPreviewState {
                     dpi_scale: stage_dpi,
                     pet_pos: pet_anchor,
                     pet_scale: stage_scale,
-                    coat,
+                    coat: fallback_coat,
                     outline: true,
                     rim: true,
                     shadow: config.shadow_enabled,
@@ -975,13 +983,17 @@ impl PetPreviewState {
                     (phase.clamp(0.0, 1.0) * 4096.0).round() as u32,
                     0,
                     hash_stage_pose(&pose),
-                    hash_procedural_render_request(&proc_req),
+                    hash_procedural_render_request(&proc_req, style.cache_hash()),
                 );
                 if self.texture.is_some() && self.last_render_key.as_ref() == Some(&key) {
                     None
                 } else {
                     next_render_key = Some(key);
-                    Some(self.compositor.render_procedural(&pose, &proc_req))
+                    Some(self.compositor.render_procedural_with_style(
+                        &pose,
+                        &proc_req,
+                        Some(style),
+                    ))
                 }
             }
         } else {
@@ -1112,7 +1124,7 @@ impl PetPreviewState {
         panel_w: f32,
     ) -> Option<PetAction> {
         let mut emitted = None;
-        let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
+        let is_procedural = ProceduralStyle::from_pack(pack).is_some();
 
         // Keep explicit vertical gaps predictable by zeroing outer item_spacing.y.
         ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
@@ -1298,7 +1310,7 @@ impl PetPreviewState {
 
 /// Renders a crisp 3D procedural portrait `ColorImage` masked into a clean circle
 /// for circular coat avatar buttons and pack tiles.
-pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<ColorImage> {
+pub fn render_style_avatar_image(style: ProceduralStyle, size_px: u32) -> Option<ColorImage> {
     let mut comp = Compositor::new();
     let mut pose = eval_clip(ClipId::Sit, 0.0, -0.35);
     pose.root.yaw = -0.30;
@@ -1312,7 +1324,7 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
         dpi_scale: 2.0,
         pet_pos: Vec2::new((logical as f32) * 0.50, (logical as f32) * 1.07),
         pet_scale: scale,
-        coat,
+        coat: ProceduralCoat::Black,
         outline: false,
         rim: true,
         shadow: false,
@@ -1325,7 +1337,9 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
         click_ripples: Vec::new(),
     };
 
-    let pixmap = comp.render_procedural(&pose, &req).ok()?;
+    let pixmap = comp
+        .render_procedural_with_style(&pose, &req, Some(style))
+        .ok()?;
     let w = pixmap.width() as usize;
     let h = pixmap.height() as usize;
     let src = pixmap.data();
@@ -1367,6 +1381,10 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
     }
 
     Some(ColorImage::from_rgba_premultiplied([w, h], &out))
+}
+
+pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<ColorImage> {
+    render_style_avatar_image(ProceduralStyle::from_coat(coat), size_px)
 }
 
 const STAGE_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1419,7 +1437,7 @@ fn hash_pet_opacity(mut hash: u64, opacity: &PetOpacityParams) -> u64 {
     }
 }
 
-fn hash_procedural_render_request(req: &ProceduralRenderRequest) -> u64 {
+fn hash_procedural_render_request(req: &ProceduralRenderRequest, style_hash: u64) -> u64 {
     let mut hash = STAGE_HASH_SEED;
     hash = hash_stage_u64(hash, u64::from(req.logical_size.0));
     hash = hash_stage_u64(hash, u64::from(req.logical_size.1));
@@ -1428,6 +1446,7 @@ fn hash_procedural_render_request(req: &ProceduralRenderRequest) -> u64 {
     hash = hash_stage_f32(hash, req.pet_pos.y);
     hash = hash_stage_f32(hash, req.pet_scale);
     hash = hash_stage_u64(hash, req.coat as u64);
+    hash = hash_stage_u64(hash, style_hash);
     hash = hash_stage_bool(hash, req.outline);
     hash = hash_stage_bool(hash, req.rim);
     hash = hash_stage_bool(hash, req.shadow);
@@ -1759,7 +1778,9 @@ fn pet_opacity_params(
 mod tests {
     use super::*;
     use petxcursor_core::config::PointerStyle;
-    use petxcursor_pack::{builtin_pack, builtin_pack_light, BUILTIN_BLACK_CAT_ID};
+    use petxcursor_pack::{
+        builtin_pack, builtin_pack_light, RigPreset, RigSpec, RigVoice, BUILTIN_BLACK_CAT_ID,
+    };
 
     #[test]
     fn studio_stage_supports_all_16_clips_compass_and_frame_stepping() {
@@ -1788,6 +1809,27 @@ mod tests {
 
         let avatar = render_coat_avatar_image(ProceduralCoat::Orange, 96);
         assert!(avatar.is_some());
+    }
+
+    #[test]
+    fn style_avatar_renders_custom_hamster_with_valid_nonempty_pixels() {
+        let style = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            voice: Some(RigVoice::Squeak),
+            fur: Some("#E8AE56".to_string()),
+            cheek_blush: Some("#F2A6A0".to_string()),
+            ..RigSpec::default()
+        });
+        let avatar = render_style_avatar_image(style, 128).expect("custom hamster avatar");
+        assert_eq!(avatar.resolution(), [128, 128]);
+        let visible = avatar.pixels().iter().filter(|p| p.a() > 32).count();
+        assert!(
+            visible > 1000,
+            "expected non-empty hamster avatar pixels, visible={visible}"
+        );
+        for px in avatar.pixels() {
+            assert!(px.r() <= px.a() && px.g() <= px.a() && px.b() <= px.a());
+        }
     }
 
     #[test]
@@ -1957,5 +1999,24 @@ mod tests {
         scaled.scale = 1.5;
         let scale_changed = state.stage_render_key(&pack, &scaled, (440, 340), 2.0, 120, 0, 7, 11);
         assert_ne!(base, scale_changed);
+
+        let mut rig_a = builtin_pack_light(BUILTIN_BLACK_CAT_ID).expect("light black cat");
+        rig_a.manifest.meta.id = "custom-rig-hamster".to_string();
+        rig_a.manifest.rig = Some(RigSpec {
+            preset: RigPreset::Hamster,
+            fur: Some("#D99242".to_string()),
+            ..RigSpec::default()
+        });
+        rig_a.manifest.sheets.clear();
+        rig_a.manifest.animations.clear();
+        rig_a.clips.clear();
+        rig_a.icon = None;
+        let mut rig_b = rig_a.clone();
+        rig_b.manifest.rig.as_mut().expect("rig").fur = Some("#3B6FB6".to_string());
+        let key_a = state.stage_render_key(&rig_a, &config, (440, 340), 2.0, 120, 0, 7, 11);
+        let key_b = state.stage_render_key(&rig_b, &config, (440, 340), 2.0, 120, 0, 7, 11);
+        assert_eq!(key_a.pack_hash, key_b.pack_hash);
+        assert_ne!(key_a.style_hash, key_b.style_hash);
+        assert_ne!(key_a, key_b);
     }
 }

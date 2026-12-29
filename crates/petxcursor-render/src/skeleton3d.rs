@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose, EarPose, LegPose};
+use petxcursor_pack::{EarShape, RigPreset, RigSpec, RigVoice, TailShape};
 
 pub const SKULL_RADII: [f64; 3] = [26.0, 20.0, 21.5];
 pub const HEAD_SCALE: f64 = 0.8;
@@ -96,6 +97,118 @@ impl SpeciesRig {
             Self::Shiba => 48.5,
             Self::Mameshiba => 47.5,
         }
+    }
+}
+
+/// Data-driven anatomical rig profile shared by skeleton solving and 3D rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigProfile {
+    pub skull_radii: [f64; 3],
+    pub head_scale: f64,
+    pub body_chub: f64,
+    pub leg_plump: f64,
+    pub ear_shape: EarShape,
+    pub ear_height: f64,
+    pub tail_shape: TailShape,
+    pub tail_len: f64,
+    pub tail_r0: f64,
+    pub tail_r1: f64,
+    pub has_muzzle: bool,
+    pub voice: RigVoice,
+}
+
+impl RigProfile {
+    pub fn from_species(species: SpeciesRig) -> Self {
+        let (body_chub, leg_plump, ear_shape, tail_shape, has_muzzle) = match species {
+            SpeciesRig::Cat => (1.0, 0.0, EarShape::Pointed, TailShape::Cat, false),
+            SpeciesRig::Shiba => (1.04, 0.7, EarShape::Shiba, TailShape::Shiba, true),
+            SpeciesRig::Mameshiba => (1.07, 1.0, EarShape::Shiba, TailShape::Shiba, true),
+        };
+        Self {
+            skull_radii: species.skull_radii(),
+            head_scale: species.head_scale(),
+            body_chub,
+            leg_plump,
+            ear_shape,
+            ear_height: species.ear_height(),
+            tail_shape,
+            tail_len: species.tail_len(),
+            tail_r0: species.tail_r0(),
+            tail_r1: species.tail_r1(),
+            has_muzzle,
+            voice: if species.is_dog() {
+                RigVoice::Dog
+            } else {
+                RigVoice::Cat
+            },
+        }
+    }
+
+    pub fn from_preset(preset: RigPreset) -> Self {
+        match preset {
+            RigPreset::Cat => Self::from_species(SpeciesRig::Cat),
+            RigPreset::Shiba => Self::from_species(SpeciesRig::Shiba),
+            RigPreset::Mameshiba => Self::from_species(SpeciesRig::Mameshiba),
+            RigPreset::Hamster => Self {
+                skull_radii: [28.0, 21.5, 22.0],
+                head_scale: 0.88,
+                body_chub: 1.18,
+                leg_plump: 1.1,
+                ear_shape: EarShape::Round,
+                ear_height: 10.5,
+                tail_shape: TailShape::Pom,
+                tail_len: 12.0,
+                tail_r0: 5.5,
+                tail_r1: 4.5,
+                has_muzzle: false,
+                voice: RigVoice::Squeak,
+            },
+        }
+    }
+
+    pub fn from_rig_spec(spec: &RigSpec) -> Self {
+        let mut profile = Self::from_preset(spec.preset);
+        if let Some(voice) = spec.voice {
+            profile.voice = voice;
+        }
+        if let Some(radii) = spec.skull_radii {
+            profile.skull_radii = [
+                f64::from(radii[0]),
+                f64::from(radii[1]),
+                f64::from(radii[2]),
+            ];
+        }
+        if let Some(value) = spec.head_scale {
+            profile.head_scale = f64::from(value);
+        }
+        if let Some(value) = spec.body_chub {
+            profile.body_chub = f64::from(value);
+        }
+        if let Some(value) = spec.leg_plump {
+            profile.leg_plump = f64::from(value);
+        }
+        if let Some(value) = spec.ear_shape {
+            profile.ear_shape = value;
+        }
+        if let Some(value) = spec.ear_height {
+            profile.ear_height = f64::from(value);
+        }
+        if let Some(value) = spec.tail_shape {
+            profile.tail_shape = value;
+        }
+        if let Some(value) = spec.tail_len {
+            profile.tail_len = f64::from(value);
+        }
+        if let Some(value) = spec.tail_r0 {
+            profile.tail_r0 = f64::from(value);
+        }
+        if let Some(value) = spec.tail_r1 {
+            profile.tail_r1 = f64::from(value);
+        }
+        if let Some(value) = spec.has_muzzle {
+            profile.has_muzzle = value;
+        }
+        profile
     }
 }
 
@@ -318,8 +431,19 @@ pub fn eval_ear_slice_for_species(
     ear: &EarPose,
     d: f64,
 ) -> EarSlice {
-    let (o, i, th, ax, ay, az, piv_x, piv_y, piv_z, k) = match species {
-        SpeciesRig::Cat => {
+    eval_ear_slice_for_profile(RigProfile::from_species(species), side, ear, d)
+}
+
+/// Evaluates an ear cross-section using the profile's shape and height.
+pub fn eval_ear_slice_for_profile(
+    profile: RigProfile,
+    side: f64,
+    ear: &EarPose,
+    d: f64,
+) -> EarSlice {
+    let (o, i, th, ax, ay, az, piv_x, piv_y, piv_z, k) = match profile.ear_shape {
+        EarShape::Pointed => {
+            let d = d / (profile.ear_height / EAR_HEIGHT).max(1e-4);
             let o = 1.0 + ear_taper(d, 10.4, 1.9);
             let i = 1.0 + ear_taper(d, 12.5, 1.6);
             let th = 1.0 + ear_taper(d, 9.5, 1.5);
@@ -337,10 +461,10 @@ pub fn eval_ear_slice_for_species(
                 k,
             )
         }
-        SpeciesRig::Shiba | SpeciesRig::Mameshiba => {
+        EarShape::Shiba => {
             // Iconic rounded-triangular Shiba ears: small, thick, softly rounded tips, set back on the
             // skull so the forehead dome shows in profile (distinct from tall sharp cat ears!).
-            let h = species.ear_height();
+            let h = profile.ear_height;
             let u = (d / (h + 4.5)).min(1.0);
             let o = 2.0 + ear_taper(d * 1.18, 9.2, 1.75);
             let i = 2.0 + ear_taper(d * 1.18, 10.6, 1.55);
@@ -357,6 +481,49 @@ pub fn eval_ear_slice_for_species(
                 14.0,
                 13.5,
                 0.6,
+                k,
+            )
+        }
+        EarShape::Round => {
+            let h = profile.ear_height.max(5.0);
+            let u = (d / (h + 4.0)).clamp(0.0, 1.0);
+            let cap = (u * (2.0 - u)).max(0.0).sqrt();
+            let o = 2.0 + 9.2 * cap;
+            let i = 2.0 + 10.6 * cap;
+            let th = 1.8 + 3.8 * cap;
+            let k = smoothstep_f64(-24.0, -6.0, -d);
+            let out_splay = (1.0 - u) * 1.1;
+            (
+                o,
+                i,
+                th,
+                18.0 + out_splay + (o - i) * 0.35,
+                28.5 - d,
+                -0.2 - 0.025 * d,
+                16.0,
+                13.5,
+                0.6,
+                k,
+            )
+        }
+        EarShape::Long => {
+            let h = profile.ear_height.max(5.0);
+            let u = (d / h).clamp(0.0, 1.0);
+            let cap = (u * (2.0 - u)).max(0.0).sqrt();
+            let o = 1.4 + 6.8 * cap;
+            let i = 1.4 + 8.0 * cap;
+            let th = 1.5 + 3.0 * cap;
+            let k = smoothstep_f64(-30.0, -8.0, -d);
+            (
+                o,
+                i,
+                th,
+                13.5 + (o - i) * 0.5,
+                14.0 + h - d,
+                -1.2 + 0.02 * d,
+                13.5,
+                13.0,
+                -1.5,
                 k,
             )
         }
@@ -454,13 +621,27 @@ pub fn tail_radius(idx_f: f64) -> f64 {
 
 #[inline]
 pub fn tail_radius_for_species(species: SpeciesRig, idx_f: f64) -> f64 {
+    tail_radius_for_profile(RigProfile::from_species(species), idx_f)
+}
+
+/// Evaluates tail thickness along `0.0..=TAIL_SEGMENTS` for a rig profile.
+pub fn tail_radius_for_profile(profile: RigProfile, idx_f: f64) -> f64 {
     let u = (idx_f / TAIL_SEGMENTS as f64).clamp(0.0, 1.0);
-    match species {
-        SpeciesRig::Cat => mix_f64(TAIL_R0, TAIL_R1, u.powf(0.9)),
-        SpeciesRig::Shiba | SpeciesRig::Mameshiba => {
+    match profile.tail_shape {
+        TailShape::Cat => mix_f64(profile.tail_r0, profile.tail_r1, u.powf(0.9)),
+        TailShape::Shiba => {
             // Thick at the base, tapering to a soft tip: an even taper keeps the curl's inner gap open.
-            mix_f64(species.tail_r0(), species.tail_r1(), u.powf(1.3))
+            mix_f64(profile.tail_r0, profile.tail_r1, u.powf(1.3))
         }
+        TailShape::Pom => {
+            let base = mix_f64(
+                profile.tail_r0,
+                profile.tail_r1,
+                smoothstep_f64(0.15, 1.0, u),
+            );
+            base + profile.tail_r1 * 0.62 * (PI * u).sin().powi(2)
+        }
+        TailShape::None => 0.0,
     }
 }
 
@@ -468,6 +649,7 @@ pub fn tail_radius_for_species(species: SpeciesRig, idx_f: f64) -> f64 {
 #[derive(Debug, Clone)]
 pub struct SolvedSkeleton {
     pub species: SpeciesRig,
+    pub profile: RigProfile,
     pub root: Vec3,
     pub pelvis: Vec3,
     pub spine: Vec3,
@@ -563,10 +745,22 @@ pub fn solve_skeleton(pose: &CatPose) -> SolvedSkeleton {
 
 /// Solves the complete 3D skeleton for a specific species rig (Cat, Shiba, or Mameshiba).
 pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> SolvedSkeleton {
+    solve_skeleton_for_profile(pose, RigProfile::from_species(species))
+}
+
+/// Solves the complete 3D skeleton for an arbitrary data-driven rig profile.
+pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> SolvedSkeleton {
+    let species = if profile == RigProfile::from_species(SpeciesRig::Mameshiba) {
+        SpeciesRig::Mameshiba
+    } else if profile == RigProfile::from_species(SpeciesRig::Shiba) {
+        SpeciesRig::Shiba
+    } else {
+        SpeciesRig::Cat
+    };
     let mut xf = RootTransform::from_pose(pose);
-    let skull_radii = species.skull_radii();
-    let head_scale = species.head_scale();
-    let ear_height = species.ear_height();
+    let skull_radii = profile.skull_radii;
+    let head_scale = profile.head_scale;
+    let ear_height = profile.ear_height;
     let pelvis_l = Vec3::new(pose.pelvis.x, pose.pelvis.y, pose.pelvis.z);
     let chest_l = Vec3::new(pose.chest.x, pose.chest.y, pose.chest.z);
     let spine_vec = chest_l.sub(pelvis_l);
@@ -713,8 +907,9 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
 
     // 12-segment 3D articulated tail with real-time floor collision
     let tail_pose = &pose.tail;
-    let is_shiba = species.is_dog();
-    let seg_len = species.tail_len() / TAIL_SEGMENTS as f64;
+    let is_shiba = profile.tail_shape == TailShape::Shiba;
+    let is_pom = profile.tail_shape == TailShape::Pom;
+    let seg_len = profile.tail_len / TAIL_SEGMENTS as f64;
     let root_y = pose.root.y;
     let ground_w = clamp_f64(tail_pose.ground, 0.0, 1.0);
     let sleep_relax = if is_shiba {
@@ -733,6 +928,9 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
         // when sitting so the curled ring rests neatly on the back in Rear, Side & 3/4 views!
         let awake_lift = mix_f64(1.38, 1.12, up) + (tail_pose.lift - 0.5) * 0.14;
         mix_f64(awake_lift, 0.02, sleep_relax)
+    } else if is_pom {
+        let gentle = mix_f64(1.15, 0.82, up);
+        (gentle + (tail_pose.lift - 0.65) * 0.10).clamp(0.45, 1.35)
     } else {
         tail_pose.lift
     };
@@ -741,6 +939,8 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
         // section gradually sweeps rightward via negative `curl_side_total`.
         let wag = (tail_pose.phase * 1.0).sin() * tail_pose.wave * 0.35;
         mix_f64(wag, tail_pose.side, sleep_relax)
+    } else if is_pom {
+        tail_pose.side * 0.22 + (tail_pose.phase * 2.4).sin() * tail_pose.wave * 0.18
     } else {
         tail_pose.side
     };
@@ -777,7 +977,7 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
     let mut tail = [Vec3::default(); TAIL_SEGMENTS + 1];
     tail[0] = xf.pt(tail_base_l);
     if ground_w > 0.0 {
-        let floor0 = root_y + tail_radius_for_species(species, 0.0);
+        let floor0 = root_y + tail_radius_for_profile(profile, 0.0);
         tail[0].y = tail[0].y.max(mix_f64(tail[0].y, floor0, ground_w));
     }
 
@@ -796,17 +996,23 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
         // Compact plush Shiba "makio" (巻尾) arching straight up and curling forward, then
         // gradually sweeping onto the dog's right flank so its rounded tip rests ON the back.
         mix_f64(3.15, 0.06, sleep_relax)
+    } else if is_pom {
+        (tail_pose.curl_up * 0.08).clamp(-0.18, 0.18)
     } else {
         tail_pose.curl_up
     };
     let curl_side_total = if is_shiba {
         // Negative = dog's anatomical right side (viewer's RIGHT when seen from behind!).
         mix_f64(-1.55 - 0.15 * up, tail_pose.curl_side * 0.85, sleep_relax)
+    } else if is_pom {
+        (tail_pose.curl_side * 0.14).clamp(-0.28, 0.28)
     } else {
         tail_pose.curl_side
     };
     let wave_amp = if is_shiba {
         tail_pose.wave * 0.35
+    } else if is_pom {
+        tail_pose.wave * 0.45
     } else {
         tail_pose.wave
     };
@@ -853,7 +1059,7 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
 
         let prev_pt = tail[idx - 1];
         let mut cur_pt = prev_pt.add_scaled(t_tan, seg_len);
-        let floor_y = root_y + tail_radius_for_species(species, idx as f64);
+        let floor_y = root_y + tail_radius_for_profile(profile, idx as f64);
         if ground_w > 0.0 && cur_pt.y < floor_y && (!is_shiba || sleep_relax > 0.5) {
             let raw_pt = cur_pt;
             let raw_up = t_up;
@@ -890,33 +1096,38 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
         hz_dir = nz / nlen;
         tail[idx] = cur_pt;
     }
+    if profile.tail_shape == TailShape::None {
+        tail.fill(xf.pt(pelvis_l));
+    }
 
     let neck_ctl_l = chest_l.add_scaled(spine_dir, 6.0);
     let neck_ctl = xf.pt(neck_ctl_l);
     let neck = neck_ctl.lerp(head_w, 0.45);
     let ear_pair = |side: f64, ep: &EarPose| -> SolvedEar {
-        let tip = eval_ear_slice_for_species(species, side, ep, 0.0);
-        let base = eval_ear_slice_for_species(species, side, ep, ear_height);
+        let tip = eval_ear_slice_for_profile(profile, side, ep, 0.0);
+        let base = eval_ear_slice_for_profile(profile, side, ep, ear_height);
         SolvedEar {
             base: head_pt(base.x, base.y, base.z),
             tip: head_pt(tip.x, tip.y, tip.z),
         }
     };
 
-    let (muzzle_base, muzzle_tip, muzzle_r0, muzzle_r1) = match species {
-        SpeciesRig::Cat => (Vec3::default(), Vec3::default(), 0.0, 0.0),
-        SpeciesRig::Shiba => (
-            head_pt(0.0, -4.6, 14.2),
-            head_pt(0.0, -6.2, 24.6),
-            10.2 * head_scale,
-            6.7 * head_scale,
-        ),
-        SpeciesRig::Mameshiba => (
+    let (muzzle_base, muzzle_tip, muzzle_r0, muzzle_r1) = if !profile.has_muzzle {
+        (Vec3::default(), Vec3::default(), 0.0, 0.0)
+    } else if species == SpeciesRig::Mameshiba {
+        (
             head_pt(0.0, -4.4, 13.8),
             head_pt(0.0, -6.0, 23.6),
             10.4 * head_scale,
             6.9 * head_scale,
-        ),
+        )
+    } else {
+        (
+            head_pt(0.0, -4.6, 14.2),
+            head_pt(0.0, -6.2, 24.6),
+            10.2 * head_scale,
+            6.7 * head_scale,
+        )
     };
 
     let pelvis_w = xf.pt(pelvis_l);
@@ -925,6 +1136,7 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
 
     SolvedSkeleton {
         species,
+        profile,
         root: Vec3::new(pose.root.x, pose.root.y, pose.root.z),
         pelvis: pelvis_w,
         spine: spine_w,
@@ -955,3 +1167,94 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
 
 /// Convenience angle constant for modules importing `skeleton3d`.
 pub const TWO_PI: f64 = PI * 2.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rig_profiles_preserve_species_constants_and_hamster_defaults() {
+        for species in [SpeciesRig::Cat, SpeciesRig::Shiba, SpeciesRig::Mameshiba] {
+            let profile = RigProfile::from_species(species);
+            assert_eq!(profile.skull_radii, species.skull_radii());
+            assert_eq!(profile.head_scale, species.head_scale());
+            assert_eq!(profile.ear_height, species.ear_height());
+            assert_eq!(profile.tail_len, species.tail_len());
+            assert_eq!(profile.tail_r0, species.tail_r0());
+            assert_eq!(profile.tail_r1, species.tail_r1());
+        }
+
+        let hamster = RigProfile::from_preset(RigPreset::Hamster);
+        assert_eq!(hamster.skull_radii, [28.0, 21.5, 22.0]);
+        assert_eq!(hamster.head_scale, 0.88);
+        assert_eq!(hamster.body_chub, 1.18);
+        assert_eq!(hamster.leg_plump, 1.1);
+        assert_eq!(hamster.ear_shape, EarShape::Round);
+        assert_eq!(hamster.ear_height, 10.5);
+        assert_eq!(hamster.tail_shape, TailShape::Pom);
+        assert_eq!(hamster.tail_len, 12.0);
+        assert_eq!(hamster.tail_r0, 5.5);
+        assert_eq!(hamster.tail_r1, 4.5);
+        assert!(!hamster.has_muzzle);
+        assert_eq!(hamster.voice, RigVoice::Squeak);
+    }
+
+    #[test]
+    fn rig_spec_applies_every_profile_override() {
+        let spec = RigSpec {
+            preset: RigPreset::Hamster,
+            voice: Some(RigVoice::Cat),
+            skull_radii: Some([22.0, 18.0, 19.0]),
+            head_scale: Some(1.1),
+            body_chub: Some(1.3),
+            leg_plump: Some(1.8),
+            ear_shape: Some(EarShape::Long),
+            ear_height: Some(30.0),
+            tail_shape: Some(TailShape::None),
+            tail_len: Some(8.0),
+            tail_r0: Some(3.0),
+            tail_r1: Some(2.0),
+            has_muzzle: Some(true),
+            ..RigSpec::default()
+        };
+        let profile = RigProfile::from_rig_spec(&spec);
+        assert_eq!(profile.voice, RigVoice::Cat);
+        assert_eq!(profile.skull_radii, [22.0, 18.0, 19.0]);
+        assert_eq!(profile.head_scale, f64::from(1.1_f32));
+        assert_eq!(profile.body_chub, f64::from(1.3_f32));
+        assert_eq!(profile.leg_plump, f64::from(1.8_f32));
+        assert_eq!(profile.ear_shape, EarShape::Long);
+        assert_eq!(profile.ear_height, 30.0);
+        assert_eq!(profile.tail_shape, TailShape::None);
+        assert_eq!(profile.tail_len, 8.0);
+        assert_eq!(profile.tail_r0, 3.0);
+        assert_eq!(profile.tail_r1, 2.0);
+        assert!(profile.has_muzzle);
+    }
+
+    #[test]
+    fn round_long_and_pom_none_profiles_solve_distinct_shapes() {
+        let pose = CatPose::default();
+        let round = RigProfile::from_preset(RigPreset::Hamster);
+        let round_tip = eval_ear_slice_for_profile(round, 1.0, &pose.ear_l, 0.0);
+        let round_base = eval_ear_slice_for_profile(round, 1.0, &pose.ear_l, round.ear_height);
+        assert!(round_base.hw > round_tip.hw * 2.5);
+
+        let mut long = RigProfile::from_preset(RigPreset::Cat);
+        long.ear_shape = EarShape::Long;
+        long.ear_height = 32.0;
+        let long_tip = eval_ear_slice_for_profile(long, 1.0, &pose.ear_l, 0.0);
+        let long_base = eval_ear_slice_for_profile(long, 1.0, &pose.ear_l, long.ear_height);
+        assert!(long_base.y < long_tip.y - 25.0);
+
+        let pom_mid = tail_radius_for_profile(round, TAIL_SEGMENTS as f64 * 0.5);
+        assert!(pom_mid > tail_radius_for_profile(round, 0.0));
+        assert!(pom_mid > tail_radius_for_profile(round, TAIL_SEGMENTS as f64));
+
+        let mut none = round;
+        none.tail_shape = TailShape::None;
+        assert_eq!(tail_radius_for_profile(none, 6.0), 0.0);
+        let solved = solve_skeleton_for_profile(&pose, none);
+        assert!(solved.tail.iter().all(|point| *point == solved.pelvis));
+    }
+}

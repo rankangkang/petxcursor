@@ -1669,6 +1669,17 @@ impl CatController {
         }
     }
 
+    /// Releases only an untimed pointer-hold grab (`until_ms == INFINITY`), preserving timed
+    /// preview `Stretch` grabs triggered via `trigger(PetAction::Stretch)`.
+    pub fn drop_pointer_grab(&mut self) {
+        if let Some(g) = &mut self.grab {
+            if g.on && !g.until_ms.is_finite() {
+                g.on = false;
+                self.pending_grab_dropped = true;
+            }
+        }
+    }
+
     pub fn is_grabbing(&self) -> bool {
         self.grab.as_ref().is_some_and(|g| g.on)
     }
@@ -1811,6 +1822,13 @@ impl CatController {
                 }
                 self.gait = ClipId::Idle;
                 self.queued_rest = Some(clip);
+                if self.clip_state.clip != ClipId::SpinFall {
+                    let eff_reach = self.effective_reach().max(1.0);
+                    self.turn_goal = Some(TurnGoal {
+                        to: rest_yaw,
+                        w: 150.0 / eff_reach,
+                    });
+                }
                 return;
             }
             self.enter_rest(clip);
@@ -3094,16 +3112,12 @@ impl CatController {
         }
         let eff_reach = self.effective_reach();
         if let Some(qr) = self.queued_rest {
-            if self.turn_goal.is_none()
-                && (wx - self.pos_x - eff_reach * self.yaw.sin())
-                    .hypot(wz - self.pos_z - eff_reach * self.yaw.cos())
-                    < 6.0
-            {
+            if self.turn_goal.is_none() {
                 let rest_yaw = self.pick_rest_yaw();
                 if wrap_angle_f64(rest_yaw - self.yaw).abs() > 0.05 {
                     self.turn_goal = Some(TurnGoal {
                         to: rest_yaw,
-                        w: 150.0 / eff_reach,
+                        w: 150.0 / eff_reach.max(1.0),
                     });
                 } else {
                     self.enter_rest(qr);
@@ -4863,6 +4877,82 @@ mod tests {
         assert!(
             before_screen.distance(after_screen) < 1e-3,
             "set_scale should preserve cat root screen position: before={before_screen:?} after={after_screen:?}"
+        );
+    }
+
+    #[test]
+    fn drop_pointer_grab_preserves_timed_stretch_preview_and_releases_hold_grab() {
+        let mut ctrl = CatController::new(Vec2::new(500.0, 400.0), 1.0);
+        ctrl.trigger(PetAction::Stretch);
+        assert!(ctrl.is_grabbing());
+        ctrl.drop_pointer_grab();
+        assert!(
+            ctrl.is_grabbing(),
+            "timed Stretch preview grab must survive drop_pointer_grab"
+        );
+
+        ctrl.grab_with_standoff(8.0, 4.0, 2.0, None);
+        assert!(ctrl.is_grabbing());
+        ctrl.drop_pointer_grab();
+        assert!(
+            !ctrl.is_grabbing(),
+            "untimed pointer-hold grab must be released by drop_pointer_grab"
+        );
+    }
+
+    #[test]
+    fn trigger_sit_and_sleep_after_off_yaw_motion_reaches_rest_without_stalling() {
+        let mut ctrl = CatController::new(Vec2::new(500.0, 400.0), 1.0);
+        let mut t = 0.0;
+        // Move cursor leftward so the cat faces away from rest yaw and stops at an arbitrary offset.
+        for step in 1..=20 {
+            t += 16.0;
+            ctrl.pointer_move(
+                500.0 - step as f64 * 8.0,
+                400.0 + step as f64 * 2.0,
+                Some(t),
+            );
+            let _ = ctrl.update(0.016, Some(t));
+        }
+
+        ctrl.trigger(PetAction::Sit);
+        let mut entered_sit = false;
+        for _ in 0..90 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            if out.state == PetAction::Sit {
+                entered_sit = true;
+                break;
+            }
+        }
+        assert!(
+            entered_sit,
+            "trigger(Sit) should rotate and enter Sit cleanly"
+        );
+
+        // Turn away again and verify trigger(Sleep) also completes.
+        for step in 1..=20 {
+            t += 16.0;
+            ctrl.pointer_move(
+                340.0 + step as f64 * 10.0,
+                440.0 - step as f64 * 3.0,
+                Some(t),
+            );
+            let _ = ctrl.update(0.016, Some(t));
+        }
+        ctrl.trigger(PetAction::Sleep);
+        let mut entered_sleep = false;
+        for _ in 0..90 {
+            t += 16.0;
+            let out = ctrl.update(0.016, Some(t));
+            if out.state == PetAction::Sleep {
+                entered_sleep = true;
+                break;
+            }
+        }
+        assert!(
+            entered_sleep,
+            "trigger(Sleep) should rotate and enter Sleep cleanly"
         );
     }
 }

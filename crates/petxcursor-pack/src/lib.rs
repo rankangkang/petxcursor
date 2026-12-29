@@ -15,14 +15,14 @@ pub use builtin::{
     BUILTIN_TUXEDO_CAT_ID,
 };
 pub use loader::{
-    export_pack_template, format_pack_error, import_pack_to_dir, list_all_pack_summaries,
-    load_pack, load_pack_from_archive, load_pack_from_dir, load_with_fallback,
-    scan_archive_summary, scan_pack_summary, ExportedTemplate, PackError, MAX_ARCHIVE_BYTES,
-    MAX_ENTRY_BYTES,
+    delete_pack_from_dir, export_pack_template, format_pack_error, import_pack_to_dir,
+    list_all_pack_summaries, load_pack, load_pack_from_archive, load_pack_from_dir,
+    load_with_fallback, scan_archive_summary, scan_pack_summary, ExportedTemplate, PackError,
+    MAX_ARCHIVE_BYTES, MAX_ENTRY_BYTES,
 };
 pub use manifest::{
-    validate_manifest, validate_relative_asset_path, validate_sheet_bounds, AnimationSpec,
-    CursorConfig, DirectionMode, DisplayConfig, FilterMode, FollowConfig, PackManifest, PackMeta,
-    ShadowConfig, SheetSpec, ValidationIssue, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION,
-    PACK_SCHEMA_VERSION,
+    parse_hex_rgba, validate_manifest, validate_relative_asset_path, validate_sheet_bounds,
+    AnimationSpec, CoatPattern, CursorConfig, DirectionMode, DisplayConfig, EarShape, FilterMode,
+    FollowConfig, PackManifest, PackMeta, RigPreset, RigSpec, RigVoice, ShadowConfig, SheetSpec,
+    TailShape, ValidationIssue, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION, PACK_SCHEMA_VERSION,
 };

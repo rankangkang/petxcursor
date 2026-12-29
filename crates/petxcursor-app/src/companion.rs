@@ -24,7 +24,8 @@ use petxcursor_platform::{
 };
 use petxcursor_render::{
     Compositor, CursorDrawParams, PetOpacityParams, PositionedEffect, ProceduralCoat,
-    ProceduralRenderRequest, RenderRequest, SpotlightFade, MAX_LOGICAL_CANVAS_SIZE,
+    ProceduralRenderRequest, ProceduralStyle, RenderRequest, SpotlightFade,
+    MAX_LOGICAL_CANVAS_SIZE,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -111,7 +112,7 @@ struct PresentedFrameKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProceduralFrameKey {
-    coat: ProceduralCoat,
+    style_hash: u64,
     pose_hash: u64,
     origin_x: i32,
     origin_y: i32,
@@ -221,16 +222,16 @@ impl PointerDrawKey {
     }
 }
 
-/// Platform-agnostic pet engine combining the real-time 60 FPS procedural 3D cat engine
-/// (for built-in coats) and legacy `PetPack v1` sprite-pack compatibility (for user-imported
-/// packs), tight local overlay bounding boxes, optional cursor replacement with hotspot
-/// morphing & safety recovery, and zero-redraw idle culling.
+/// Platform-agnostic pet engine combining the real-time 60 FPS procedural 3D engine
+/// (for built-in coats and custom `[rig]` packs) and legacy `PetPack v1` sprite-pack
+/// compatibility, tight local overlay bounding boxes, optional cursor replacement with
+/// hotspot morphing & safety recovery, and zero-redraw idle culling.
 pub struct CompanionEngine {
     config: AppConfig,
     pack_cache: PackCache,
-    // Real-time 3D procedural engine (used whenever the active pack is a built-in coat)
+    // Real-time 3D procedural engine (used for built-in coats and custom `[rig]` packs)
     cat_controller: CatController,
-    procedural_coat: Option<ProceduralCoat>,
+    procedural_style: Option<ProceduralStyle>,
     elapsed_ms: f64,
     desktop_bounds: Option<(Vec2, Vec2)>,
     last_root_screen_pos: Vec2,
@@ -285,7 +286,7 @@ impl CompanionEngine {
         }
         config.active_pack_id = pack.id().to_string();
 
-        let procedural_coat = ProceduralCoat::from_pack_id(pack.id());
+        let procedural_style = ProceduralStyle::from_pack(&pack);
         let motion_cfg = motion_config_from(&pack, &config);
         let sm_cfg = state_machine_config_from(&pack, &config);
         let dot_radius = pack.manifest.cursor.dot_radius;
@@ -316,7 +317,7 @@ impl CompanionEngine {
             config,
             pack_cache,
             cat_controller,
-            procedural_coat,
+            procedural_style,
             elapsed_ms: 0.0,
             desktop_bounds: None,
             last_root_screen_pos: target_initial,
@@ -372,7 +373,7 @@ impl CompanionEngine {
 
     #[cfg(test)]
     pub fn is_procedural(&self) -> bool {
-        self.procedural_coat.is_some()
+        self.procedural_style.is_some()
     }
 
     pub fn is_paused(&self) -> bool {
@@ -469,7 +470,7 @@ impl CompanionEngine {
                     self.cat_controller.set_laser_stalk(false);
                 }
                 PointerStyle::LaserDot => {
-                    self.cat_controller.drop_grab();
+                    self.cat_controller.drop_pointer_grab();
                     self.cat_controller.set_laser_stalk(true);
                 }
                 PointerStyle::SoftDot => {
@@ -477,12 +478,12 @@ impl CompanionEngine {
                     self.cat_controller.set_laser_stalk(false);
                 }
                 PointerStyle::System => {
-                    self.cat_controller.drop_grab();
+                    self.cat_controller.drop_pointer_grab();
                     self.cat_controller.set_laser_stalk(false);
                 }
             }
         } else {
-            self.cat_controller.drop_grab();
+            self.cat_controller.drop_pointer_grab();
             self.cat_controller.set_laser_stalk(false);
         }
     }
@@ -810,7 +811,7 @@ impl CompanionEngine {
         let actual_id = pack.id().to_string();
         self.config.active_pack_id = actual_id.clone();
 
-        self.procedural_coat = ProceduralCoat::from_pack_id(&actual_id);
+        self.procedural_style = ProceduralStyle::from_pack(&pack);
         let pet_scale = (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0) as f64;
         self.cat_controller.set_scale(pet_scale);
         self.cat_controller
@@ -914,7 +915,7 @@ impl CompanionEngine {
 
     /// Triggers an immediate semantic pet action on the live overlay (e.g. from settings preview).
     pub fn trigger_preview_action(&mut self, action: PetAction) {
-        if self.procedural_coat.is_some() {
+        if self.procedural_style.is_some() {
             self.cat_controller.trigger(action);
         } else {
             self.state_machine.trigger_action(action);
@@ -1090,9 +1091,9 @@ impl CompanionEngine {
             self.last_cursor_key = None;
         }
 
-        if let Some(coat) = self.procedural_coat {
+        if let Some(style) = self.procedural_style {
             return self.tick_procedural(
-                coat,
+                style,
                 input,
                 screen,
                 dt,
@@ -1123,7 +1124,7 @@ impl CompanionEngine {
     #[allow(clippy::too_many_arguments)]
     fn tick_procedural<O: PlatformOverlay, O2: PlatformOverlay, C: CursorController>(
         &mut self,
-        coat: ProceduralCoat,
+        style: ProceduralStyle,
         input: InputSnapshot,
         screen: ScreenInfo,
         dt: f32,
@@ -1474,7 +1475,7 @@ impl CompanionEngine {
             .collect();
 
         let key = ProceduralFrameKey {
-            coat,
+            style_hash: style.cache_hash(),
             pose_hash: hash_procedural_pose(&tick_out.pose),
             origin_x: screen_origin.x as i32,
             origin_y: screen_origin.y as i32,
@@ -1542,12 +1543,14 @@ impl CompanionEngine {
 
         let mut cat_presented = false;
         if self.last_procedural_key.as_ref() != Some(&key) || !overlay.is_visible() {
+            let fallback_coat = ProceduralCoat::from_pack_id(self.active_pack_id())
+                .unwrap_or(ProceduralCoat::Black);
             let req = ProceduralRenderRequest {
                 logical_size,
                 dpi_scale,
                 pet_pos: pet_local,
                 pet_scale,
-                coat,
+                coat: fallback_coat,
                 outline: true,
                 rim: true,
                 shadow: self.config.shadow_enabled,
@@ -1569,7 +1572,7 @@ impl CompanionEngine {
 
             let pixmap = self
                 .compositor
-                .render_procedural(&tick_out.pose, &req)
+                .render_procedural_with_style(&tick_out.pose, &req, Some(style))
                 .map_err(|e| PlatformError::OsFailure(format!("procedural render failed: {e}")))?;
 
             if !overlay.is_visible() {
@@ -2378,7 +2381,7 @@ fn state_machine_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> StateMach
 }
 
 fn one_shot_overrides_from(pack: &LoadedPetPack) -> BTreeMap<PetAction, OneShotOverride> {
-    if ProceduralCoat::from_pack_id(pack.id()).is_some() {
+    if pack.is_procedural() {
         return BTreeMap::new();
     }
     let mut overrides = BTreeMap::new();
@@ -2474,8 +2477,9 @@ mod tests {
     use super::*;
     use petxcursor_core::cursor_morph::CursorKind;
     use petxcursor_pack::{
-        export_pack_template, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-        BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+        export_pack_template, RigPreset, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+        BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID,
+        BUILTIN_TUXEDO_CAT_ID,
     };
     use petxcursor_platform::{CursorController, StubCursorController, StubOverlay};
 
@@ -2709,6 +2713,201 @@ mod tests {
             engine.frames_skipped()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn write_rig_only_test_pack(root: &Path, id: &str, fur: &str) {
+        std::fs::create_dir_all(root).expect("mkdir rig pack");
+        std::fs::write(
+            root.join("pack.toml"),
+            format!(
+                r#"schema_version = 1
+
+[meta]
+id = "{id}"
+name = "Custom Hamster"
+
+[rig]
+preset = "hamster"
+fur = "{fur}"
+voice = "squeak"
+"#
+            ),
+        )
+        .expect("write rig pack manifest");
+    }
+
+    #[test]
+    fn companion_engine_switches_between_builtin_custom_rig_and_sprite_packs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let packs_dir = tmp.path();
+        write_rig_only_test_pack(
+            &packs_dir.join("custom-rig-hamster-a"),
+            "custom-rig-hamster-a",
+            "#E5A44D",
+        );
+        write_rig_only_test_pack(
+            &packs_dir.join("custom-rig-hamster-b"),
+            "custom-rig-hamster-b",
+            "#7E9CD6",
+        );
+
+        let sprite_dir = packs_dir.join("custom-sprite-cat");
+        let exported =
+            export_pack_template(BUILTIN_BLACK_CAT_ID, &sprite_dir).expect("export template");
+        let manifest = std::fs::read_to_string(&exported.manifest_path)
+            .expect("read manifest")
+            .replace(BUILTIN_BLACK_CAT_ID, "custom-sprite-cat");
+        std::fs::write(&exported.manifest_path, manifest).expect("rewrite manifest");
+
+        let screen = ScreenInfo {
+            origin: Vec2::ZERO,
+            size: Vec2::new(1440.0, 900.0),
+            dpi_scale: 1.0,
+            is_primary: true,
+        };
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let cfg = AppConfig {
+            active_pack_id: "custom-rig-hamster-a".to_string(),
+            ..Default::default()
+        };
+        let mut engine = CompanionEngine::new(cfg, Some(packs_dir), Vec2::new(400.0, 400.0));
+        assert_eq!(engine.active_pack_id(), "custom-rig-hamster-a");
+        assert!(engine.is_procedural());
+        let pack_a = engine.active_pack().expect("active rig pack a");
+        assert!(pack_a.clips.is_empty());
+        assert_eq!(
+            pack_a.manifest.rig.as_ref().map(|rig| rig.preset),
+            Some(RigPreset::Hamster)
+        );
+        let style_hash_a = ProceduralStyle::from_pack(pack_a)
+            .expect("rig style a")
+            .cache_hash();
+
+        let assert_valid_frame = |overlay: &StubOverlay| {
+            let bytes = overlay.last_frame_bytes();
+            assert!(pixels_above_alpha(bytes, 32) > 0);
+            for px in bytes.as_chunks::<4>().0 {
+                assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+            }
+        };
+
+        for i in 1..=6 {
+            let out = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: Vec2::new(400.0 + i as f32 * 8.0, 400.0),
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("rig-only hamster tick");
+            assert!(out.presented);
+            assert_valid_frame(&overlay);
+        }
+        assert_eq!(
+            engine
+                .last_procedural_key
+                .as_ref()
+                .expect("rig a frame key")
+                .style_hash,
+            style_hash_a
+        );
+
+        let rest_input = InputSnapshot {
+            cursor_pos: Vec2::new(456.0, 400.0),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            engine.select_pack(BUILTIN_BLACK_CAT_ID, Some(packs_dir)),
+            BUILTIN_BLACK_CAT_ID
+        );
+        assert!(engine.is_procedural());
+        let out = engine
+            .tick(
+                rest_input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("builtin cat tick");
+        assert!(out.presented);
+        assert_valid_frame(&overlay);
+
+        assert_eq!(
+            engine.select_pack("custom-rig-hamster-b", Some(packs_dir)),
+            "custom-rig-hamster-b"
+        );
+        assert!(engine.is_procedural());
+        let pack_b = engine.active_pack().expect("active rig pack b");
+        assert!(pack_b.clips.is_empty());
+        let style_hash_b = ProceduralStyle::from_pack(pack_b)
+            .expect("rig style b")
+            .cache_hash();
+        assert_ne!(style_hash_a, style_hash_b);
+        let out = engine
+            .tick(
+                rest_input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("rig b switch tick");
+        assert!(out.presented);
+        assert_valid_frame(&overlay);
+        assert_eq!(
+            engine
+                .last_procedural_key
+                .as_ref()
+                .expect("rig b frame key")
+                .style_hash,
+            style_hash_b
+        );
+
+        assert_eq!(
+            engine.select_pack("custom-sprite-cat", Some(packs_dir)),
+            "custom-sprite-cat"
+        );
+        assert!(!engine.is_procedural());
+        let out = engine
+            .tick(
+                rest_input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("custom sprite tick");
+        assert!(out.presented);
+        assert_valid_frame(&overlay);
+
+        assert_eq!(
+            engine.select_pack(BUILTIN_ORANGE_CAT_ID, Some(packs_dir)),
+            BUILTIN_ORANGE_CAT_ID
+        );
+        assert!(engine.is_procedural());
+        let out = engine
+            .tick(
+                rest_input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("builtin return tick");
+        assert!(out.presented);
+        assert_valid_frame(&overlay);
     }
 
     #[test]
@@ -4267,5 +4466,107 @@ mod tests {
             "PointingHand should smoothly emphasize the custom pointer: {}",
             engine.pointer_snapshot.hover_emphasis
         );
+    }
+
+    #[test]
+    fn trigger_preview_stretch_sit_and_sleep_survive_idle_ticks_without_pointer_hold() {
+        let cfg = AppConfig {
+            active_pack_id: BUILTIN_BLACK_CAT_ID.to_string(),
+            ..Default::default()
+        };
+        let screen = ScreenInfo::default();
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let mut engine = CompanionEngine::new(cfg, None, Vec2::new(500.0, 400.0));
+
+        // Move briefly to skew yaw, then trigger Stretch without holding any toy pointer.
+        for step in 1..=12 {
+            let _ = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: Vec2::new(500.0 - step as f32 * 8.0, 400.0),
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("move tick");
+        }
+        let rest_pos = Vec2::new(404.0, 400.0);
+
+        engine.trigger_preview_action(PetAction::Stretch);
+        let mut saw_stretch = false;
+        for _ in 0..20 {
+            let out = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: rest_pos,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("stretch tick");
+            if out.action == PetAction::Stretch {
+                saw_stretch = true;
+                break;
+            }
+        }
+        assert!(
+            saw_stretch,
+            "trigger_preview_action(Stretch) must not be cancelled on the next tick"
+        );
+
+        engine.trigger_preview_action(PetAction::Sit);
+        let mut saw_sit = false;
+        for _ in 0..90 {
+            let out = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: rest_pos,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("sit tick");
+            if out.action == PetAction::Sit {
+                saw_sit = true;
+                break;
+            }
+        }
+        assert!(saw_sit, "trigger_preview_action(Sit) must reach Sit");
+
+        engine.trigger_preview_action(PetAction::Sleep);
+        let mut saw_sleep = false;
+        for _ in 0..90 {
+            let out = engine
+                .tick(
+                    InputSnapshot {
+                        cursor_pos: rest_pos,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut overlay,
+                    &mut cursor_ctrl,
+                )
+                .expect("sleep tick");
+            if out.action == PetAction::Sleep {
+                saw_sleep = true;
+                break;
+            }
+        }
+        assert!(saw_sleep, "trigger_preview_action(Sleep) must reach Sleep");
     }
 }

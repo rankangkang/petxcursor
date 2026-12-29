@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
+use petxcursor_pack::RigVoice;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::rig3d::{
@@ -46,8 +47,8 @@ fn make_skull_decal<'a, D>(
 where
     D: Fn(f64, f64, u32) -> f64,
 {
-    let k = skel.species.skull_radii();
-    let head_scale = skel.species.head_scale();
+    let k = skel.profile.skull_radii;
+    let head_scale = skel.profile.head_scale;
     let dx = az.sin() * el.cos();
     let dy = el.sin();
     let dz = az.cos() * el.cos();
@@ -176,6 +177,7 @@ pub fn draw_face_decals<D>(
     D: Fn(f64, f64, u32) -> f64,
 {
     let min_w = 0.95 / eff_scale.max(0.25);
+    let has_muzzle = skel.profile.has_muzzle;
     let eyes = &pose.eyes;
     let open = clamp_f64(eyes.open, 0.0, 1.25);
     let happy = clamp_f64(eyes.happy, 0.0, 1.0);
@@ -190,7 +192,7 @@ pub fn draw_face_decals<D>(
             skel,
             side * EYE_AZ + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.09,
             EYE_EL + clamp_f64(eyes.look_y, -1.0, 1.0) * 0.09,
-            if skel.species.is_dog() { 4.2 } else { 0.3 },
+            if has_muzzle { 4.2 } else { 0.3 },
             &depth_at,
         );
         let alpha = smoothstep_f64(0.08, 0.26, proj(0.0, 0.0).f) as f32;
@@ -303,7 +305,7 @@ pub fn draw_face_decals<D>(
 
     // Cute 3D nose decal (dark button nose on muzzle tip for Shibas, petite pink nose for Tuxedo/Calico)
     if let Some(nose_col) = palette.nose {
-        if skel.species.is_dog() {
+        if has_muzzle {
             let hz_n = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
             let hx_n = skel.head_axes.x.norm_or(Vec3::new(1.0, 0.0, 0.0));
             let hy_n = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
@@ -379,7 +381,7 @@ pub fn draw_face_decals<D>(
             skel,
             0.0,
             -0.34,
-            if skel.species.is_dog() { 10.0 } else { 0.6 },
+            if has_muzzle { 10.0 } else { 0.6 },
             &depth_at,
         );
         let alpha = smoothstep_f64(0.06, 0.24, proj(0.0, 0.0).f) as f32;
@@ -389,10 +391,10 @@ pub fn draw_face_decals<D>(
             let hy_n = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
             let rx = mix_f64(
                 2.5,
-                if skel.species.is_dog() { 5.6 } else { 8.0 },
+                if has_muzzle { 5.6 } else { 8.0 },
                 mouth_open.min(1.0).sqrt(),
             );
-            let ry = (if skel.species.is_dog() { 9.2 } else { 12.5 }) * mouth_open;
+            let ry = (if has_muzzle { 9.2 } else { 12.5 }) * mouth_open;
             let qy = 3.2;
             let segs = if hi_detail { 36 } else { 22 };
             let dog_mouth_origin = skel
@@ -405,7 +407,7 @@ pub fn draw_face_decals<D>(
                 let mut pb = PathBuilder::new();
                 let mut vis = 0usize;
                 for &(bx, by) in pts {
-                    if skel.species.is_dog() {
+                    if has_muzzle {
                         let p = project_22(
                             dog_mouth_origin
                                 .add_scaled(hx_n, bx)
@@ -457,7 +459,7 @@ pub fn draw_face_decals<D>(
             fill_poly(pixmap, &mouth_pts, palette.mouth);
             fill_poly(pixmap, &tongue_pts, [0xF2, 0x87, 0x8C, 0xFF]);
 
-            if mouth_open > 0.35 && !skel.species.is_dog() {
+            if mouth_open > 0.35 && skel.profile.voice == RigVoice::Cat && !has_muzzle {
                 for side in [1.0, -1.0] {
                     fill_poly(
                         pixmap,
@@ -682,12 +684,55 @@ fn letter_glyph(ch: char) -> (f64, &'static [&'static [(f64, f64)]]) {
     const BANG_S1: &[(f64, f64)] = &[(0.1, 9.7), (0.4, 10.0)];
     const BANG_STROKES: &[&[(f64, f64)]] = &[BANG_S0, BANG_S1];
 
+    const S_S0: &[(f64, f64)] = &[
+        (7.0, 1.2),
+        (4.8, 0.0),
+        (1.5, 1.1),
+        (1.0, 3.7),
+        (3.5, 5.0),
+        (6.4, 5.8),
+        (7.2, 7.6),
+        (5.0, 9.8),
+        (1.2, 9.0),
+    ];
+    const S_STROKES: &[&[(f64, f64)]] = &[S_S0];
+
+    const Q_S0: &[(f64, f64)] = O_S0;
+    const Q_S1: &[(f64, f64)] = &[(5.8, 6.2), (9.2, 9.8)];
+    const Q_STROKES: &[&[(f64, f64)]] = &[Q_S0, Q_S1];
+
+    const U_S0: &[(f64, f64)] = &[
+        (0.8, 0.0),
+        (0.5, 6.8),
+        (1.8, 9.4),
+        (4.0, 10.1),
+        (6.2, 9.4),
+        (7.5, 6.8),
+        (7.2, 0.0),
+    ];
+    const U_STROKES: &[&[(f64, f64)]] = &[U_S0];
+
+    const A_S0: &[(f64, f64)] = &[(0.5, 10.0), (4.8, -0.2)];
+    const A_S1: &[(f64, f64)] = &[(4.8, -0.2), (9.4, 10.0)];
+    const A_S2: &[(f64, f64)] = &[(2.4, 6.4), (7.3, 6.4)];
+    const A_STROKES: &[&[(f64, f64)]] = &[A_S0, A_S1, A_S2];
+
+    const K_S0: &[(f64, f64)] = &[(0.8, 0.0), (0.3, 10.0)];
+    const K_S1: &[(f64, f64)] = &[(7.7, 0.0), (0.9, 5.6)];
+    const K_S2: &[(f64, f64)] = &[(2.0, 5.2), (8.2, 10.0)];
+    const K_STROKES: &[&[(f64, f64)]] = &[K_S0, K_S1, K_S2];
+
     match ch {
         'M' => (10.6, M_STROKES),
         'E' => (6.6, E_STROKES),
         'O' => (9.4, O_STROKES),
         'W' => (12.0, W_STROKES),
         'F' => (6.6, F_STROKES),
+        'S' => (7.4, S_STROKES),
+        'Q' => (9.4, Q_STROKES),
+        'U' => (8.0, U_STROKES),
+        'A' => (9.6, A_STROKES),
+        'K' => (8.4, K_STROKES),
         _ => (1.2, BANG_STROKES),
     }
 }
@@ -707,16 +752,28 @@ fn draw_meow_bubble(
         return;
     }
 
-    let word = if skel.species.is_dog() {
-        if loud > 0.5 {
-            "WOOF!"
-        } else {
-            "WOOF"
+    let word = match skel.profile.voice {
+        RigVoice::Cat => {
+            if loud > 0.5 {
+                "MEOW!"
+            } else {
+                "MEOW"
+            }
         }
-    } else if loud > 0.5 {
-        "MEOW!"
-    } else {
-        "MEOW"
+        RigVoice::Dog => {
+            if loud > 0.5 {
+                "WOOF!"
+            } else {
+                "WOOF"
+            }
+        }
+        RigVoice::Squeak => {
+            if loud > 0.5 {
+                "SQUEAK!"
+            } else {
+                "SQUEAK"
+            }
+        }
     };
     let gap = 3.1;
     let boil = pose.fx.boil * 31.0;
@@ -727,7 +784,7 @@ fn draw_meow_bubble(
 
     let head_p = project_22(skel.head);
     let side_bias = clamp_f64(
-        skel.head_axes.z.x / skel.species.head_scale() * 1.5,
+        skel.head_axes.z.x / skel.profile.head_scale * 1.5,
         -1.0,
         1.0,
     );
@@ -897,7 +954,7 @@ fn draw_meow_bubble(
             for i in 1..pts.len() {
                 let a = pts[i - 1];
                 let b = pts[i];
-                if ch == 'O' {
+                if matches!(ch, 'O' | 'Q') {
                     if let Some(&c) = pts.get(i + 1) {
                         pb.quad_to(
                             b.0 as f32,
@@ -1240,4 +1297,19 @@ pub fn draw_skeleton_debug(pixmap: &mut Pixmap, debug: &SkeletonDebug, scale: f3
     draw_chain(pixmap, &debug.ear_l, [0x5F, 0xD3, 0x8D, 0xFF]);
     draw_chain(pixmap, &debug.ear_r, [0x5F, 0xD3, 0x8D, 0xFF]);
     draw_chain(pixmap, &debug.spine, AMBER_RGBA);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::letter_glyph;
+
+    #[test]
+    fn squeak_bubble_glyphs_have_hand_drawn_strokes() {
+        for ch in "SQUEAK!".chars() {
+            let (width, strokes) = letter_glyph(ch);
+            assert!(width > 0.0, "glyph {ch} has no advance width");
+            assert!(!strokes.is_empty(), "glyph {ch} has no strokes");
+            assert!(strokes.iter().all(|stroke| stroke.len() >= 2));
+        }
+    }
 }

@@ -1,0 +1,117 @@
+schema_version = 1
+
+[meta]
+id = "builtin-orange-cat"
+name = "Marmalade Cat"
+name_zh = "小橘猫"
+author = "petxcursor"
+version = "1.0.0"
+license = "MIT"
+
+[display]
+scale = 1.0
+filter = "bilinear"
+anchor = [
+    0.5,
+    0.800000011920929,
+]
+
+[display.shadow]
+enabled = true
+radius_x = 26.0
+radius_y = 8.0
+offset_y = 4.0
+alpha = 0.1599999964237213
+
+[follow]
+paw_reach = 24.0
+walk_speed_threshold = 24.0
+run_speed_threshold = 220.0
+sit_after_secs = 6.0
+sleep_after_secs = 40.0
+
+[cursor]
+dot_radius = 5.0
+dot_rim = 2.5
+
+[sheets.main]
+file = "sprites/sheet.png"
+frame_width = 128
+frame_height = 128
+directions = "1_flip"
+
+[animations.fall]
+sheet = "main"
+row = 9
+frames = 6
+fps = 12.0
+loop = false
+next = "idle"
+
+[animations.idle]
+sheet = "main"
+row = 0
+frames = 6
+fps = 8.0
+loop = true
+
+[animations.paw_left]
+sheet = "main"
+row = 6
+frames = 4
+fps = 16.0
+loop = false
+next = "idle"
+
+[animations.paw_right]
+sheet = "main"
+row = 7
+frames = 4
+fps = 16.0
+loop = false
+next = "idle"
+
+[animations.purr]
+sheet = "main"
+row = 8
+frames = 6
+fps = 10.0
+loop = true
+
+[animations.run]
+sheet = "main"
+row = 2
+frames = 6
+fps = 18.0
+loop = true
+
+[animations.sit]
+sheet = "main"
+row = 3
+frames = 6
+fps = 6.0
+loop = true
+
+[animations.sleep]
+sheet = "main"
+row = 5
+frames = 4
+fps = 4.0
+loop = true
+
+[animations.stretch]
+sheet = "main"
+row = 4
+frames = 6
+fps = 8.0
+loop = false
+next = "sit"
+
+[animations.walk]
+sheet = "main"
+row = 1
+frames = 8
+fps = 14.0
+loop = true
+
+[sounds]

@@ -402,6 +402,7 @@ impl<
                         let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
                         info!(pack_id = %actual, "reloaded packs and activated imported pack");
                     }
+                    self.last_app_icon_pack_id.clear();
                     self.sync_app_icon_if_changed();
                     self.refresh_tray_menu();
                     self.save_config();

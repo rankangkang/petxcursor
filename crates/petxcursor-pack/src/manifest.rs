@@ -8,6 +8,138 @@ pub const PACK_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SHEET_DIMENSION: u32 = 4096;
 pub const MAX_PACK_PIXELS: u64 = 32_000_000;
 
+pub(crate) fn is_valid_pack_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RigPreset {
+    #[default]
+    Cat,
+    Shiba,
+    Mameshiba,
+    Hamster,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EarShape {
+    Pointed,
+    Shiba,
+    Round,
+    Long,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TailShape {
+    Cat,
+    Shiba,
+    Pom,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoatPattern {
+    Solid,
+    Tabby,
+    Tuxedo,
+    Calico,
+    Urajiro,
+    ShibaBlack,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RigVoice {
+    Cat,
+    Dog,
+    Squeak,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RigSpec {
+    #[serde(default)]
+    pub preset: RigPreset,
+    #[serde(default)]
+    pub voice: Option<RigVoice>,
+    #[serde(default)]
+    pub skull_radii: Option<[f32; 3]>,
+    #[serde(default)]
+    pub head_scale: Option<f32>,
+    #[serde(default)]
+    pub body_chub: Option<f32>,
+    #[serde(default)]
+    pub leg_plump: Option<f32>,
+    #[serde(default)]
+    pub ear_shape: Option<EarShape>,
+    #[serde(default)]
+    pub ear_height: Option<f32>,
+    #[serde(default)]
+    pub tail_shape: Option<TailShape>,
+    #[serde(default)]
+    pub tail_len: Option<f32>,
+    #[serde(default)]
+    pub tail_r0: Option<f32>,
+    #[serde(default)]
+    pub tail_r1: Option<f32>,
+    #[serde(default)]
+    pub has_muzzle: Option<bool>,
+    #[serde(default)]
+    pub pattern: Option<CoatPattern>,
+    #[serde(default)]
+    pub fur: Option<String>,
+    #[serde(default)]
+    pub rim: Option<String>,
+    #[serde(default)]
+    pub eye: Option<String>,
+    #[serde(default)]
+    pub lid: Option<String>,
+    #[serde(default)]
+    pub pupil: Option<String>,
+    #[serde(default)]
+    pub eye_r: Option<f32>,
+    #[serde(default)]
+    pub eye_w: Option<f32>,
+    #[serde(default)]
+    pub nose: Option<String>,
+    #[serde(default)]
+    pub inner_ear: Option<String>,
+    #[serde(default)]
+    pub stripe: Option<String>,
+    #[serde(default)]
+    pub secondary: Option<String>,
+    #[serde(default)]
+    pub tertiary: Option<String>,
+    #[serde(default)]
+    pub mouth: Option<String>,
+    #[serde(default)]
+    pub maro_dots: Option<bool>,
+    #[serde(default)]
+    pub cheek_blush: Option<String>,
+}
+
+/// Parses `#RRGGBB` (opaque) or `#RRGGBBAA` hex colors with case-insensitive digits.
+pub fn parse_hex_rgba(raw: &str) -> Option<[u8; 4]> {
+    let hex = raw.strip_prefix('#')?;
+    if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
+    Some([
+        channel(0)?,
+        channel(2)?,
+        channel(4)?,
+        if hex.len() == 8 { channel(6)? } else { 255 },
+    ])
+}
+
 /// Root `pack.toml` schema for PetPack v1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackManifest {
@@ -19,6 +151,8 @@ pub struct PackManifest {
     pub follow: FollowConfig,
     #[serde(default)]
     pub cursor: CursorConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig: Option<RigSpec>,
     #[serde(default)]
     pub sheets: BTreeMap<String, SheetSpec>,
     #[serde(default)]
@@ -269,6 +403,38 @@ pub fn validate_relative_asset_path(raw: &str) -> Result<(), ValidationIssue> {
     Ok(())
 }
 
+fn validate_rig_number(
+    issues: &mut Vec<ValidationIssue>,
+    field: &str,
+    value: Option<f32>,
+    min: f32,
+    max: f32,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        issues.push(ValidationIssue::new(
+            field,
+            format!("{field} must be finite and within [{min}, {max}]"),
+            format!("{field} 必须为有限数且在 [{min}, {max}] 范围内"),
+        ));
+    }
+}
+
+fn validate_rig_color(issues: &mut Vec<ValidationIssue>, field: &str, value: Option<&str>) {
+    let Some(value) = value else {
+        return;
+    };
+    if parse_hex_rgba(value).is_none() {
+        issues.push(ValidationIssue::new(
+            field,
+            format!("{field} must be a #RRGGBB or #RRGGBBAA hex color"),
+            format!("{field} 必须为 #RRGGBB 或 #RRGGBBAA 十六进制颜色"),
+        ));
+    }
+}
+
 /// Validates the logical structure and fields of a `PackManifest` (before image dimensions are checked).
 pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
@@ -289,12 +455,7 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
 
     // meta.id validation: non-empty, <= 64 chars, only [a-z0-9-_].
     let id = &manifest.meta.id;
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
-    {
+    if !is_valid_pack_id(id) {
         issues.push(ValidationIssue::new(
             "meta.id",
             format!("invalid pack id '{id}': must be 1..=64 chars matching [a-z0-9-_]"),
@@ -394,8 +555,51 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
         ));
     }
 
+    if let Some(rig) = &manifest.rig {
+        if let Some(radii) = rig.skull_radii {
+            for (idx, value) in radii.into_iter().enumerate() {
+                validate_rig_number(
+                    &mut issues,
+                    &format!("rig.skull_radii[{idx}]"),
+                    Some(value),
+                    14.0,
+                    36.0,
+                );
+            }
+        }
+        for (field, value, min, max) in [
+            ("rig.head_scale", rig.head_scale, 0.55, 1.25),
+            ("rig.body_chub", rig.body_chub, 0.75, 1.40),
+            ("rig.leg_plump", rig.leg_plump, 0.0, 2.5),
+            ("rig.ear_height", rig.ear_height, 5.0, 34.0),
+            ("rig.tail_len", rig.tail_len, 0.0, 64.0),
+            ("rig.tail_r0", rig.tail_r0, 1.0, 10.0),
+            ("rig.tail_r1", rig.tail_r1, 0.5, 10.0),
+            ("rig.eye_r", rig.eye_r, 2.5, 8.5),
+            ("rig.eye_w", rig.eye_w, 0.8, 3.5),
+        ] {
+            validate_rig_number(&mut issues, field, value, min, max);
+        }
+        for (field, value) in [
+            ("rig.fur", rig.fur.as_deref()),
+            ("rig.rim", rig.rim.as_deref()),
+            ("rig.eye", rig.eye.as_deref()),
+            ("rig.lid", rig.lid.as_deref()),
+            ("rig.pupil", rig.pupil.as_deref()),
+            ("rig.nose", rig.nose.as_deref()),
+            ("rig.inner_ear", rig.inner_ear.as_deref()),
+            ("rig.stripe", rig.stripe.as_deref()),
+            ("rig.secondary", rig.secondary.as_deref()),
+            ("rig.tertiary", rig.tertiary.as_deref()),
+            ("rig.mouth", rig.mouth.as_deref()),
+            ("rig.cheek_blush", rig.cheek_blush.as_deref()),
+        ] {
+            validate_rig_color(&mut issues, field, value);
+        }
+    }
+
     // Sheets.
-    if manifest.sheets.is_empty() {
+    if manifest.sheets.is_empty() && manifest.rig.is_none() {
         issues.push(ValidationIssue::new(
             "sheets",
             "at least one sprite sheet must be declared",
@@ -431,14 +635,16 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
         }
     }
 
-    // Mandatory animations: only `idle` and `walk` are required.
-    for required in ["idle", "walk"] {
-        if !manifest.animations.contains_key(required) {
-            issues.push(ValidationIssue::new(
-                format!("animations.{required}"),
-                format!("required animation '{required}' is missing"),
-                format!("缺少必填动作 '{required}'"),
-            ));
+    // Sprite packs require `idle` and `walk`; procedural `[rig]` packs do not.
+    if manifest.rig.is_none() {
+        for required in ["idle", "walk"] {
+            if !manifest.animations.contains_key(required) {
+                issues.push(ValidationIssue::new(
+                    format!("animations.{required}"),
+                    format!("required animation '{required}' is missing"),
+                    format!("缺少必填动作 '{required}'"),
+                ));
+            }
         }
     }
 
@@ -567,4 +773,122 @@ pub fn validate_sheet_bounds(
     }
 
     issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::{builtin_manifest, BUILTIN_BLACK_CAT_ID};
+
+    #[test]
+    fn parse_hex_rgba_supports_rgb_rgba_and_rejects_malformed() {
+        assert_eq!(parse_hex_rgba("#D99242"), Some([0xD9, 0x92, 0x42, 0xFF]));
+        assert_eq!(parse_hex_rgba("#d99242a6"), Some([0xD9, 0x92, 0x42, 0xA6]));
+        for invalid in ["", "#fff", "D99242", "#GG0000", "#1234567", "#123456789"] {
+            assert_eq!(parse_hex_rgba(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn rig_only_manifest_validates_and_declared_sheets_still_validate() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.rig = Some(RigSpec {
+            preset: RigPreset::Hamster,
+            fur: Some("#D99242".to_string()),
+            cheek_blush: Some("#F2A6A0FF".to_string()),
+            ..RigSpec::default()
+        });
+        manifest.sheets.clear();
+        manifest.animations.clear();
+        assert!(validate_manifest(&manifest).is_empty());
+
+        manifest.animations.insert(
+            "idle".to_string(),
+            AnimationSpec {
+                sheet: "main".to_string(),
+                row: 0,
+                frames: 1,
+                fps: 6.0,
+                loop_anim: true,
+                next: None,
+                sound: None,
+            },
+        );
+        let issues = validate_manifest(&manifest);
+        assert!(issues
+            .iter()
+            .any(|issue| issue.field == "animations.idle.sheet"));
+    }
+
+    #[test]
+    fn invalid_rig_numbers_and_colors_produce_bilingual_issues() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.rig = Some(RigSpec {
+            skull_radii: Some([13.9, 36.1, 20.0]),
+            head_scale: Some(1.26),
+            body_chub: Some(0.74),
+            leg_plump: Some(-0.01),
+            ear_height: Some(34.1),
+            tail_len: Some(64.1),
+            tail_r0: Some(0.99),
+            tail_r1: Some(10.1),
+            eye_r: Some(8.6),
+            eye_w: Some(3.6),
+            fur: Some("#GG0000".to_string()),
+            rim: Some("#12345".to_string()),
+            eye: Some("D99242".to_string()),
+            lid: Some("#".to_string()),
+            pupil: Some("#1234567".to_string()),
+            nose: Some("#123456789".to_string()),
+            inner_ear: Some("#12345G".to_string()),
+            stripe: Some("#-12345".to_string()),
+            secondary: Some(" #D99242".to_string()),
+            tertiary: Some("#D9924".to_string()),
+            mouth: Some(String::new()),
+            cheek_blush: Some("#F2A6A0II".to_string()),
+            ..RigSpec::default()
+        });
+
+        let issues = validate_manifest(&manifest);
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        for expected in [
+            "rig.skull_radii[0]",
+            "rig.skull_radii[1]",
+            "rig.head_scale",
+            "rig.body_chub",
+            "rig.leg_plump",
+            "rig.ear_height",
+            "rig.tail_len",
+            "rig.tail_r0",
+            "rig.tail_r1",
+            "rig.eye_r",
+            "rig.eye_w",
+            "rig.fur",
+            "rig.rim",
+            "rig.eye",
+            "rig.lid",
+            "rig.pupil",
+            "rig.nose",
+            "rig.inner_ear",
+            "rig.stripe",
+            "rig.secondary",
+            "rig.tertiary",
+            "rig.mouth",
+            "rig.cheek_blush",
+        ] {
+            assert!(fields.contains(&expected), "missing issue for {expected}");
+        }
+        assert!(!fields.contains(&"rig.skull_radii[2]"));
+        assert!(issues.iter().all(|issue| {
+            !issue.message.is_empty()
+                && !issue.message_zh.is_empty()
+                && issue.message != issue.message_zh
+        }));
+
+        manifest.rig.as_mut().expect("rig").head_scale = Some(f32::NAN);
+        let nonfinite = validate_manifest(&manifest);
+        assert!(nonfinite
+            .iter()
+            .any(|issue| issue.field == "rig.head_scale"));
+    }
 }

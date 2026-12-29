@@ -9,13 +9,17 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
+use petxcursor_pack::{
+    parse_hex_rgba, CoatPattern, EarShape, PackSummary, RigPreset, RigSpec, RigVoice, TailShape,
+};
 use tiny_skia::{Color, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::rig3d_fx::{draw_face_decals, draw_fx_layer, draw_skeleton_debug, FxLayer};
 use crate::skeleton3d::{
-    eval_ear_slice_for_species, project_22, solve_skeleton_for_species, tail_radius_for_species,
-    SkeletonDebug, SolvedSkeleton, SpeciesRig, Vec3, SKULL_RADII, TAIL_SEGMENTS, TWO_PI,
+    eval_ear_slice_for_profile, project_22, solve_skeleton_for_profile, tail_radius_for_profile,
+    RigProfile, SkeletonDebug, SolvedSkeleton, SpeciesRig, Vec3, TAIL_SEGMENTS, TWO_PI,
 };
+use petxcursor_pack::LoadedPetPack;
 
 pub const PART_BODY: u8 = 0;
 pub const PART_TAIL: u8 = 5;
@@ -61,7 +65,7 @@ pub enum ProceduralCoat {
     ShibaBlack,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoatPalette {
     pub species: SpeciesRig,
     pub fur: [u8; 4],
@@ -222,6 +226,278 @@ impl ProceduralCoat {
                 mouth: [0x88, 0x28, 0x32, 0xFF],
             },
         }
+    }
+}
+
+/// Complete data-driven look for a procedural 3D pet, shared by presets and custom `[rig]` packs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProceduralStyle {
+    pub profile: RigProfile,
+    pub pattern: CoatPattern,
+    pub palette: CoatPalette,
+    pub maro_dots: bool,
+    pub cheek_blush: Option<[u8; 4]>,
+}
+
+#[inline]
+fn hash_mix_u64(hash: &mut u64, value: u64) {
+    for byte in value.to_le_bytes() {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+#[inline]
+fn hash_mix_color(hash: &mut u64, color: [u8; 4]) {
+    hash_mix_u64(hash, u64::from(u32::from_le_bytes(color)));
+}
+
+#[inline]
+fn hash_mix_opt_color(hash: &mut u64, color: Option<[u8; 4]>) {
+    hash_mix_u64(hash, u64::from(color.is_some()));
+    if let Some(color) = color {
+        hash_mix_color(hash, color);
+    }
+}
+
+#[inline]
+fn hash_mix_f64(hash: &mut u64, value: f64) {
+    hash_mix_u64(hash, value.to_bits());
+}
+
+fn override_palette_color(target: &mut [u8; 4], raw: Option<&str>) {
+    if let Some(color) = raw.and_then(parse_hex_rgba) {
+        *target = color;
+    }
+}
+
+fn override_optional_color(target: &mut Option<[u8; 4]>, raw: Option<&str>) {
+    if let Some(color) = raw.and_then(parse_hex_rgba) {
+        *target = Some(color);
+    }
+}
+
+fn hamster_palette() -> CoatPalette {
+    CoatPalette {
+        species: SpeciesRig::Cat,
+        fur: [0xD9, 0x92, 0x42, 0xFF],
+        rim: [0x9A, 0x5B, 0x22, 0xFF],
+        eye: [0xFA, 0xF5, 0xEB, 0xFF],
+        lid: [0x4A, 0x2A, 0x10, 0xFF],
+        pupil: Some([0x1B, 0x13, 0x0D, 0xFF]),
+        eye_r: 5.5,
+        eye_w: 1.9,
+        nose: Some([0xE9, 0x96, 0x9D, 0xFF]),
+        spin_hi: [255, 255, 255],
+        spin_lo: [190, 116, 43],
+        stripe: None,
+        secondary: Some([0xFA, 0xF1, 0xE2, 0xFF]),
+        tertiary: None,
+        inner_ear: Some([0xF0, 0xC4, 0xBE, 0xFF]),
+        mouth: [0x9B, 0x3D, 0x49, 0xFF],
+    }
+}
+
+impl ProceduralStyle {
+    pub fn from_coat(coat: ProceduralCoat) -> Self {
+        let species = coat.species();
+        let (pattern, maro_dots) = match coat {
+            ProceduralCoat::Black => (CoatPattern::Solid, false),
+            ProceduralCoat::Orange => (CoatPattern::Tabby, false),
+            ProceduralCoat::Tuxedo => (CoatPattern::Tuxedo, false),
+            ProceduralCoat::Calico => (CoatPattern::Calico, false),
+            ProceduralCoat::ShibaYellow => (CoatPattern::Urajiro, false),
+            ProceduralCoat::ShibaBlack => (CoatPattern::ShibaBlack, true),
+        };
+        Self {
+            profile: RigProfile::from_species(species),
+            pattern,
+            palette: coat.palette(),
+            maro_dots,
+            cheek_blush: None,
+        }
+    }
+
+    pub fn from_rig_spec(spec: &RigSpec) -> Self {
+        let (mut palette, default_pattern, default_maro, default_blush) = match spec.preset {
+            RigPreset::Cat => (
+                ProceduralCoat::Black.palette(),
+                CoatPattern::Solid,
+                false,
+                None,
+            ),
+            RigPreset::Shiba => (
+                ProceduralCoat::ShibaYellow.palette(),
+                CoatPattern::Urajiro,
+                false,
+                None,
+            ),
+            RigPreset::Mameshiba => (
+                ProceduralCoat::ShibaBlack.palette(),
+                CoatPattern::ShibaBlack,
+                true,
+                None,
+            ),
+            RigPreset::Hamster => (
+                hamster_palette(),
+                CoatPattern::Urajiro,
+                false,
+                Some([0xF2, 0xA6, 0xA0, 0xFF]),
+            ),
+        };
+        palette.species = match spec.preset {
+            RigPreset::Shiba => SpeciesRig::Shiba,
+            RigPreset::Mameshiba => SpeciesRig::Mameshiba,
+            RigPreset::Cat | RigPreset::Hamster => SpeciesRig::Cat,
+        };
+
+        override_palette_color(&mut palette.fur, spec.fur.as_deref());
+        if spec.fur.is_some() {
+            palette.spin_lo = [
+                ((u16::from(palette.fur[0]) * 3) / 4) as u8,
+                ((u16::from(palette.fur[1]) * 3) / 4) as u8,
+                ((u16::from(palette.fur[2]) * 3) / 4) as u8,
+            ];
+        }
+        override_palette_color(&mut palette.rim, spec.rim.as_deref());
+        override_palette_color(&mut palette.eye, spec.eye.as_deref());
+        override_palette_color(&mut palette.lid, spec.lid.as_deref());
+        override_optional_color(&mut palette.pupil, spec.pupil.as_deref());
+        override_optional_color(&mut palette.nose, spec.nose.as_deref());
+        override_optional_color(&mut palette.inner_ear, spec.inner_ear.as_deref());
+        override_optional_color(&mut palette.stripe, spec.stripe.as_deref());
+        override_optional_color(&mut palette.secondary, spec.secondary.as_deref());
+        override_optional_color(&mut palette.tertiary, spec.tertiary.as_deref());
+        override_palette_color(&mut palette.mouth, spec.mouth.as_deref());
+        if let Some(eye_r) = spec.eye_r {
+            palette.eye_r = f64::from(eye_r);
+        }
+        if let Some(eye_w) = spec.eye_w {
+            palette.eye_w = f64::from(eye_w);
+        }
+
+        Self {
+            profile: RigProfile::from_rig_spec(spec),
+            pattern: spec.pattern.unwrap_or(default_pattern),
+            palette,
+            maro_dots: spec.maro_dots.unwrap_or(default_maro),
+            cheek_blush: spec
+                .cheek_blush
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .or(default_blush),
+        }
+    }
+
+    pub fn from_pack(pack: &LoadedPetPack) -> Option<Self> {
+        if let Some(spec) = pack.manifest.rig.as_ref() {
+            return Some(Self::from_rig_spec(spec));
+        }
+        ProceduralCoat::from_pack_id(pack.id()).map(Self::from_coat)
+    }
+
+    pub fn from_summary(summary: &PackSummary) -> Option<Self> {
+        if let Some(spec) = summary.rig.as_ref() {
+            return Some(Self::from_rig_spec(spec));
+        }
+        ProceduralCoat::from_pack_id(&summary.meta.id).map(Self::from_coat)
+    }
+
+    pub fn cache_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let p = &self.profile;
+        for value in p.skull_radii {
+            hash_mix_f64(&mut hash, value);
+        }
+        for value in [
+            p.head_scale,
+            p.body_chub,
+            p.leg_plump,
+            p.ear_height,
+            p.tail_len,
+            p.tail_r0,
+            p.tail_r1,
+        ] {
+            hash_mix_f64(&mut hash, value);
+        }
+        let ear_tag = match p.ear_shape {
+            EarShape::Pointed => 0,
+            EarShape::Shiba => 1,
+            EarShape::Round => 2,
+            EarShape::Long => 3,
+        };
+        let tail_tag = match p.tail_shape {
+            TailShape::Cat => 0,
+            TailShape::Shiba => 1,
+            TailShape::Pom => 2,
+            TailShape::None => 3,
+        };
+        let voice_tag = match p.voice {
+            RigVoice::Cat => 0,
+            RigVoice::Dog => 1,
+            RigVoice::Squeak => 2,
+        };
+        let pattern_tag = match self.pattern {
+            CoatPattern::Solid => 0,
+            CoatPattern::Tabby => 1,
+            CoatPattern::Tuxedo => 2,
+            CoatPattern::Calico => 3,
+            CoatPattern::Urajiro => 4,
+            CoatPattern::ShibaBlack => 5,
+        };
+        for tag in [
+            ear_tag,
+            tail_tag,
+            voice_tag,
+            pattern_tag,
+            u64::from(p.has_muzzle),
+            u64::from(self.maro_dots),
+        ] {
+            hash_mix_u64(&mut hash, tag);
+        }
+        let pal = &self.palette;
+        let species_tag = match pal.species {
+            SpeciesRig::Cat => 0,
+            SpeciesRig::Shiba => 1,
+            SpeciesRig::Mameshiba => 2,
+        };
+        hash_mix_u64(&mut hash, species_tag);
+        for color in [pal.fur, pal.rim, pal.eye, pal.lid] {
+            hash_mix_color(&mut hash, color);
+        }
+        for color in [
+            pal.pupil,
+            pal.nose,
+            pal.stripe,
+            pal.secondary,
+            pal.tertiary,
+            pal.inner_ear,
+            self.cheek_blush,
+        ] {
+            hash_mix_opt_color(&mut hash, color);
+        }
+        hash_mix_f64(&mut hash, pal.eye_r);
+        hash_mix_f64(&mut hash, pal.eye_w);
+        hash_mix_u64(
+            &mut hash,
+            u64::from(u32::from_le_bytes([
+                pal.spin_hi[0],
+                pal.spin_hi[1],
+                pal.spin_hi[2],
+                0,
+            ])),
+        );
+        hash_mix_u64(
+            &mut hash,
+            u64::from(u32::from_le_bytes([
+                pal.spin_lo[0],
+                pal.spin_lo[1],
+                pal.spin_lo[2],
+                0,
+            ])),
+        );
+        hash_mix_color(&mut hash, pal.mouth);
+        hash
     }
 }
 
@@ -612,22 +888,17 @@ impl Rig3dRenderer {
         };
 
         // Torso & neck
-        let species = skel.species;
-        let is_dog = species.is_dog();
-        let skull_radii = species.skull_radii();
-        let ear_height = species.ear_height();
+        let profile = skel.profile;
+        let skull_radii = profile.skull_radii;
+        let ear_height = profile.ear_height;
         let body_start = self.count;
-        let body_chub = match species {
-            SpeciesRig::Cat => 1.0,
-            SpeciesRig::Shiba => 1.04,
-            SpeciesRig::Mameshiba => 1.07,
-        };
+        let body_chub = profile.body_chub;
         let vol_scale =
             clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13) * body_chub;
         let r_pelvis = mix_f64(14.8, 19.0, up) * vol_scale;
         let r_mid = mix_f64(14.4, 19.0, up) * vol_scale;
         let r_chest = mix_f64(14.6, 16.4, up) * vol_scale;
-        let r_neck = mix_f64(if is_dog { 11.4 } else { 10.6 }, 13.0, up);
+        let r_neck = mix_f64(if profile.has_muzzle { 11.4 } else { 10.6 }, 13.0, up);
         let spine_steps = if hi_detail { 10 } else { 5 };
         let neck_steps = if hi_detail { 8 } else { 3 };
 
@@ -665,11 +936,7 @@ impl Rig3dRenderer {
                 leg.knee.y * 1.7 - (leg.hip.y + leg.paw.y) * 0.35,
                 leg.knee.z * 1.7 - (leg.hip.z + leg.paw.z) * 0.35,
             );
-            let leg_plump = match species {
-                SpeciesRig::Cat => 0.0,
-                SpeciesRig::Shiba => 0.7,
-                SpeciesRig::Mameshiba => 1.0,
-            };
+            let leg_plump = profile.leg_plump;
             let r0 = if leg.front {
                 7.4 + leg_plump
             } else {
@@ -716,40 +983,42 @@ impl Rig3dRenderer {
         }
 
         // Tail
-        let tail_start = self.count;
-        for i in 0..=TAIL_SEGMENTS {
-            push_sphere(
-                self,
-                PART_TAIL,
-                skel.tail[i],
-                tail_radius_for_species(species, i as f64),
-                None,
-            );
-            if hi_detail && i < TAIL_SEGMENTS {
-                let p0 = skel.tail[i.saturating_sub(1)];
-                let p1 = skel.tail[i];
-                let p2 = skel.tail[i + 1];
-                let p3 = skel.tail[(i + 2).min(TAIL_SEGMENTS)];
-                let mid = Vec3::new(
-                    (9.0 * (p1.x + p2.x) - p0.x - p3.x) / 16.0,
-                    (9.0 * (p1.y + p2.y) - p0.y - p3.y) / 16.0,
-                    (9.0 * (p1.z + p2.z) - p0.z - p3.z) / 16.0,
-                );
+        if profile.tail_shape != TailShape::None {
+            let tail_start = self.count;
+            for i in 0..=TAIL_SEGMENTS {
                 push_sphere(
                     self,
                     PART_TAIL,
-                    mid,
-                    tail_radius_for_species(species, i as f64 + 0.5),
+                    skel.tail[i],
+                    tail_radius_for_profile(profile, i as f64),
                     None,
                 );
+                if hi_detail && i < TAIL_SEGMENTS {
+                    let p0 = skel.tail[i.saturating_sub(1)];
+                    let p1 = skel.tail[i];
+                    let p2 = skel.tail[i + 1];
+                    let p3 = skel.tail[(i + 2).min(TAIL_SEGMENTS)];
+                    let mid = Vec3::new(
+                        (9.0 * (p1.x + p2.x) - p0.x - p3.x) / 16.0,
+                        (9.0 * (p1.y + p2.y) - p0.y - p3.y) / 16.0,
+                        (9.0 * (p1.z + p2.z) - p0.z - p3.z) / 16.0,
+                    );
+                    push_sphere(
+                        self,
+                        PART_TAIL,
+                        mid,
+                        tail_radius_for_profile(profile, i as f64 + 0.5),
+                        None,
+                    );
+                }
             }
+            self.spans.push(PartSpan {
+                part: PART_TAIL,
+                a: tail_start,
+                b: self.count - 1,
+                rim: 1,
+            });
         }
-        self.spans.push(PartSpan {
-            part: PART_TAIL,
-            a: tail_start,
-            b: self.count - 1,
-            rim: 1,
-        });
 
         // Skull
         let ha = skel.head_axes;
@@ -771,8 +1040,8 @@ impl Rig3dRenderer {
             rim: 2,
         });
 
-        // Smooth sculpted 3D muzzle/snout for Shiba & Mameshiba
-        if is_dog {
+        // Smooth sculpted 3D muzzle/snout when the profile requests one.
+        if profile.has_muzzle {
             let muzzle_start = self.count;
             let muzzle_steps = if hi_detail { 5 } else { 3 };
             for j in 0..=muzzle_steps {
@@ -799,7 +1068,7 @@ impl Rig3dRenderer {
             for j in 0..ear_steps {
                 let u = j as f64 / (ear_steps - 1) as f64;
                 let d = ear_height * (0.4 * u + 0.6 * u * u);
-                let sl = eval_ear_slice_for_species(species, side, ep, d);
+                let sl = eval_ear_slice_for_profile(profile, side, ep, d);
                 let ca = sl.a.cos();
                 let sa = sl.a.sin();
                 let cb = sl.b.cos();
@@ -1401,7 +1670,13 @@ impl Rig3dRenderer {
         );
 
         // Preserve sharp ear tips + smooth-fuse tail (tighter weld on Shiba so curled tail keeps a clean gap!)
-        let tail_melt: f32 = if skel.species.is_dog() { 2.0 } else { 5.0 };
+        let is_shiba_tail = skel.profile.tail_shape == TailShape::Shiba;
+        let has_tail = skel.profile.tail_shape != TailShape::None;
+        let tail_melt: f32 = match skel.profile.tail_shape {
+            TailShape::Shiba => 2.0,
+            TailShape::Pom => 1.5,
+            TailShape::Cat | TailShape::None => 5.0,
+        };
         // Smooth fillet ONLY where the tail leaves the rump so the root flows seamlessly
         // while the rounded tail tip rests cleanly ON the side of the back (never welded into the spine!).
         let tail_root = project_22(skel.tail[1].lerp(skel.chest, 0.15));
@@ -1420,17 +1695,19 @@ impl Rig3dRenderer {
                     self.fused_sdf[q] =
                         self.saved_sdf[q] + (self.fused_sdf[q] - self.saved_sdf[q]) * w;
                 }
-                let melt = if skel.species.is_dog() {
+                let melt = if is_shiba_tail {
                     let dr = (px - tail_root.x).hypot(py - tail_root.y);
                     tail_melt + (16.0 * (1.0 - smoothstep_f64(4.0, 10.0, dr))) as f32
                 } else {
                     tail_melt
                 };
-                self.fused_sdf[q] = Self::smin_f32(
-                    self.fused_sdf[q],
-                    self.part_sdf[PART_TAIL as usize][q],
-                    melt,
-                );
+                if has_tail {
+                    self.fused_sdf[q] = Self::smin_f32(
+                        self.fused_sdf[q],
+                        self.part_sdf[PART_TAIL as usize][q],
+                        melt,
+                    );
+                }
                 q += 1;
             }
         }
@@ -1700,7 +1977,7 @@ impl Rig3dRenderer {
                     if behind > -1e8 && behind < my_depth + 0.4 {
                         let mut val = smoothstep_f64(d0, d1, my_depth - behind)
                             * smoothstep_f64(0.8, 2.6, inside);
-                        if skel.species.is_dog() && rim_mode == 2 {
+                        if skel.profile.has_muzzle && rim_mode == 2 {
                             // Keep jaw-to-neck crease gentle on dogs so chin & dark neck stay silky clean.
                             val *= 0.62;
                         }
@@ -1981,7 +2258,10 @@ impl Rig3dRenderer {
         };
 
         let up = skel.up;
-        let vol = clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13);
+        let body_chub = skel.profile.body_chub;
+        let leg_plump = skel.profile.leg_plump;
+        let skull_radii = skel.profile.skull_radii;
+        let vol = clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13) * body_chub;
         let r_p = mix_f64(14.8, 19.0, up) * vol;
         let r_m = mix_f64(14.4, 19.0, up) * vol;
         let r_c = mix_f64(14.6, 16.4, up) * vol;
@@ -2020,18 +2300,19 @@ impl Rig3dRenderer {
                 leg.knee.z * 1.7 - (leg.hip.z + leg.paw.z) * 0.35,
             );
             let r0 = if leg.front {
-                7.4
+                7.4 + leg_plump
             } else {
-                mix_f64(8.6, 12.0, up)
+                mix_f64(8.6, 12.0, up) + leg_plump
             };
             let r1 = if leg.front {
-                6.4
+                6.4 + leg_plump * 0.8
             } else {
-                mix_f64(7.2, 9.5, up)
+                mix_f64(7.2, 9.5, up) + leg_plump * 0.8
             };
+            let r2 = 5.1 + leg_plump * 0.55;
             for u in [0.56, 0.86] {
                 let om = 1.0 - u;
-                let r = om * om * r0 + 2.0 * u * om * r1 + u * u * 5.1;
+                let r = om * om * r0 + 2.0 * u * om * r1 + u * u * r2;
                 let c = Vec3::quad_bezier(anchor, ctl, leg.paw, u);
                 let tan = bez_tan(anchor, ctl, leg.paw, u);
                 self.add_surface_band(&mut pb, cyl_band(c, tan, out, r, 1.35), 1.35, 10, 2.5, true);
@@ -2039,40 +2320,42 @@ impl Rig3dRenderer {
         }
 
         // 4 tail ring stripes
-        let cam_up = Vec3::new(0.0, SIN_ELEV, COS_ELEV);
-        for u in [2.5_f64, 4.7, 6.9, 9.1] {
-            let idx = u.floor() as usize;
-            let c = skel.tail[idx].lerp(skel.tail[idx + 1], u - idx as f64);
-            let tan = skel.tail[idx + 1]
-                .sub(skel.tail[idx])
-                .norm_or(Vec3::new(0.0, 1.0, 0.0));
-            self.add_surface_band(
-                &mut pb,
-                cyl_band(
-                    c,
-                    tan,
-                    cam_up,
-                    tail_radius_for_species(skel.species, u),
-                    1.75,
-                ),
-                1.25,
-                10,
-                2.0,
-                false,
-            );
-        }
-
-        // Dark tail tip dots
-        let tip = project_22(skel.tail[TAIL_SEGMENTS]);
-        if self.depth_at(tip.x, tip.y, 1 << PART_TAIL) < tip.depth + 1.0 {
-            for u in [10.9_f64, 11.4, 12.0] {
-                let idx = (u.floor() as usize).min(TAIL_SEGMENTS - 1);
-                let p = project_22(skel.tail[idx].lerp(skel.tail[idx + 1], u - idx as f64));
-                pb.push_circle(
-                    p.x as f32,
-                    p.y as f32,
-                    (tail_radius_for_species(skel.species, u) + 0.9) as f32,
+        if skel.profile.tail_shape != TailShape::None {
+            let cam_up = Vec3::new(0.0, SIN_ELEV, COS_ELEV);
+            for u in [2.5_f64, 4.7, 6.9, 9.1] {
+                let idx = u.floor() as usize;
+                let c = skel.tail[idx].lerp(skel.tail[idx + 1], u - idx as f64);
+                let tan = skel.tail[idx + 1]
+                    .sub(skel.tail[idx])
+                    .norm_or(Vec3::new(0.0, 1.0, 0.0));
+                self.add_surface_band(
+                    &mut pb,
+                    cyl_band(
+                        c,
+                        tan,
+                        cam_up,
+                        tail_radius_for_profile(skel.profile, u),
+                        1.75,
+                    ),
+                    1.25,
+                    10,
+                    2.0,
+                    false,
                 );
+            }
+
+            // Dark tail tip dots
+            let tip = project_22(skel.tail[TAIL_SEGMENTS]);
+            if self.depth_at(tip.x, tip.y, 1 << PART_TAIL) < tip.depth + 1.0 {
+                for u in [10.9_f64, 11.4, 12.0] {
+                    let idx = (u.floor() as usize).min(TAIL_SEGMENTS - 1);
+                    let p = project_22(skel.tail[idx].lerp(skel.tail[idx + 1], u - idx as f64));
+                    pb.push_circle(
+                        p.x as f32,
+                        p.y as f32,
+                        (tail_radius_for_profile(skel.profile, u) + 0.9) as f32,
+                    );
+                }
             }
         }
 
@@ -2081,12 +2364,12 @@ impl Rig3dRenderer {
         let hy = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
         let hz = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
         let skull_pt = |az: f64, el: f64| -> (Vec3, Vec3) {
-            let lx = SKULL_RADII[0] * az.sin();
-            let ly = SKULL_RADII[1] * az.cos() * el.sin();
-            let lz = SKULL_RADII[2] * az.cos() * el.cos();
-            let nx = lx / (SKULL_RADII[0] * SKULL_RADII[0]);
-            let ny = ly / (SKULL_RADII[1] * SKULL_RADII[1]);
-            let nz = lz / (SKULL_RADII[2] * SKULL_RADII[2]);
+            let lx = skull_radii[0] * az.sin();
+            let ly = skull_radii[1] * az.cos() * el.sin();
+            let lz = skull_radii[2] * az.cos() * el.cos();
+            let nx = lx / (skull_radii[0] * skull_radii[0]);
+            let ny = ly / (skull_radii[1] * skull_radii[1]);
+            let nz = lz / (skull_radii[2] * skull_radii[2]);
             let n = hx
                 .scale(nx)
                 .add_scaled(hy, ny)
@@ -2179,7 +2462,7 @@ impl Rig3dRenderer {
         xf: Transform,
         mask: &Mask,
     ) {
-        let k = skel.species.skull_radii();
+        let k = skel.profile.skull_radii;
         let dx = az.sin() * el.cos();
         let dy = el.sin();
         let dz = az.cos() * el.cos();
@@ -2264,11 +2547,13 @@ impl Rig3dRenderer {
         let uy = dy / len;
         let px = -uy;
         let py = ux;
-        let w = if skel.species.is_dog() {
-            3.5 * (0.6 + 0.4 * fade as f64)
-        } else {
-            4.0 * (0.6 + 0.4 * fade as f64)
+        let w = match skel.profile.ear_shape {
+            EarShape::Shiba => 3.5,
+            EarShape::Pointed => 4.0,
+            EarShape::Round => 3.8,
+            EarShape::Long => 3.2,
         };
+        let w = w * (0.6 + 0.4 * fade as f64);
         let tri = [
             (
                 (pb.x + ux * (len * 0.16) - px * w) as f32,
@@ -2390,12 +2675,12 @@ impl Rig3dRenderer {
         pixmap: &mut Pixmap,
         skel: &SolvedSkeleton,
         pose: &CatPose,
-        coat: ProceduralCoat,
-        palette: &CoatPalette,
+        style: &ProceduralStyle,
         opts: &Rig3dOptions,
-        xf: Transform,
         mask: &Mask,
     ) {
+        let pattern = style.pattern;
+        let palette = &style.palette;
         let Some(sec_u8) = palette.secondary else {
             return;
         };
@@ -2694,7 +2979,7 @@ impl Rig3dRenderer {
             }
             let (tu, c, t) = tail_info_at(w);
             let out = tail_plane.cross(t).scale(tail_out_sign);
-            let r = tail_radius_for_species(skel.species, tu * TAIL_SEGMENTS as f64);
+            let r = tail_radius_for_profile(skel.profile, tu * TAIL_SEGMENTS as f64);
             // Match cream rim width smoothly at the tail root (`tu = 0`) so it hands off cleanly to the rump.
             smoothstep_f64(r * 0.24, r * 0.40, w.sub(c).dot(out)) * tail_awake
         };
@@ -2900,11 +3185,11 @@ impl Rig3dRenderer {
                         continue;
                     }
                     // Exact orthogonal inverse of `project_22` for this part's true 3D surface!
-                    let needs_w = match coat {
-                        ProceduralCoat::ShibaBlack
-                        | ProceduralCoat::ShibaYellow
-                        | ProceduralCoat::Tuxedo => g != 7 && g != 8,
-                        ProceduralCoat::Calico => matches!(g, 0 | 5 | 6),
+                    let needs_w = match pattern {
+                        CoatPattern::ShibaBlack | CoatPattern::Urajiro | CoatPattern::Tuxedo => {
+                            g != 7 && g != 8
+                        }
+                        CoatPattern::Calico => matches!(g, 0 | 5 | 6),
                         _ => false,
                     };
                     let w = if needs_w {
@@ -2921,8 +3206,8 @@ impl Rig3dRenderer {
                     let mut part_col = fur_f;
                     let mut effective_cov = cov;
 
-                    match coat {
-                        ProceduralCoat::ShibaBlack => {
+                    match pattern {
+                        CoatPattern::ShibaBlack => {
                             let tan = ter_f.unwrap_or([210.0, 158.0, 100.0]);
                             match g {
                                 6 => {
@@ -3007,7 +3292,7 @@ impl Rig3dRenderer {
                                 _ => {}
                             }
                         }
-                        ProceduralCoat::ShibaYellow => match g {
+                        CoatPattern::Urajiro => match g {
                             6 => {
                                 // Crisp cel-shaded Shiba cream Urajiro strictly BELOW the eyes & along lower jawline.
                                 let (lx, ly, lz) = to_skull_local(w);
@@ -3063,7 +3348,7 @@ impl Rig3dRenderer {
                             }
                             _ => {}
                         },
-                        ProceduralCoat::Tuxedo => match g {
+                        CoatPattern::Tuxedo => match g {
                             6 => {
                                 // Crisp symmetrical inverted-V snowy muzzle & chin strictly on the front face.
                                 let (lx, ly, lz) = to_skull_local(w);
@@ -3121,7 +3406,7 @@ impl Rig3dRenderer {
                             }
                             _ => {}
                         },
-                        ProceduralCoat::Calico => {
+                        CoatPattern::Calico => {
                             let dark = ter_f.unwrap_or([43.0, 35.0, 32.0]);
                             match g {
                                 7 => part_col = sec_f,
@@ -3219,11 +3504,21 @@ impl Rig3dRenderer {
                 pix_data[dst + 3] = out_a;
             }
         }
+    }
 
-        // Crisp anti-aliased vector finishing accents on top of the 3D surface:
-        // 1. Black Mameshiba's iconic toasted-tan `maro` eyebrow dots (皮蛋's signature!).
-        if coat == ProceduralCoat::ShibaBlack {
-            let tan_u8 = palette.tertiary.unwrap_or([0xCE, 0x99, 0x60, 0xFF]);
+    /// Crisp anti-aliased vector accents layered over the 3D surface.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_surface_accents(
+        &self,
+        pixmap: &mut Pixmap,
+        skel: &SolvedSkeleton,
+        style: &ProceduralStyle,
+        xf: Transform,
+        mask: &Mask,
+    ) {
+        // Black Mameshiba's signature toasted-tan eyebrow dots.
+        if style.maro_dots {
+            let tan = style.palette.tertiary.unwrap_or([0xCE, 0x99, 0x60, 0xFF]);
             for side in [1.0, -1.0] {
                 self.draw_skull_oval(
                     pixmap,
@@ -3233,17 +3528,33 @@ impl Rig3dRenderer {
                     2.95,
                     1.90,
                     side * -0.20,
-                    tan_u8,
+                    tan,
                     1.0,
                     xf,
                     mask,
                 );
             }
         }
-        // 2. Soft clean inner-ear rounded triangles when facing forward.
-        if let Some(ic) = palette.inner_ear {
-            self.draw_ear_inner(pixmap, skel, PART_EAR_L, ic, 0.88, xf, mask);
-            self.draw_ear_inner(pixmap, skel, PART_EAR_R, ic, 0.88, xf, mask);
+        if let Some(blush) = style.cheek_blush {
+            for side in [1.0, -1.0] {
+                self.draw_skull_oval(
+                    pixmap,
+                    skel,
+                    side * 0.82,
+                    -0.28,
+                    3.35,
+                    2.05,
+                    side * 0.16,
+                    blush,
+                    0.58,
+                    xf,
+                    mask,
+                );
+            }
+        }
+        if let Some(inner_ear) = style.palette.inner_ear {
+            self.draw_ear_inner(pixmap, skel, PART_EAR_L, inner_ear, 0.88, xf, mask);
+            self.draw_ear_inner(pixmap, skel, PART_EAR_R, inner_ear, 0.88, xf, mask);
         }
     }
 
@@ -3271,13 +3582,25 @@ impl Rig3dRenderer {
         pose: &CatPose,
         opts: &Rig3dOptions,
     ) -> SkeletonDebug {
-        let palette = opts.coat.palette();
+        self.draw_with_style(pixmap, pose, opts, None)
+    }
+
+    /// Renders with an optional custom style, falling back to `opts.coat` when omitted.
+    pub fn draw_with_style(
+        &mut self,
+        pixmap: &mut Pixmap,
+        pose: &CatPose,
+        opts: &Rig3dOptions,
+        custom_style: Option<ProceduralStyle>,
+    ) -> SkeletonDebug {
+        let style = custom_style.unwrap_or_else(|| ProceduralStyle::from_coat(opts.coat));
+        let palette = style.palette;
         let dpi = opts.dpi_scale.max(1.0);
         let eff_scale = (opts.scale * dpi) as f64;
         let hi_detail = eff_scale > 3.0;
         let dir_step = if hi_detail { 1 } else { 2 };
 
-        let skel = solve_skeleton_for_species(pose, opts.coat.species());
+        let skel = solve_skeleton_for_profile(pose, style.profile);
         let debug = skel.to_debug();
 
         // Physical transform: rig-space -> physical pixmap pixels
@@ -3376,7 +3699,14 @@ impl Rig3dRenderer {
 
         // Clipped 3D surface coat patterns (Orange tabby stripes / Tuxedo / Calico / Shibas)
         if let Some(path) = &fur_path {
-            let needs_pattern = palette.stripe.is_some() || palette.secondary.is_some();
+            let needs_surface_pattern = match style.pattern {
+                CoatPattern::Solid => false,
+                CoatPattern::Tabby => palette.stripe.is_some(),
+                _ => palette.secondary.is_some(),
+            };
+            let needs_accents =
+                style.maro_dots || style.cheek_blush.is_some() || palette.inner_ear.is_some();
+            let needs_pattern = needs_surface_pattern || needs_accents;
             if needs_pattern {
                 let pw = pixmap.width();
                 let ph = pixmap.height();
@@ -3392,14 +3722,19 @@ impl Rig3dRenderer {
                 if let Some(mask) = &mut mask_opt {
                     mask.data_mut().fill(0);
                     mask.fill_path(path, FillRule::Winding, true, xf);
-                    if let Some(stripe_col) = palette.stripe {
-                        self.draw_orange_stripes(
-                            pixmap, &skel, pose, stripe_col, hi_detail, xf, mask,
-                        );
-                    } else {
-                        self.draw_3d_coat_composited(
-                            pixmap, &skel, pose, opts.coat, &palette, opts, xf, mask,
-                        );
+                    if needs_surface_pattern {
+                        if style.pattern == CoatPattern::Tabby {
+                            if let Some(stripe_col) = palette.stripe {
+                                self.draw_orange_stripes(
+                                    pixmap, &skel, pose, stripe_col, hi_detail, xf, mask,
+                                );
+                            }
+                        } else {
+                            self.draw_3d_coat_composited(pixmap, &skel, pose, &style, opts, mask);
+                        }
+                    }
+                    if needs_accents {
+                        self.draw_surface_accents(pixmap, &skel, &style, xf, mask);
                     }
                 }
                 self.clip_mask = mask_opt;
@@ -3496,5 +3831,100 @@ pub fn draw_distant_hotspot_dot(pixmap: &mut Pixmap, x: f32, y: f32, alpha: f32,
                 None,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petxcursor_pack::{builtin_pack_light, PackSummary, BUILTIN_BLACK_CAT_ID};
+    use std::collections::{BTreeMap, HashSet};
+
+    #[test]
+    fn builtin_coat_styles_preserve_palettes_profiles_and_cache_hashes() {
+        let coats = [
+            (ProceduralCoat::Black, CoatPattern::Solid, false),
+            (ProceduralCoat::Orange, CoatPattern::Tabby, false),
+            (ProceduralCoat::Tuxedo, CoatPattern::Tuxedo, false),
+            (ProceduralCoat::Calico, CoatPattern::Calico, false),
+            (ProceduralCoat::ShibaYellow, CoatPattern::Urajiro, false),
+            (ProceduralCoat::ShibaBlack, CoatPattern::ShibaBlack, true),
+        ];
+        let mut hashes = HashSet::new();
+        for (coat, pattern, maro_dots) in coats {
+            let style = ProceduralStyle::from_coat(coat);
+            assert_eq!(style.profile, RigProfile::from_species(coat.species()));
+            assert_eq!(style.palette, coat.palette());
+            assert_eq!(style.pattern, pattern);
+            assert_eq!(style.maro_dots, maro_dots);
+            assert_eq!(style.cheek_blush, None);
+            assert_eq!(style.cache_hash(), style.cache_hash());
+            hashes.insert(style.cache_hash());
+        }
+        assert_eq!(hashes.len(), 6);
+    }
+
+    #[test]
+    fn hamster_rig_spec_defaults_overrides_pack_and_summary_styles() {
+        let mut spec = RigSpec {
+            preset: RigPreset::Hamster,
+            ..RigSpec::default()
+        };
+        let style = ProceduralStyle::from_rig_spec(&spec);
+        assert_eq!(style.profile, RigProfile::from_preset(RigPreset::Hamster));
+        assert_eq!(style.pattern, CoatPattern::Urajiro);
+        assert_eq!(style.palette.fur, [0xD9, 0x92, 0x42, 0xFF]);
+        assert_eq!(style.palette.rim, [0x9A, 0x5B, 0x22, 0xFF]);
+        assert_eq!(style.palette.eye, [0xFA, 0xF5, 0xEB, 0xFF]);
+        assert_eq!(style.palette.lid, [0x4A, 0x2A, 0x10, 0xFF]);
+        assert_eq!(style.palette.pupil, Some([0x1B, 0x13, 0x0D, 0xFF]));
+        assert_eq!(style.palette.eye_r, 5.5);
+        assert_eq!(style.palette.eye_w, 1.9);
+        assert_eq!(style.palette.nose, Some([0xE9, 0x96, 0x9D, 0xFF]));
+        assert_eq!(style.palette.secondary, Some([0xFA, 0xF1, 0xE2, 0xFF]));
+        assert_eq!(style.palette.inner_ear, Some([0xF0, 0xC4, 0xBE, 0xFF]));
+        assert_eq!(style.cheek_blush, Some([0xF2, 0xA6, 0xA0, 0xFF]));
+
+        spec.fur = Some("#112233".to_string());
+        spec.eye_r = Some(6.25);
+        spec.ear_shape = Some(EarShape::Long);
+        spec.tail_shape = Some(TailShape::None);
+        spec.cheek_blush = Some("#ABCDEF80".to_string());
+        spec.voice = Some(RigVoice::Dog);
+        spec.maro_dots = Some(true);
+        let overridden = ProceduralStyle::from_rig_spec(&spec);
+        assert_eq!(overridden.palette.fur, [0x11, 0x22, 0x33, 0xFF]);
+        assert_eq!(overridden.palette.spin_lo, [0x0C, 0x19, 0x26]);
+        assert_eq!(overridden.palette.eye_r, 6.25);
+        assert_eq!(overridden.profile.ear_shape, EarShape::Long);
+        assert_eq!(overridden.profile.tail_shape, TailShape::None);
+        assert_eq!(overridden.profile.voice, RigVoice::Dog);
+        assert_eq!(overridden.cheek_blush, Some([0xAB, 0xCD, 0xEF, 0x80]));
+        assert!(overridden.maro_dots);
+        assert_ne!(overridden.cache_hash(), style.cache_hash());
+
+        let mut manifest = builtin_pack_light(BUILTIN_BLACK_CAT_ID)
+            .expect("builtin manifest")
+            .manifest;
+        manifest.meta.id = "custom-golden-hamster".to_string();
+        manifest.rig = Some(spec.clone());
+        manifest.sheets.clear();
+        manifest.animations.clear();
+        let pack = LoadedPetPack {
+            manifest: manifest.clone(),
+            clips: BTreeMap::new(),
+            icon: None,
+            total_pixels: 0,
+            source_path: None,
+        };
+        assert_eq!(ProceduralStyle::from_pack(&pack), Some(overridden));
+        let summary = PackSummary {
+            meta: manifest.meta,
+            builtin: false,
+            source_path: None,
+            animation_count: 0,
+            rig: manifest.rig,
+        };
+        assert_eq!(ProceduralStyle::from_summary(&summary), Some(overridden));
     }
 }

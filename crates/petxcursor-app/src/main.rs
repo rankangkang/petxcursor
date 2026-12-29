@@ -216,7 +216,9 @@ fn main() -> ExitCode {
                     .or_else(|| render_builtin_app_icon_png(pack_id, size))
             };
             let Some(bytes) = rendered else {
-                eprintln!("Failed to render app icon for built-in pack '{pack_id}'");
+                eprintln!(
+                    "Failed to render app icon for pet pack '{pack_id}' (not a built-in ID, installed pack ID, or valid pack path)"
+                );
                 return ExitCode::FAILURE;
             };
 
@@ -350,6 +352,12 @@ fn load_icon_pack_by_id(pack_id: &str) -> Option<petxcursor_pack::LoadedPetPack>
     if let Some(p) = builtin_pack(pack_id) {
         return Some(p);
     }
+    let direct = std::path::Path::new(pack_id);
+    if direct.exists() {
+        if let Ok(pack) = load_pack(direct) {
+            return Some(pack);
+        }
+    }
     let dir = AppConfig::default_packs_dir()?;
     for candidate in [
         dir.join(pack_id),
@@ -376,7 +384,7 @@ fn print_usage() {
     println!("Commands:");
     println!("  --smoke-check [output_dir]                 Load built-in black & orange cats, run simulation, render showcase PNGs");
     println!("  --export-template <dir> [--pack <id>]      Export editable PetPack v1 template (default: {BUILTIN_BLACK_CAT_ID})");
-    println!("  --export-icon <path> [--pack <id>] [--size <px>]  Export high-res PNG or Windows ICO app icon");
+    println!("  --export-icon <path> [--pack <id|path>] [--size <px>]  Export high-res PNG or Windows ICO app icon");
     println!("  --settings                                 Launch on-demand egui settings & live preview subprocess");
     println!(
         "  --watchdog <pid>                           Launch Windows cursor recovery watchdog"
