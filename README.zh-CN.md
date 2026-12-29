@@ -162,6 +162,8 @@ petxcursor --export-icon ./icon.png --pack builtin-calico-cat --size 512
 cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
 ```
 
+> **用 AI 创建宠物包：** 本仓库内置了 [`create-petpack`](.agents/skills/create-petpack/SKILL.md) Agent Skill（兼容 Antigravity、Codex、Claude Code 等支持 `SKILL.md` 的工具），并附带零依赖校验与打包脚本 `validate_and_package.py`。直接让 AI 按该 skill 制作你的专属宠物，再把生成的 `.petpack` 拖入 **偏好设置 &rarr; 宠物包** 即可。
+
 ```text
 my-cat-pack/
 ├── pack.toml            # 必填清单文件（schema_version = 1）

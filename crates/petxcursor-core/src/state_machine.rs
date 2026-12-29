@@ -1,6 +1,7 @@
 use crate::motion::{MotionStep, ShakeKind, SpeedClass};
 use crate::InputSnapshot;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -218,6 +219,13 @@ pub struct StateOutput {
     pub effects: Vec<OverlayEffect>,
 }
 
+/// Optional per-pack override for a one-shot animation's playback duration and next state.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct OneShotOverride {
+    pub duration_secs: Option<f32>,
+    pub next: Option<PetAction>,
+}
+
 /// Stateful behavioral engine governing the 16 pet actions, one-shot transitions, and idle energy saving.
 #[derive(Debug, Clone)]
 pub struct PetStateMachine {
@@ -228,6 +236,7 @@ pub struct PetStateMachine {
     since_stretch_secs: f32,
     one_shot_remaining: Option<f32>,
     next_after_one_shot: PetAction,
+    one_shot_overrides: BTreeMap<PetAction, OneShotOverride>,
 }
 
 impl PetStateMachine {
@@ -240,6 +249,7 @@ impl PetStateMachine {
             since_stretch_secs: 0.0,
             one_shot_remaining: None,
             next_after_one_shot: PetAction::Idle,
+            one_shot_overrides: BTreeMap::new(),
         }
     }
 
@@ -249,6 +259,11 @@ impl PetStateMachine {
 
     pub fn set_config(&mut self, config: StateMachineConfig) {
         self.config = config;
+    }
+
+    /// Replaces per-action one-shot duration / `next` overrides (e.g. from a custom `PetPack v1`).
+    pub fn set_one_shot_overrides(&mut self, overrides: BTreeMap<PetAction, OneShotOverride>) {
+        self.one_shot_overrides = overrides;
     }
 
     pub fn current_action(&self) -> PetAction {
@@ -349,9 +364,31 @@ impl PetStateMachine {
             if *remaining > 0.0 {
                 return;
             }
+            let prev = self.action;
             let next = self.next_after_one_shot;
             self.one_shot_remaining = None;
-            if next != self.action {
+            let has_explicit_next = self
+                .one_shot_overrides
+                .get(&prev)
+                .and_then(|o| o.next)
+                .is_some();
+            if next != prev {
+                if has_explicit_next && next != PetAction::Idle {
+                    if let Some(next_dur) = Self::default_one_shot_duration(next) {
+                        self.transition(next, Some(next_dur), PetAction::Idle);
+                        return;
+                    }
+                    let sit_t = self.config.sit_after_secs.max(0.5);
+                    let sleep_t = self.config.sleep_after_secs.max(sit_t + 1.0);
+                    match next {
+                        PetAction::Sit => self.idle_secs = self.idle_secs.max(sit_t),
+                        PetAction::Sleep => self.idle_secs = self.idle_secs.max(sleep_t),
+                        _ => {}
+                    }
+                    self.action = next;
+                    self.state_elapsed = 0.0;
+                    return;
+                }
                 self.action = next;
                 self.state_elapsed = 0.0;
             }
@@ -401,10 +438,17 @@ impl PetStateMachine {
     }
 
     fn transition(&mut self, action: PetAction, duration: Option<f32>, next: PetAction) {
+        let ov = self.one_shot_overrides.get(&action).copied();
+        let resolved_duration = ov
+            .and_then(|o| o.duration_secs)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.clamp(0.05, 30.0))
+            .or(duration);
+        let resolved_next = ov.and_then(|o| o.next).unwrap_or(next);
         self.action = action;
         self.state_elapsed = 0.0;
-        self.one_shot_remaining = duration;
-        self.next_after_one_shot = next;
+        self.one_shot_remaining = resolved_duration;
+        self.next_after_one_shot = resolved_next;
     }
 
     fn set_looping(&mut self, action: PetAction) {
@@ -646,6 +690,33 @@ mod tests {
             .effects
             .iter()
             .any(|e| matches!(e, OverlayEffect::MeowBubble { .. })));
+    }
+
+    #[test]
+    fn one_shot_overrides_honor_pack_next_and_duration() {
+        let mut sm = PetStateMachine::new(StateMachineConfig::default());
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            PetAction::PawLeft,
+            OneShotOverride {
+                duration_secs: Some(0.15),
+                next: Some(PetAction::Sit),
+            },
+        );
+        sm.set_one_shot_overrides(overrides);
+
+        let left_click = InputSnapshot {
+            just_pressed: MouseButtons {
+                left: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = sm.update(&left_click, &still_motion(), 0.016);
+        assert_eq!(out.action, PetAction::PawLeft);
+
+        let out = sm.update(&InputSnapshot::default(), &still_motion(), 0.20);
+        assert_eq!(out.action, PetAction::Sit);
     }
 
     #[test]

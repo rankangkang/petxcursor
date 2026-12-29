@@ -162,6 +162,8 @@ Export a ready-to-edit **PetPack v1** template from any built-in pack and custom
 cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
 ```
 
+> **Build with AI:** This repo includes the [`create-petpack`](.agents/skills/create-petpack/SKILL.md) agent skill (compatible with Antigravity, Codex, Claude Code, and other `SKILL.md`-based tools) plus a zero-dependency validator &amp; `.petpack` packager (`validate_and_package.py`). Just ask your AI agent to create a custom pet pack and drag the resulting `.petpack` into **Settings &rarr; Packs**.
+
 ```text
 my-cat-pack/
 ├── pack.toml            # Required manifest (schema_version = 1)

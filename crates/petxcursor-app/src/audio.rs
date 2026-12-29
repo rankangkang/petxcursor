@@ -137,6 +137,9 @@ pub enum AudioPayload {
     SynthPcm(Arc<[f32]>),
 }
 
+type LoopAudioBytes = (Option<Arc<[u8]>>, Option<Arc<[u8]>>, Option<Arc<[u8]>>);
+type LoopAudioPaths = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
 enum AudioCommand {
     PlayCue {
         cue: SoundCue,
@@ -153,6 +156,7 @@ enum AudioCommand {
         volume: f32,
         pitch_mult: f32,
         species: VoiceSpecies,
+        loop_paths: LoopAudioPaths,
     },
     StopAll,
     Shutdown,
@@ -160,6 +164,7 @@ enum AudioCommand {
 
 trait AudioBackend {
     fn play(&mut self, payload: AudioPayload, volume: f32, pitch_mult: f32);
+    #[allow(clippy::too_many_arguments)]
     fn sync_loops(
         &mut self,
         purr: bool,
@@ -168,6 +173,8 @@ trait AudioBackend {
         volume: f32,
         pitch_mult: f32,
         species: VoiceSpecies,
+        custom_loops: LoopAudioBytes,
+        loop_paths: &LoopAudioPaths,
     );
     fn step_loops(&mut self, dt_secs: f32);
     fn is_playing(&mut self) -> bool;
@@ -196,6 +203,7 @@ struct RodioBackend {
     sleep_loop: Option<LoopSlot>,
     loop_pitch: f32,
     loop_species: VoiceSpecies,
+    loop_paths: LoopAudioPaths,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -212,6 +220,7 @@ impl RodioBackend {
             sleep_loop: None,
             loop_pitch: 1.0,
             loop_species: VoiceSpecies::Cat,
+            loop_paths: (None, None, None),
         })
     }
 
@@ -229,6 +238,7 @@ impl RodioBackend {
         fade_in_secs: f32,
         fade_out_secs: f32,
         max_duration: Option<Duration>,
+        custom_bytes: Option<Arc<[u8]>>,
         make_pcm: fn(f32) -> Vec<f32>,
     ) {
         if want_active {
@@ -236,10 +246,30 @@ impl RodioBackend {
                 existing.active = true;
                 existing.target_volume = volume;
             } else if let Ok(sink) = Sink::try_new(handle) {
-                let pcm = make_pcm(pitch_mult);
-                let src = SamplesBuffer::new(1, SAMPLE_RATE, pcm).repeat_infinite();
                 sink.set_volume(0.001);
-                sink.append(src);
+                let mut loaded_custom = false;
+                if let Some(bytes) = custom_bytes {
+                    let cursor = Cursor::new(bytes.to_vec());
+                    match Decoder::new(cursor) {
+                        Ok(source) => {
+                            let speed = pitch_mult.clamp(0.5, 2.0);
+                            if (speed - 1.0).abs() > 0.005 {
+                                sink.append(source.speed(speed).repeat_infinite());
+                            } else {
+                                sink.append(source.repeat_infinite());
+                            }
+                            loaded_custom = true;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed to decode pack loop audio; falling back to synthesized loop");
+                        }
+                    }
+                }
+                if !loaded_custom {
+                    let pcm = make_pcm(pitch_mult);
+                    let src = SamplesBuffer::new(1, SAMPLE_RATE, pcm).repeat_infinite();
+                    sink.append(src);
+                }
                 *slot = Some(LoopSlot {
                     sink,
                     active: true,
@@ -328,9 +358,14 @@ impl AudioBackend for RodioBackend {
         volume: f32,
         pitch_mult: f32,
         species: VoiceSpecies,
+        custom_loops: LoopAudioBytes,
+        loop_paths: &LoopAudioPaths,
     ) {
-        if (pitch_mult - self.loop_pitch).abs() > 0.03 || species != self.loop_species {
-            // Coat or species changed while loops were running: restart with the new voice.
+        if (pitch_mult - self.loop_pitch).abs() > 0.03
+            || species != self.loop_species
+            || *loop_paths != self.loop_paths
+        {
+            // Coat, species, or custom pack audio changed while loops were running: restart with the new voice.
             if let Some(s) = self.purr_loop.take() {
                 s.sink.stop();
             }
@@ -342,6 +377,7 @@ impl AudioBackend for RodioBackend {
             }
             self.loop_pitch = pitch_mult;
             self.loop_species = species;
+            self.loop_paths = loop_paths.clone();
         }
         let purr_fn: fn(f32) -> Vec<f32> = match species {
             VoiceSpecies::Cat => synthesize_purr_loop,
@@ -364,6 +400,7 @@ impl AudioBackend for RodioBackend {
             0.35,
             0.60,
             None,
+            custom_loops.0,
             purr_fn,
         );
         Self::sync_single_loop(
@@ -375,6 +412,7 @@ impl AudioBackend for RodioBackend {
             0.08,
             0.12,
             None,
+            custom_loops.1,
             roll_fn,
         );
         Self::sync_single_loop(
@@ -386,6 +424,7 @@ impl AudioBackend for RodioBackend {
             1.20,
             1.60,
             Some(SLEEP_LOOP_MAX_DURATION),
+            custom_loops.2,
             sleep_fn,
         );
     }
@@ -438,6 +477,7 @@ pub struct AudioController {
     backend_factory: BackendFactory,
     rng_state: u32,
     loops_active: (bool, bool, bool),
+    loops_paths: LoopAudioPaths,
 }
 
 impl AudioController {
@@ -466,6 +506,7 @@ impl AudioController {
             backend_factory,
             rng_state: 0x5EED_CAFE,
             loops_active: (false, false, false),
+            loops_paths: (None, None, None),
         }
     }
 
@@ -483,6 +524,7 @@ impl AudioController {
         self.volume = volume.clamp(0.0, 1.0);
         if !self.enabled || self.volume <= 0.001 {
             self.loops_active = (false, false, false);
+            self.loops_paths = (None, None, None);
             if let Some(worker) = self.worker.as_ref() {
                 let _ = worker.tx.send(AudioCommand::StopAll);
             }
@@ -493,7 +535,7 @@ impl AudioController {
         let Some(cue) = SoundCue::from_action(action) else {
             return false;
         };
-        self.play_cue(cue, pack, false)
+        self.play_cue(cue, Some(action), pack, false)
     }
 
     pub fn play_meow(&mut self, loud: f32, pack: Option<&LoadedPetPack>) -> bool {
@@ -516,23 +558,23 @@ impl AudioController {
             cue: SoundCue::Meow,
             loud: Some(loud),
             is_dog: species == VoiceSpecies::Dog,
-            wav_path: load_pack_sound_path(pack, "meow"),
+            wav_path: resolve_pack_sound_path(pack, Some(PetAction::Meow), "meow"),
             volume: vol,
             pitch_mult,
         })
     }
 
     pub fn play_named_cue(&mut self, cue: SoundCue, pack: Option<&LoadedPetPack>) -> bool {
-        self.play_cue(cue, pack, false)
+        self.play_cue(cue, None, pack, false)
     }
 
     pub fn audition_action(&mut self, action: PetAction, pack: Option<&LoadedPetPack>) -> bool {
         let cue = SoundCue::from_audition_action(action);
-        self.play_cue(cue, pack, true)
+        self.play_cue(cue, Some(action), pack, true)
     }
 
-    /// Synchronize continuous procedural audio loops (`purr`, `roll`, `sleep`).
-    /// Never opens an audio stream when all loops are inactive.
+    /// Synchronize continuous audio loops (`purr`, `roll`, `sleep`), preferring custom pack files
+    /// when available and falling back to synthesized loops. Never opens a stream when idle.
     pub fn sync_loops(
         &mut self,
         purr: bool,
@@ -545,11 +587,17 @@ impl AudioController {
         } else {
             (false, false, false)
         };
-        if want == self.loops_active {
+        let loop_paths = (
+            resolve_pack_sound_path(pack, Some(PetAction::Purr), "purr"),
+            resolve_pack_sound_path(pack, Some(PetAction::Roll), "roll"),
+            resolve_pack_sound_path(pack, Some(PetAction::Sleep), "sleep"),
+        );
+        if want == self.loops_active && loop_paths == self.loops_paths {
             return;
         }
         let was_any = self.loops_active.0 || self.loops_active.1 || self.loops_active.2;
         self.loops_active = want;
+        self.loops_paths = loop_paths.clone();
         let want_any = want.0 || want.1 || want.2;
         if !want_any && !was_any {
             return;
@@ -567,12 +615,14 @@ impl AudioController {
             volume: self.volume,
             pitch_mult: coat_pitch,
             species,
+            loop_paths,
         });
     }
 
     fn play_cue(
         &mut self,
         cue: SoundCue,
+        action: Option<PetAction>,
         pack: Option<&LoadedPetPack>,
         bypass_cooldown: bool,
     ) -> bool {
@@ -596,7 +646,7 @@ impl AudioController {
             cue,
             loud: None,
             is_dog: species == VoiceSpecies::Dog,
-            wav_path: load_pack_sound_path(pack, cue.pack_key()),
+            wav_path: resolve_pack_sound_path(pack, action, cue.pack_key()),
             volume: self.volume,
             pitch_mult,
         })
@@ -637,6 +687,7 @@ impl AudioController {
 
     pub fn shutdown(&mut self) {
         self.loops_active = (false, false, false);
+        self.loops_paths = (None, None, None);
         if let Some(worker) = self.worker.take() {
             let _ = worker.tx.send(AudioCommand::Shutdown);
             let _ = worker.join.join();
@@ -650,10 +701,24 @@ impl Drop for AudioController {
     }
 }
 
-fn load_pack_sound_path(pack: Option<&LoadedPetPack>, key: &str) -> Option<PathBuf> {
+fn resolve_pack_sound_path(
+    pack: Option<&LoadedPetPack>,
+    action: Option<PetAction>,
+    fallback_key: &str,
+) -> Option<PathBuf> {
     let pack = pack?;
-    let rel = pack.manifest.sounds.get(key)?;
     let root = pack.source_path.as_ref()?;
+    if !root.is_dir() {
+        return None;
+    }
+    if let Some(act) = action {
+        if let Some(sound_key) = pack.clips.get(&act).and_then(|c| c.sound.as_deref()) {
+            if let Some(rel) = pack.manifest.sounds.get(sound_key) {
+                return Some(root.join(rel));
+            }
+        }
+    }
+    let rel = pack.manifest.sounds.get(fallback_key)?;
     Some(root.join(rel))
 }
 
@@ -711,8 +776,44 @@ fn audio_worker_loop(
                 volume,
                 pitch_mult,
                 species,
+                loop_paths,
             }) => {
-                backend.sync_loops(purr, roll, sleep, volume, pitch_mult, species);
+                let custom_loops = (
+                    if purr {
+                        loop_paths
+                            .0
+                            .as_deref()
+                            .and_then(|p| load_wav_cached(p, &mut wav_cache))
+                    } else {
+                        None
+                    },
+                    if roll {
+                        loop_paths
+                            .1
+                            .as_deref()
+                            .and_then(|p| load_wav_cached(p, &mut wav_cache))
+                    } else {
+                        None
+                    },
+                    if sleep {
+                        loop_paths
+                            .2
+                            .as_deref()
+                            .and_then(|p| load_wav_cached(p, &mut wav_cache))
+                    } else {
+                        None
+                    },
+                );
+                backend.sync_loops(
+                    purr,
+                    roll,
+                    sleep,
+                    volume,
+                    pitch_mult,
+                    species,
+                    custom_loops,
+                    &loop_paths,
+                );
                 if purr || roll || sleep {
                     idle_since = None;
                 }
@@ -1435,6 +1536,8 @@ mod tests {
             _volume: f32,
             _pitch_mult: f32,
             _species: VoiceSpecies,
+            _custom_loops: LoopAudioBytes,
+            _loop_paths: &LoopAudioPaths,
         ) {
             self.loop_active = purr || roll || sleep;
         }
@@ -1546,6 +1649,33 @@ mod tests {
             drops.load(Ordering::SeqCst),
             1,
             "stream must auto-release after continuous loops stop"
+        );
+    }
+
+    #[test]
+    fn resolve_pack_sound_path_prefers_animation_sound_binding() {
+        let mut pack =
+            petxcursor_pack::builtin_pack(BUILTIN_ORANGE_CAT_ID).expect("builtin orange cat");
+        let dir = tempfile::tempdir().expect("tempdir");
+        pack.source_path = Some(dir.path().to_path_buf());
+        pack.manifest
+            .sounds
+            .insert("meow".to_string(), "sounds/default_meow.ogg".to_string());
+        pack.manifest
+            .sounds
+            .insert("special_call".to_string(), "sounds/special.ogg".to_string());
+        pack.clips
+            .get_mut(&PetAction::Idle)
+            .expect("idle clip")
+            .sound = Some("special_call".to_string());
+
+        assert_eq!(
+            resolve_pack_sound_path(Some(&pack), Some(PetAction::Idle), "tap"),
+            Some(dir.path().join("sounds/special.ogg"))
+        );
+        assert_eq!(
+            resolve_pack_sound_path(Some(&pack), Some(PetAction::Meow), "meow"),
+            Some(dir.path().join("sounds/default_meow.ogg"))
         );
     }
 

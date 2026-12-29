@@ -13,7 +13,7 @@ use petxcursor_core::pointer_physics::{PointerPhysics, PointerPhysicsSnapshot};
 use petxcursor_core::pose::CatPose;
 use petxcursor_core::recovery::CursorRecoveryGuard;
 use petxcursor_core::state_machine::{
-    OverlayEffect, PetAction, PetStateMachine, StateMachineConfig, StateOutput,
+    OneShotOverride, OverlayEffect, PetAction, PetStateMachine, StateMachineConfig, StateOutput,
 };
 use petxcursor_core::{InputSnapshot, Vec2, VolumeEvent};
 use petxcursor_pack::{
@@ -26,6 +26,7 @@ use petxcursor_render::{
     Compositor, CursorDrawParams, PetOpacityParams, PositionedEffect, ProceduralCoat,
     ProceduralRenderRequest, RenderRequest, SpotlightFade, MAX_LOGICAL_CANVAS_SIZE,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const CURSOR_KIND_RELEASE_MS: f64 = 180.0;
@@ -302,7 +303,10 @@ impl CompanionEngine {
         cat_controller.set_follow_responsiveness(config.follow_responsiveness as f64);
 
         let motion = MotionTracker::new(motion_cfg, target_initial);
-        let state_machine = PetStateMachine::new(sm_cfg);
+        let mut state_machine = PetStateMachine::new(sm_cfg);
+        if let Some(active) = pack_cache.active() {
+            state_machine.set_one_shot_overrides(one_shot_overrides_from(active));
+        }
         let initial_body_center =
             Vec2::new(target_initial.x, target_initial.y - 24.0 * pet_scale as f32);
         let mut pointer_physics = PointerPhysics::new();
@@ -824,6 +828,8 @@ impl CompanionEngine {
             .set_dot_radius(pack.manifest.cursor.dot_radius);
         self.motion.set_config(motion_cfg);
         self.state_machine.set_config(sm_cfg);
+        self.state_machine
+            .set_one_shot_overrides(one_shot_overrides_from(&pack));
 
         self.pack_cache.set_active(pack);
         self.invalidate_frame_cache();
@@ -2369,6 +2375,31 @@ fn state_machine_config_from(pack: &LoadedPetPack, cfg: &AppConfig) -> StateMach
         low_power_idle: cfg.low_power_idle,
         ..StateMachineConfig::default()
     }
+}
+
+fn one_shot_overrides_from(pack: &LoadedPetPack) -> BTreeMap<PetAction, OneShotOverride> {
+    if ProceduralCoat::from_pack_id(pack.id()).is_some() {
+        return BTreeMap::new();
+    }
+    let mut overrides = BTreeMap::new();
+    for (&action, clip) in &pack.clips {
+        let duration_secs = if !clip.looping {
+            let count = clip.frame_count().max(1) as f32;
+            Some((count / clip.fps.max(0.1)).clamp(0.05, 30.0))
+        } else {
+            None
+        };
+        if duration_secs.is_some() || clip.next.is_some() {
+            overrides.insert(
+                action,
+                OneShotOverride {
+                    duration_secs,
+                    next: clip.next,
+                },
+            );
+        }
+    }
+    overrides
 }
 
 fn effect_origin(effect: OverlayEffect, pet_pos: Vec2, cursor_local: Vec2, pet_scale: f32) -> Vec2 {
