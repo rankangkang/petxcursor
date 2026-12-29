@@ -11,10 +11,15 @@ mod smoke;
 mod tray;
 mod watchdog_win;
 
+use petxcursor_core::config::AppConfig;
 use petxcursor_pack::{
-    export_pack_template, load_pack_from_dir, render_builtin_app_icon_ico,
+    builtin_pack, export_pack_template, load_pack, load_pack_from_dir, render_builtin_app_icon_ico,
     render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
     BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+};
+use petxcursor_render::{
+    render_pack_app_icon_ico, render_pack_app_icon_png, render_studio_app_icon_ico,
+    render_studio_app_icon_png,
 };
 use std::env;
 use std::path::PathBuf;
@@ -197,9 +202,17 @@ fn main() -> ExitCode {
                 .is_some_and(|e| e.eq_ignore_ascii_case("ico"));
 
             let rendered = if is_ico {
-                render_studio_app_icon_ico(pack_id).or_else(|| render_builtin_app_icon_ico(pack_id))
+                render_studio_app_icon_ico(pack_id)
+                    .or_else(|| {
+                        load_icon_pack_by_id(pack_id).and_then(|p| render_pack_app_icon_ico(&p))
+                    })
+                    .or_else(|| render_builtin_app_icon_ico(pack_id))
             } else {
                 render_studio_app_icon_png(pack_id, size)
+                    .or_else(|| {
+                        load_icon_pack_by_id(pack_id)
+                            .and_then(|p| render_pack_app_icon_png(&p, size))
+                    })
                     .or_else(|| render_builtin_app_icon_png(pack_id, size))
             };
             let Some(bytes) = rendered else {
@@ -333,158 +346,23 @@ fn launch_resident(_args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn render_studio_app_icon_png(pack_id: &str, size: u32) -> Option<Vec<u8>> {
-    use petxcursor_core::clips::{eval_clip, ClipId};
-    use petxcursor_render::{ProceduralCoat, Rig3dOptions, Rig3dRenderer};
-    use tiny_skia::{
-        Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point,
-        SpreadMode, Transform,
-    };
-
-    let coat = ProceduralCoat::from_pack_id(pack_id)?;
-    let size = size.clamp(16, 1024);
-    let mut pm = Pixmap::new(size, size)?;
-    let s = size as f32;
-
-    // Warm minimalist studio squircle badge (`#F6F6F3` -> `#EAEAEA`).
-    let pad = s * 0.08;
-    let inner = s - pad * 2.0;
-    let radius = inner * 0.225;
-    let k = radius * 0.552_284_8;
-    let mut pb = PathBuilder::new();
-    pb.move_to(pad + radius, pad);
-    pb.line_to(pad + inner - radius, pad);
-    pb.cubic_to(
-        pad + inner - radius + k,
-        pad,
-        pad + inner,
-        pad + radius - k,
-        pad + inner,
-        pad + radius,
-    );
-    pb.line_to(pad + inner, pad + inner - radius);
-    pb.cubic_to(
-        pad + inner,
-        pad + inner - radius + k,
-        pad + inner - radius + k,
-        pad + inner,
-        pad + inner - radius,
-        pad + inner,
-    );
-    pb.line_to(pad + radius, pad + inner);
-    pb.cubic_to(
-        pad + radius - k,
-        pad + inner,
-        pad,
-        pad + inner - radius + k,
-        pad,
-        pad + inner - radius,
-    );
-    pb.line_to(pad, pad + radius);
-    pb.cubic_to(
-        pad,
-        pad + radius - k,
-        pad + radius - k,
-        pad,
-        pad + radius,
-        pad,
-    );
-    pb.close();
-    if let Some(badge) = pb.finish() {
-        let bg_paint = Paint {
-            anti_alias: true,
-            shader: LinearGradient::new(
-                Point::from_xy(0.0, pad),
-                Point::from_xy(s, s - pad),
-                vec![
-                    GradientStop::new(0.0, Color::from_rgba8(0xF6, 0xF6, 0xF3, 255)),
-                    GradientStop::new(1.0, Color::from_rgba8(0xE6, 0xE6, 0xE2, 255)),
-                ],
-                SpreadMode::Pad,
-                Transform::identity(),
-            )?,
-            ..Paint::default()
-        };
-        pm.fill_path(
-            &badge,
-            &bg_paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+fn load_icon_pack_by_id(pack_id: &str) -> Option<petxcursor_pack::LoadedPetPack> {
+    if let Some(p) = builtin_pack(pack_id) {
+        return Some(p);
     }
-
-    // Soft 22° turntable floor disc (`#E0E0DD`) beneath the 3D procedural cat.
-    if let Some(oval_rect) = tiny_skia::Rect::from_xywh(s * 0.20, s * 0.68, s * 0.60, s * 0.16) {
-        if let Some(oval) = PathBuilder::from_oval(oval_rect) {
-            let mut disc_paint = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            disc_paint.set_color(Color::from_rgba8(0xDD, 0xDD, 0xD9, 255));
-            pm.fill_path(
-                &oval,
-                &disc_paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+    let dir = AppConfig::default_packs_dir()?;
+    for candidate in [
+        dir.join(pack_id),
+        dir.join(format!("{pack_id}.petpack")),
+        dir.join(format!("{pack_id}.zip")),
+    ] {
+        if candidate.exists() {
+            if let Ok(pack) = load_pack(&candidate) {
+                return Some(pack);
+            }
         }
     }
-
-    let mut pose = eval_clip(ClipId::Sit, 0.0, -0.55);
-    pose.root.yaw = -0.55;
-    let mut rig = Rig3dRenderer::new();
-    let opts = Rig3dOptions {
-        x: s * 0.51,
-        y: s * 0.77,
-        scale: s / 145.0,
-        dpi_scale: 1.0,
-        coat,
-        outline: true,
-        rim: true,
-        shadow: true,
-        fx: false,
-        debug_bones: false,
-        view_bounds: Some([0.0, 0.0, s, s]),
-    };
-    let _ = rig.draw(&mut pm, &pose, &opts);
-    pm.encode_png().ok()
-}
-
-fn render_studio_app_icon_ico(pack_id: &str) -> Option<Vec<u8>> {
-    const SIZES: [u32; 4] = [16, 32, 48, 256];
-    let mut pngs = Vec::with_capacity(SIZES.len());
-    for &sz in &SIZES {
-        pngs.push((sz, render_studio_app_icon_png(pack_id, sz)?));
-    }
-
-    let count = pngs.len() as u16;
-    let header_len = 6usize + (pngs.len() * 16);
-    let total_payload: usize = pngs.iter().map(|(_, b)| b.len()).sum();
-    let mut out = Vec::with_capacity(header_len + total_payload);
-
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-
-    let mut offset = header_len as u32;
-    for &(sz, ref bytes) in &pngs {
-        let dim_byte = if sz >= 256 { 0u8 } else { sz as u8 };
-        out.push(dim_byte);
-        out.push(dim_byte);
-        out.push(0);
-        out.push(0);
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&32u16.to_le_bytes());
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&offset.to_le_bytes());
-        offset = offset.checked_add(bytes.len() as u32)?;
-    }
-    for (_, bytes) in pngs {
-        out.extend_from_slice(&bytes);
-    }
-    Some(out)
+    None
 }
 
 fn print_usage() {

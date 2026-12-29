@@ -3,8 +3,8 @@ use petxcursor_core::blacklist::AutoPauseReason;
 use petxcursor_core::config::{CursorMode, Language, PointerStyle, ResolvedLanguage};
 use petxcursor_pack::{list_all_pack_summaries, PackSummary};
 use petxcursor_platform::detect_system_language_is_zh;
+use petxcursor_render::{pixmap_to_straight_rgba, render_paw_mark_pixmap};
 use std::path::Path;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Typed actions emitted by clicking items in the system tray / menu bar dropdown.
@@ -15,6 +15,7 @@ pub enum TrayCommand {
     TogglePaused,
     ToggleSound,
     SelectPack(String),
+    SelectAppIcon(Option<String>),
     ExportTemplate,
     OpenLogsDir,
     Quit,
@@ -24,6 +25,7 @@ pub enum TrayCommand {
 #[derive(Debug, Clone)]
 pub struct TrayStateSnapshot<'a> {
     pub active_pack_id: &'a str,
+    pub app_icon_pack_id: Option<&'a str>,
     pub pointer_style: PointerStyle,
     pub cursor_mode: CursorMode,
     pub paused: bool,
@@ -45,6 +47,9 @@ pub struct TrayController {
     toggle_item: CheckMenuItem,
     sound_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
+    _app_icon_submenu: Submenu,
+    app_icon_follow_item: CheckMenuItem,
+    app_icon_items: Vec<(String, CheckMenuItem)>,
     export_id: MenuId,
     open_logs_id: MenuId,
     quit_id: MenuId,
@@ -60,6 +65,9 @@ struct BuiltTrayMenu {
     toggle_item: CheckMenuItem,
     sound_item: CheckMenuItem,
     pack_items: Vec<(String, String, CheckMenuItem)>,
+    app_icon_submenu: Submenu,
+    app_icon_follow_item: CheckMenuItem,
+    app_icon_items: Vec<(String, CheckMenuItem)>,
     export_id: MenuId,
     open_logs_id: MenuId,
     quit_id: MenuId,
@@ -69,7 +77,7 @@ impl TrayController {
     pub fn new(state: &TrayStateSnapshot<'_>, packs_dir: Option<&Path>) -> Result<Self, String> {
         let built = build_tray_menu(state, packs_dir)?;
 
-        let (rgba, w, h) = build_cat_tray_icon_rgba();
+        let (rgba, w, h) = build_paw_tray_icon_rgba();
         let icon = Icon::from_rgba(rgba, w, h)
             .map_err(|e| format!("failed to build tray icon image: {e}"))?;
 
@@ -101,6 +109,9 @@ impl TrayController {
             toggle_item: built.toggle_item,
             sound_item: built.sound_item,
             pack_items: built.pack_items,
+            _app_icon_submenu: built.app_icon_submenu,
+            app_icon_follow_item: built.app_icon_follow_item,
+            app_icon_items: built.app_icon_items,
             export_id: built.export_id,
             open_logs_id: built.open_logs_id,
             quit_id: built.quit_id,
@@ -124,12 +135,25 @@ impl TrayController {
         self.toggle_item = built.toggle_item;
         self.sound_item = built.sound_item;
         self.pack_items = built.pack_items;
+        self._app_icon_submenu = built.app_icon_submenu;
+        self.app_icon_follow_item = built.app_icon_follow_item;
+        self.app_icon_items = built.app_icon_items;
         self.export_id = built.export_id;
         self.open_logs_id = built.open_logs_id;
         self.quit_id = built.quit_id;
         let tip = format_tooltip(state, self.lang, &self.pack_items);
         let _ = self.tray_icon.set_tooltip(Some(tip));
         Ok(())
+    }
+
+    /// Replaces the native tray icon with a full-color straight-RGBA image (used on Windows).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn set_custom_icon_rgba(&self, rgba: Vec<u8>, w: u32, h: u32) -> Result<(), String> {
+        let icon = Icon::from_rgba(rgba, w, h)
+            .map_err(|e| format!("failed to build tray icon image: {e}"))?;
+        self.tray_icon
+            .set_icon(Some(icon))
+            .map_err(|e| format!("failed to update tray icon: {e}"))
     }
 
     /// Drains pending `muda` menu events and tray icon double-clicks into typed commands.
@@ -159,12 +183,20 @@ impl TrayController {
                 commands.push(TrayCommand::OpenLogsDir);
             } else if event.id == self.quit_id {
                 commands.push(TrayCommand::Quit);
+            } else if event.id == *self.app_icon_follow_item.id() {
+                commands.push(TrayCommand::SelectAppIcon(None));
             } else if let Some((pack_id, _, _)) = self
                 .pack_items
                 .iter()
                 .find(|(_, _, item)| *item.id() == event.id)
             {
                 commands.push(TrayCommand::SelectPack(pack_id.clone()));
+            } else if let Some((pack_id, _)) = self
+                .app_icon_items
+                .iter()
+                .find(|(_, item)| *item.id() == event.id)
+            {
+                commands.push(TrayCommand::SelectAppIcon(Some(pack_id.clone())));
             } else if let Some((style, _)) = self
                 .style_items
                 .iter()
@@ -191,6 +223,11 @@ impl TrayController {
         self.sound_item.set_checked(state.sound_enabled);
         for (id, _, item) in &self.pack_items {
             item.set_checked(id == state.active_pack_id);
+        }
+        self.app_icon_follow_item
+            .set_checked(state.app_icon_pack_id.is_none());
+        for (id, item) in &self.app_icon_items {
+            item.set_checked(state.app_icon_pack_id == Some(id.as_str()));
         }
         let tip = format_tooltip(state, self.lang, &self.pack_items);
         let _ = self.tray_icon.set_tooltip(Some(tip));
@@ -254,6 +291,28 @@ fn build_tray_menu(
         pack_items.push((summary.meta.id.clone(), display_name, item));
     }
 
+    let app_icon_submenu = Submenu::new(lang.t("应用图标", "App Icon"), true);
+    let app_icon_follow_item = CheckMenuItem::new(
+        lang.t("跟随当前宠物", "Follow active pet"),
+        true,
+        state.app_icon_pack_id.is_none(),
+        None,
+    );
+    app_icon_submenu
+        .append(&app_icon_follow_item)
+        .map_err(|e| e.to_string())?;
+    app_icon_submenu
+        .append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+    let mut app_icon_items = Vec::with_capacity(packs.len());
+    for summary in &packs {
+        let display_name = format_pack_label(summary, lang);
+        let checked = state.app_icon_pack_id == Some(summary.meta.id.as_str());
+        let item = CheckMenuItem::new(&display_name, true, checked, None);
+        app_icon_submenu.append(&item).map_err(|e| e.to_string())?;
+        app_icon_items.push((summary.meta.id.clone(), item));
+    }
+
     let export_item = MenuItem::new(
         lang.t("导出创作者模板...", "Export Creator Template..."),
         true,
@@ -282,6 +341,7 @@ fn build_tray_menu(
     }
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
+    menu.append(&app_icon_submenu).map_err(|e| e.to_string())?;
     menu.append(&export_item).map_err(|e| e.to_string())?;
     menu.append(&open_logs_item).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
@@ -298,6 +358,9 @@ fn build_tray_menu(
         toggle_item,
         sound_item,
         pack_items,
+        app_icon_submenu,
+        app_icon_follow_item,
+        app_icon_items,
         export_id,
         open_logs_id,
         quit_id,
@@ -397,102 +460,11 @@ fn format_tooltip(
     }
 }
 
-/// Renders a crisp 36×36 straight-RGBA cat-head icon for the menu bar / system tray.
-/// On macOS (`with_icon_templated`), AppKit automatically adapts the black silhouette
-/// to light and dark menu bar appearances while leaving eye cutouts transparent.
-fn build_cat_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
+/// Renders a crisp 36×36 straight-RGBA paw-print icon for the menu bar / system tray.
+/// On macOS (`with_icon_templated`), AppKit automatically adapts the silhouette
+/// to light and dark menu bar appearances.
+fn build_paw_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
     let size = 36u32;
-    let mut pm = Pixmap::new(size, size).expect("36x36 icon pixmap");
-
-    let mut solid = Paint::default();
-    solid.set_color(Color::from_rgba8(20, 20, 24, 255));
-    solid.anti_alias = true;
-
-    // Left pointed cat ear.
-    let mut pb = PathBuilder::new();
-    pb.move_to(6.0, 17.0);
-    pb.line_to(7.5, 4.5);
-    pb.line_to(16.5, 11.5);
-    pb.close();
-    if let Some(p) = pb.finish() {
-        pm.fill_path(&p, &solid, FillRule::Winding, Transform::identity(), None);
-    }
-
-    // Right pointed cat ear.
-    let mut pb = PathBuilder::new();
-    pb.move_to(30.0, 17.0);
-    pb.line_to(28.5, 4.5);
-    pb.line_to(19.5, 11.5);
-    pb.close();
-    if let Some(p) = pb.finish() {
-        pm.fill_path(&p, &solid, FillRule::Winding, Transform::identity(), None);
-    }
-
-    // Rounded cat head silhouette.
-    if let Some(head_rect) = Rect::from_xywh(5.0, 10.5, 26.0, 21.5) {
-        if let Some(head) = PathBuilder::from_oval(head_rect) {
-            pm.fill_path(
-                &head,
-                &solid,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-
-    // Cut out expressive eyes and tiny nose using BlendMode::Clear so template tinting stays crisp.
-    let mut cutout = Paint::default();
-    cutout.set_color(Color::from_rgba8(0, 0, 0, 0));
-    cutout.blend_mode = tiny_skia::BlendMode::Clear;
-    cutout.anti_alias = true;
-
-    for (ex, ey) in [(13.0_f32, 20.5_f32), (23.0_f32, 20.5_f32)] {
-        if let Some(r) = Rect::from_xywh(ex - 2.3, ey - 2.7, 4.6, 5.4) {
-            if let Some(eye) = PathBuilder::from_oval(r) {
-                pm.fill_path(
-                    &eye,
-                    &cutout,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-            }
-        }
-    }
-
-    // Tiny triangular cat nose cutout.
-    let mut nose = PathBuilder::new();
-    nose.move_to(16.2, 24.5);
-    nose.line_to(19.8, 24.5);
-    nose.line_to(18.0, 26.8);
-    nose.close();
-    if let Some(p) = nose.finish() {
-        pm.fill_path(&p, &cutout, FillRule::Winding, Transform::identity(), None);
-    }
-
-    // Convert premultiplied RGBA8 from tiny-skia to straight RGBA8 for `tray_icon::Icon::from_rgba`.
-    let mut straight = vec![0u8; pm.data().len()];
-    for (s, d) in pm
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(straight.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let a = s[3];
-        if a == 0 {
-            d.copy_from_slice(&[0, 0, 0, 0]);
-        } else if a == 255 {
-            d.copy_from_slice(s);
-        } else {
-            let af = a as f32 / 255.0;
-            d[0] = ((s[0] as f32 / af).round()).clamp(0.0, 255.0) as u8;
-            d[1] = ((s[1] as f32 / af).round()).clamp(0.0, 255.0) as u8;
-            d[2] = ((s[2] as f32 / af).round()).clamp(0.0, 255.0) as u8;
-            d[3] = a;
-        }
-    }
-
-    (straight, size, size)
+    let pm = render_paw_mark_pixmap(size, [20, 20, 24, 255]).expect("36x36 paw icon pixmap");
+    (pixmap_to_straight_rgba(&pm), size, size)
 }

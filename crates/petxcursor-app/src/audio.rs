@@ -111,9 +111,24 @@ pub fn coat_pitch_multiplier(pack_id: &str) -> f32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceSpecies {
+    #[default]
+    Cat,
+    Dog,
+}
+
 #[inline]
-fn is_dog_pack(pack_id: &str) -> bool {
-    matches!(pack_id, BUILTIN_SHIBA_YELLOW_ID | BUILTIN_SHIBA_BLACK_ID)
+pub fn voice_species_for_pack_id(pack_id: &str) -> VoiceSpecies {
+    match pack_id {
+        BUILTIN_SHIBA_YELLOW_ID | BUILTIN_SHIBA_BLACK_ID => VoiceSpecies::Dog,
+        _ => VoiceSpecies::Cat,
+    }
+}
+
+#[inline]
+fn voice_species_for_pack(pack: Option<&LoadedPetPack>) -> VoiceSpecies {
+    pack.map_or(VoiceSpecies::Cat, |p| voice_species_for_pack_id(p.id()))
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +152,7 @@ enum AudioCommand {
         sleep: bool,
         volume: f32,
         pitch_mult: f32,
+        species: VoiceSpecies,
     },
     StopAll,
     Shutdown,
@@ -144,7 +160,15 @@ enum AudioCommand {
 
 trait AudioBackend {
     fn play(&mut self, payload: AudioPayload, volume: f32, pitch_mult: f32);
-    fn sync_loops(&mut self, purr: bool, roll: bool, sleep: bool, volume: f32, pitch_mult: f32);
+    fn sync_loops(
+        &mut self,
+        purr: bool,
+        roll: bool,
+        sleep: bool,
+        volume: f32,
+        pitch_mult: f32,
+        species: VoiceSpecies,
+    );
     fn step_loops(&mut self, dt_secs: f32);
     fn is_playing(&mut self) -> bool;
     fn stop_all(&mut self);
@@ -171,6 +195,7 @@ struct RodioBackend {
     roll_loop: Option<LoopSlot>,
     sleep_loop: Option<LoopSlot>,
     loop_pitch: f32,
+    loop_species: VoiceSpecies,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -186,6 +211,7 @@ impl RodioBackend {
             roll_loop: None,
             sleep_loop: None,
             loop_pitch: 1.0,
+            loop_species: VoiceSpecies::Cat,
         })
     }
 
@@ -294,9 +320,17 @@ impl AudioBackend for RodioBackend {
         self.active_sinks.push(sink);
     }
 
-    fn sync_loops(&mut self, purr: bool, roll: bool, sleep: bool, volume: f32, pitch_mult: f32) {
-        if (pitch_mult - self.loop_pitch).abs() > 0.03 {
-            // Coat changed while loops were running: drop active slots so they restart at new pitch.
+    fn sync_loops(
+        &mut self,
+        purr: bool,
+        roll: bool,
+        sleep: bool,
+        volume: f32,
+        pitch_mult: f32,
+        species: VoiceSpecies,
+    ) {
+        if (pitch_mult - self.loop_pitch).abs() > 0.03 || species != self.loop_species {
+            // Coat or species changed while loops were running: restart with the new voice.
             if let Some(s) = self.purr_loop.take() {
                 s.sink.stop();
             }
@@ -307,7 +341,20 @@ impl AudioBackend for RodioBackend {
                 s.sink.stop();
             }
             self.loop_pitch = pitch_mult;
+            self.loop_species = species;
         }
+        let purr_fn: fn(f32) -> Vec<f32> = match species {
+            VoiceSpecies::Cat => synthesize_purr_loop,
+            VoiceSpecies::Dog => synthesize_dog_pant_loop,
+        };
+        let roll_fn: fn(f32) -> Vec<f32> = match species {
+            VoiceSpecies::Cat => synthesize_roll_loop,
+            VoiceSpecies::Dog => synthesize_dog_roll_loop,
+        };
+        let sleep_fn: fn(f32) -> Vec<f32> = match species {
+            VoiceSpecies::Cat => synthesize_sleep_loop,
+            VoiceSpecies::Dog => synthesize_dog_sleep_loop,
+        };
         Self::sync_single_loop(
             &self.handle,
             &mut self.purr_loop,
@@ -317,7 +364,7 @@ impl AudioBackend for RodioBackend {
             0.35,
             0.60,
             None,
-            synthesize_purr_loop,
+            purr_fn,
         );
         Self::sync_single_loop(
             &self.handle,
@@ -328,7 +375,7 @@ impl AudioBackend for RodioBackend {
             0.08,
             0.12,
             None,
-            synthesize_roll_loop,
+            roll_fn,
         );
         Self::sync_single_loop(
             &self.handle,
@@ -339,7 +386,7 @@ impl AudioBackend for RodioBackend {
             1.20,
             1.60,
             Some(SLEEP_LOOP_MAX_DURATION),
-            synthesize_sleep_loop,
+            sleep_fn,
         );
     }
 
@@ -461,14 +508,14 @@ impl AudioController {
         }
         self.last_played.insert(SoundCue::Meow, now);
 
-        let is_dog = pack.is_some_and(|p| is_dog_pack(p.id()));
+        let species = voice_species_for_pack(pack);
         let coat_pitch = pack.map_or(1.0, |p| coat_pitch_multiplier(p.id()));
         let pitch_mult = coat_pitch * self.next_jitter(0.08);
         let vol = (self.volume * (0.78 + 0.22 * loud.clamp(0.0, 1.0))).clamp(0.0, 1.0);
         self.dispatch_command(AudioCommand::PlayCue {
             cue: SoundCue::Meow,
             loud: Some(loud),
-            is_dog,
+            is_dog: species == VoiceSpecies::Dog,
             wav_path: load_pack_sound_path(pack, "meow"),
             volume: vol,
             pitch_mult,
@@ -511,13 +558,15 @@ impl AudioController {
             return;
         }
 
-        let pitch_mult = pack.map_or(1.0, |p| coat_pitch_multiplier(p.id()));
+        let coat_pitch = pack.map_or(1.0, |p| coat_pitch_multiplier(p.id()));
+        let species = voice_species_for_pack(pack);
         self.dispatch_command(AudioCommand::SyncLoops {
             purr: want.0,
             roll: want.1,
             sleep: want.2,
             volume: self.volume,
-            pitch_mult,
+            pitch_mult: coat_pitch,
+            species,
         });
     }
 
@@ -540,12 +589,13 @@ impl AudioController {
         }
         self.last_played.insert(cue, now);
 
+        let species = voice_species_for_pack(pack);
         let coat_pitch = pack.map_or(1.0, |p| coat_pitch_multiplier(p.id()));
         let pitch_mult = coat_pitch * self.next_jitter(0.06);
         self.dispatch_command(AudioCommand::PlayCue {
             cue,
             loud: None,
-            is_dog: false,
+            is_dog: species == VoiceSpecies::Dog,
             wav_path: load_pack_sound_path(pack, cue.pack_key()),
             volume: self.volume,
             pitch_mult,
@@ -660,8 +710,9 @@ fn audio_worker_loop(
                 sleep,
                 volume,
                 pitch_mult,
+                species,
             }) => {
-                backend.sync_loops(purr, roll, sleep, volume, pitch_mult);
+                backend.sync_loops(purr, roll, sleep, volume, pitch_mult, species);
                 if purr || roll || sleep {
                     idle_since = None;
                 }
@@ -704,10 +755,15 @@ fn resolve_worker_payload(
             return AudioPayload::WavBytes(bytes);
         }
     }
+    let species = if is_dog {
+        VoiceSpecies::Dog
+    } else {
+        VoiceSpecies::Cat
+    };
     let pcm = match (cue, loud) {
         (SoundCue::Meow, Some(loud)) if is_dog => synthesize_bark(pitch_mult, loud),
         (SoundCue::Meow, Some(loud)) => synthesize_meow(pitch_mult, loud),
-        _ => synthesize_cue_pitched(cue, pitch_mult),
+        _ => synthesize_cue_for_species(cue, pitch_mult, species),
     };
     AudioPayload::SynthPcm(Arc::from(pcm))
 }
@@ -730,54 +786,418 @@ fn load_wav_cached(
     bytes
 }
 
-/// Deterministic, pleasant procedural cat sound synthesizer (44.1 kHz mono f32)
-/// with coat-pitch scaling.
-pub fn synthesize_cue_pitched(cue: SoundCue, pitch_mult: f32) -> Vec<f32> {
+/// Deterministic, pleasant procedural pet sound synthesizer (44.1 kHz mono f32)
+/// with species-distinct voices (Cat vs. Shiba Dog) and coat-pitch scaling.
+pub fn synthesize_cue_for_species(
+    cue: SoundCue,
+    pitch_mult: f32,
+    species: VoiceSpecies,
+) -> Vec<f32> {
     let p = pitch_mult.clamp(0.65, 1.5);
-    match cue {
-        SoundCue::Meow => synthesize_meow(p, 0.5),
-        SoundCue::Purr => synthesize_purr_burst(p),
-        SoundCue::Paw => synthesize_paw(p),
-        SoundCue::Tap => synthesize_tap(p),
-        SoundCue::Roll => synthesize_roll_burst(p),
-        SoundCue::Alert => synthesize_alert(p),
-        SoundCue::Wake => synthesize_wake(p),
-        SoundCue::Rub => synthesize_rub(p),
-        SoundCue::Drop => synthesize_drop(p),
-        SoundCue::Sleep => synthesize_sleep_sigh(p),
+    match (species, cue) {
+        (VoiceSpecies::Cat, SoundCue::Meow) => synthesize_meow(p, 0.5),
+        (VoiceSpecies::Cat, SoundCue::Purr) => synthesize_purr_burst(p),
+        (VoiceSpecies::Cat, SoundCue::Paw) => synthesize_paw(p),
+        (VoiceSpecies::Cat, SoundCue::Tap) => synthesize_tap(p),
+        (VoiceSpecies::Cat, SoundCue::Roll) => synthesize_roll_burst(p),
+        (VoiceSpecies::Cat, SoundCue::Alert) => synthesize_alert(p),
+        (VoiceSpecies::Cat, SoundCue::Wake) => synthesize_wake(p),
+        (VoiceSpecies::Cat, SoundCue::Rub) => synthesize_rub(p),
+        (VoiceSpecies::Cat, SoundCue::Drop) => synthesize_drop(p),
+        (VoiceSpecies::Cat, SoundCue::Sleep) => synthesize_sleep_sigh(p),
+        (VoiceSpecies::Dog, SoundCue::Meow) => synthesize_bark(p, 0.76),
+        (VoiceSpecies::Dog, SoundCue::Purr) => synthesize_dog_pant_burst(p),
+        (VoiceSpecies::Dog, SoundCue::Paw) => synthesize_dog_paw(p),
+        (VoiceSpecies::Dog, SoundCue::Tap) => synthesize_dog_tap(p),
+        (VoiceSpecies::Dog, SoundCue::Roll) => synthesize_dog_roll_burst(p),
+        (VoiceSpecies::Dog, SoundCue::Alert) => synthesize_dog_alert(p),
+        (VoiceSpecies::Dog, SoundCue::Wake) => synthesize_dog_wake(p),
+        (VoiceSpecies::Dog, SoundCue::Rub) => synthesize_dog_rub(p),
+        (VoiceSpecies::Dog, SoundCue::Drop) => synthesize_dog_drop(p),
+        (VoiceSpecies::Dog, SoundCue::Sleep) => synthesize_dog_sleep_sigh(p),
     }
 }
 
 #[cfg(test)]
 pub fn synthesize_cue(cue: SoundCue) -> Vec<f32> {
-    synthesize_cue_pitched(cue, 1.0)
+    synthesize_cue_for_species(cue, 1.0, VoiceSpecies::Cat)
 }
 
-/// Compact, warm procedural Shiba bark ("woof") synthesizer (44.1 kHz mono f32).
-fn synthesize_bark(pitch_mult: f32, loud: f32) -> Vec<f32> {
-    let dur_s = 0.21 + 0.05 * loud.clamp(0.0, 1.0);
-    let len = (SAMPLE_RATE as f32 * dur_s) as usize;
-    let mut out = Vec::with_capacity(len);
-    let mut phase = 0.0_f32;
-    let mut rng = 0xB412_CAFE_u32;
-    let f0 = 260.0 * pitch_mult.clamp(0.7, 1.4);
-    for i in 0..len {
-        let t = i as f32 / len as f32;
-        // Quick upward attack then rounded downward chesty fall.
-        let freq = if t < 0.18 {
-            f0 * (0.85 + 0.55 * (t / 0.18))
-        } else {
-            f0 * (1.40 - 0.72 * ((t - 0.18) / 0.82).powf(0.85))
+/// Second-order constant-0dB-peak bandpass resonator modeling animal vocal-tract formants.
+struct BiquadBp {
+    b0: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl BiquadBp {
+    fn new(freq_hz: f32, q: f32) -> Self {
+        let mut s = Self {
+            b0: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
         };
-        phase += freq / SAMPLE_RATE as f32;
-        let harmonic = (phase * std::f32::consts::TAU).sin() * 0.62
-            + (phase * std::f32::consts::TAU * 2.0).sin() * 0.26
-            + (phase * std::f32::consts::TAU * 3.0).sin() * 0.10;
-        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let breath = (((rng >> 9) as f32) / ((1u32 << 23) as f32) * 2.0 - 1.0) * 0.14;
-        let env = (t / 0.08).min(1.0) * (1.0 - t).powf(1.65);
-        let amp = (0.58 + 0.22 * loud.clamp(0.0, 1.0)) * env;
-        out.push(((harmonic + breath) * amp).clamp(-0.98, 0.98));
+        s.set_params(freq_hz, q);
+        s
+    }
+
+    fn set_params(&mut self, freq_hz: f32, q: f32) {
+        let f = freq_hz.clamp(40.0, SAMPLE_RATE as f32 * 0.44);
+        let w0 = 2.0 * PI * (f / SAMPLE_RATE as f32);
+        let alpha = w0.sin() / (2.0 * q.max(0.35));
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        self.b0 = alpha * inv_a0;
+        self.b2 = -alpha * inv_a0;
+        self.a1 = (-2.0 * w0.cos()) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// Deterministic white noise sample in `-1.0..=1.0`.
+#[inline]
+fn next_white(rng: &mut u32) -> f32 {
+    *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    ((*rng >> 9) as f32) / ((1u32 << 23) as f32) * 2.0 - 1.0
+}
+
+/// Soft low-pass breath noise helper for organic dog panting, sighing, and chesty barks.
+#[inline]
+fn next_breath_sample(rng: &mut u32, lp_state: &mut f32, alpha: f32) -> f32 {
+    let white = next_white(rng);
+    *lp_state += alpha * (white - *lp_state);
+    *lp_state
+}
+
+/// Renders one formant-filtered Shiba bark syllable ("wuh" / "woof") with glottal
+/// sawtooth excitation, subtle vocal-fry rasp, moving mouth formants (F1/F2/F3),
+/// and a crisp snout consonant burst.
+fn render_bark_syllable(out: &mut Vec<f32>, dur_s: f32, base_f0: f32, gain: f32, rng: &mut u32) {
+    let len = (SAMPLE_RATE as f32 * dur_s).max(16.0) as usize;
+    let mut phase = 0.0_f32;
+    let mut sub_phase = 0.0_f32;
+    let mut f1 = BiquadBp::new(340.0, 2.8);
+    let mut f2 = BiquadBp::new(720.0, 3.6);
+    let mut f3 = BiquadBp::new(2200.0, 4.5);
+    let mut breath_bp = BiquadBp::new(1250.0, 1.5);
+    let mut jitter_lp = 0.0_f32;
+
+    for i in 0..len {
+        let u = i as f32 / len as f32;
+
+        // Sharp snappy bark pitch arc: quick "w" rise -> punchy "arf/oo" peak -> steep chest drop.
+        let pitch_curve = if u < 0.22 {
+            0.78 + 0.72 * (u / 0.22).powf(0.65)
+        } else if u < 0.45 {
+            1.50 - 0.16 * ((u - 0.22) / 0.23)
+        } else {
+            1.34 - 0.72 * ((u - 0.45) / 0.55).powf(0.75)
+        };
+        // Vocal roughness / subtle hoarse jitter (key difference from a clean synth sine).
+        let jit = next_breath_sample(rng, &mut jitter_lp, 0.08) * 0.095;
+        let f0 = base_f0 * (pitch_curve + jit).max(0.45);
+        phase = (phase + f0 / SAMPLE_RATE as f32).fract();
+        sub_phase = (sub_phase + (f0 * 0.5) / SAMPLE_RATE as f32).fract();
+
+        // Asymmetric glottal pulse + mild sub-harmonic growl/rasp.
+        let saw = 2.0 * phase - 1.0;
+        let sub = 2.0 * sub_phase - 1.0;
+        let rasp = (0.35 + 0.55 * (1.0 - (u - 0.18).abs() * 2.4).clamp(0.0, 1.0)) * 0.34;
+        let noise = next_white(rng);
+        let glottal = (saw * 0.78 + sub * rasp + noise * 0.26).tanh();
+
+        // Move vowel formants smoothly across "w" -> "aw/oo" -> closed snout release.
+        let open = if u < 0.28 {
+            (u / 0.28).powf(0.7)
+        } else {
+            (1.0 - ((u - 0.28) / 0.72)).powf(0.85)
+        };
+        if i % 8 == 0 {
+            f1.set_params(330.0 + 360.0 * open, 2.7);
+            f2.set_params(680.0 + 720.0 * open, 3.6);
+            f3.set_params(2050.0 + 750.0 * open, 4.4);
+            breath_bp.set_params(1100.0 + 680.0 * u, 1.4);
+        }
+
+        let vocal =
+            f1.process(glottal) * 1.45 + f2.process(glottal) * 1.10 + f3.process(glottal) * 0.45;
+        let breath_env = ((1.0 - (u / 0.22)).clamp(0.0, 1.0) * 0.55)
+            + (((u - 0.58) / 0.42).clamp(0.0, 1.0) * 0.40);
+        let snout = breath_bp.process(noise) * breath_env * 0.42;
+
+        // Crisp plosive attack + tight cutoff so it feels barked, never dragged out.
+        let env = (u / 0.055).min(1.0) * (1.0 - u).powf(1.35);
+        let sample = ((vocal * 0.92 + snout) * env * gain * 1.55).tanh();
+        out.push((sample * 0.88).clamp(-0.96, 0.96));
+    }
+}
+
+/// Formant-synthesized Shiba Inu bark: bouncy double "wuh-woof!" when expressive/auditioned,
+/// or a quick crisp "woof!" when quiet.
+fn synthesize_bark(pitch_mult: f32, loud: f32) -> Vec<f32> {
+    let l = loud.clamp(0.0, 1.0);
+    let mut rng = 0xB412_CAFE_u32;
+    let f0 = 248.0 * pitch_mult.clamp(0.7, 1.4);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.42) as usize);
+
+    if l > 0.60 {
+        // Classic bright Shiba double bark: short "wuh" + crisp gap + fuller "woof!".
+        render_bark_syllable(&mut out, 0.115, f0 * 0.96, 0.72 + 0.18 * l, &mut rng);
+        out.resize(out.len() + (SAMPLE_RATE as f32 * 0.068) as usize, 0.0);
+        render_bark_syllable(&mut out, 0.145, f0 * 1.08, 0.86 + 0.14 * l, &mut rng);
+    } else {
+        render_bark_syllable(&mut out, 0.135 + 0.03 * l, f0, 0.78 + 0.20 * l, &mut rng);
+    }
+    out
+}
+
+/// Renders one upbeat resonant dog pant cycle (alternating brighter inhale & warmer exhale).
+fn render_pant_breath(
+    out: &mut Vec<f32>,
+    dur_s: f32,
+    center_hz: f32,
+    gain: f32,
+    rng: &mut u32,
+    add_chuff: bool,
+) {
+    let len = (SAMPLE_RATE as f32 * dur_s).max(16.0) as usize;
+    let mut bp1 = BiquadBp::new(center_hz, 1.9);
+    let mut bp2 = BiquadBp::new(center_hz * 1.95, 2.6);
+    let mut phase = 0.0_f32;
+    for i in 0..len {
+        let u = i as f32 / len as f32;
+        let env = (u / 0.18).min(1.0) * (1.0 - u).powf(1.35);
+        let n = next_white(rng);
+        let air = bp1.process(n) * 1.35 + bp2.process(n) * 0.65;
+        let mut s = air * 0.85;
+        if add_chuff {
+            let f = 195.0 * (1.12 - 0.26 * u);
+            phase = (phase + f / SAMPLE_RATE as f32).fract();
+            s += (2.0 * phase - 1.0) * 0.10 * (1.0 - u);
+        }
+        out.push((s * env * gain * 1.45).tanh().clamp(-0.92, 0.92));
+    }
+}
+
+/// Cheerful brisk Shiba panting burst ("huh-heh-huh-heh") for affection cues & audition.
+fn synthesize_dog_pant_burst(pitch_mult: f32) -> Vec<f32> {
+    let mut rng = 0xD06A_1234_u32;
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.72) as usize);
+    let p = pitch_mult.clamp(0.7, 1.35);
+    for idx in 0..4 {
+        let exhale = idx % 2 == 0;
+        let freq = if exhale { 920.0 * p } else { 1180.0 * p };
+        render_pant_breath(
+            &mut out,
+            if exhale { 0.115 } else { 0.095 },
+            freq,
+            if exhale { 0.72 } else { 0.56 },
+            &mut rng,
+            exhale,
+        );
+        out.resize(out.len() + (SAMPLE_RATE as f32 * 0.038) as usize, 0.0);
+    }
+    out
+}
+
+/// Seamless 1.0 s happy Shiba panting loop (4 alternating breaths/sec).
+fn synthesize_dog_pant_loop(pitch_mult: f32) -> Vec<f32> {
+    let mut rng = 0xD06B_5678_u32;
+    let mut out = Vec::with_capacity(SAMPLE_RATE as usize);
+    let p = pitch_mult.clamp(0.7, 1.35);
+    for idx in 0..4 {
+        let exhale = idx % 2 == 0;
+        let freq = if exhale { 900.0 * p } else { 1160.0 * p };
+        render_pant_breath(
+            &mut out,
+            0.16,
+            freq,
+            if exhale { 0.56 } else { 0.44 },
+            &mut rng,
+            exhale,
+        );
+        out.resize(out.len() + (SAMPLE_RATE as f32 * 0.09) as usize, 0.0);
+    }
+    out.resize(SAMPLE_RATE as usize, 0.0);
+    out
+}
+
+/// Warmer, slightly deeper dog paw thump compared to a nimble cat tap.
+fn synthesize_dog_paw(pitch_mult: f32) -> Vec<f32> {
+    let dur = 0.105_f32;
+    let total = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut phase = 0.0_f32;
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (1.0 - u).powf(2.0);
+        let freq = (210.0 - 115.0 * u) * pitch_mult;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        out.push((0.82 * phase.sin() + 0.18 * (2.0 * phase).sin()) * env * 0.42);
+    }
+    out
+}
+
+fn synthesize_dog_tap(pitch_mult: f32) -> Vec<f32> {
+    let dur = 0.078_f32;
+    let total = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut phase = 0.0_f32;
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (1.0 - u).powf(2.3);
+        let freq = (360.0 - 130.0 * u) * pitch_mult;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        out.push(phase.sin() * env * 0.34);
+    }
+    out
+}
+
+fn synthesize_dog_roll_burst(pitch_mult: f32) -> Vec<f32> {
+    let dur = 0.16_f32;
+    let total = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut phase = 0.0_f32;
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (u / 0.18).min(1.0) * (1.0 - u).powf(1.55);
+        let freq = (175.0 + 190.0 * (PI * u).sin()) * pitch_mult;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        out.push((0.78 * phase.sin() + 0.22 * (2.0 * phase).sin()) * env * 0.35);
+    }
+    out
+}
+
+fn synthesize_dog_roll_loop(pitch_mult: f32) -> Vec<f32> {
+    let total = (SAMPLE_RATE / 2) as usize;
+    let mut out = Vec::with_capacity(total);
+    let base_hz = (118.0 * pitch_mult).round().max(85.0);
+    for i in 0..total {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let pulse = 0.50 + 0.50 * (2.0 * PI * 4.0 * t).sin();
+        let body =
+            0.70 * (2.0 * PI * base_hz * t).sin() + 0.30 * (2.0 * PI * (base_hz * 1.5) * t).sin();
+        out.push(body * pulse * 0.28);
+    }
+    out
+}
+
+/// Startled Shiba "yip-arf!" using formant-filtered glottal pulse.
+fn synthesize_dog_alert(pitch_mult: f32) -> Vec<f32> {
+    let mut rng = 0xA1E7_D065_u32;
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.26) as usize);
+    let f0 = 330.0 * pitch_mult.clamp(0.7, 1.4);
+    render_bark_syllable(&mut out, 0.095, f0 * 1.15, 0.78, &mut rng);
+    out.resize(out.len() + (SAMPLE_RATE as f32 * 0.04) as usize, 0.0);
+    render_bark_syllable(&mut out, 0.115, f0 * 0.92, 0.72, &mut rng);
+    out
+}
+
+/// Friendly soft Shiba wake-up whine through gentle narrow formants.
+fn synthesize_dog_wake(pitch_mult: f32) -> Vec<f32> {
+    let dur = 0.28_f32;
+    let total = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut phase = 0.0_f32;
+    let mut f1 = BiquadBp::new(520.0, 4.0);
+    let mut f2 = BiquadBp::new(1380.0, 5.0);
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (u / 0.14).min(1.0) * (1.0 - u).powf(1.3);
+        let freq = (420.0 + 190.0 * (PI * u * 0.95).sin() - 120.0 * u * u) * pitch_mult;
+        phase = (phase + freq / SAMPLE_RATE as f32).fract();
+        let saw = 2.0 * phase - 1.0;
+        if i % 8 == 0 {
+            f1.set_params(480.0 + 220.0 * (PI * u).sin(), 3.8);
+            f2.set_params(1250.0 + 360.0 * (PI * u).sin(), 4.8);
+        }
+        let s = (f1.process(saw) * 1.1 + f2.process(saw) * 0.7) * env * 0.75;
+        out.push(s.tanh().clamp(-0.92, 0.92));
+    }
+    out
+}
+
+fn synthesize_dog_rub(pitch_mult: f32) -> Vec<f32> {
+    let dur = 0.13_f32;
+    let total = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut phase = 0.0_f32;
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (u / 0.18).min(1.0) * (1.0 - u).powf(1.8);
+        let freq = (195.0 + 115.0 * u) * pitch_mult;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        out.push(phase.sin() * env * 0.32);
+    }
+    out
+}
+
+fn synthesize_dog_drop(pitch_mult: f32) -> Vec<f32> {
+    let dur = 0.14_f32;
+    let total = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut phase = 0.0_f32;
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (1.0 - u).powf(2.0);
+        let freq = (195.0 - 110.0 * u) * pitch_mult;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        out.push(phase.sin() * env * 0.38);
+    }
+    out
+}
+
+/// Deep sleepy dog nasal exhale sigh (no cat purr flutter).
+fn synthesize_dog_sleep_sigh(pitch_mult: f32) -> Vec<f32> {
+    let dur = 0.34_f32;
+    let total = (SAMPLE_RATE as f32 * dur) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut rng = 0x51EE_D065_u32;
+    let mut lp = 0.0_f32;
+    let mut phase = 0.0_f32;
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (u / 0.25).min(1.0) * (1.0 - u).powf(1.5);
+        let freq = (145.0 - 58.0 * u) * pitch_mult;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        let breath = next_breath_sample(&mut rng, &mut lp, 0.08) * 0.72;
+        out.push(((phase.sin() * 0.28 + breath) * env * 0.32).clamp(-0.9, 0.9));
+    }
+    out
+}
+
+/// Seamless 2.0 s gentle dog sleep breathing loop (deep slow inhale/exhale, zero cat purr flutter).
+fn synthesize_dog_sleep_loop(pitch_mult: f32) -> Vec<f32> {
+    let total = (SAMPLE_RATE * 2) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut rng = 0x51EE_B444_u32;
+    let mut lp = 0.0_f32;
+    let base_hz = (58.0 * pitch_mult).round().max(42.0);
+    for i in 0..total {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let inhale = (0.5 - 0.5 * (2.0 * PI * 0.5 * t).cos()).powf(1.6);
+        let breath = next_breath_sample(&mut rng, &mut lp, 0.07) * 0.65;
+        let hum = (2.0 * PI * base_hz * t).sin() * 0.24;
+        out.push(((hum + breath) * inhale * 0.30).clamp(-0.9, 0.9));
     }
     out
 }
@@ -1014,6 +1434,7 @@ mod tests {
             sleep: bool,
             _volume: f32,
             _pitch_mult: f32,
+            _species: VoiceSpecies,
         ) {
             self.loop_active = purr || roll || sleep;
         }
@@ -1160,6 +1581,53 @@ mod tests {
 
     #[test]
     fn procedural_sound_synthesizer_produces_bounded_nonzero_pcm() {
+        for species in [VoiceSpecies::Cat, VoiceSpecies::Dog] {
+            for cue in [
+                SoundCue::Meow,
+                SoundCue::Purr,
+                SoundCue::Paw,
+                SoundCue::Tap,
+                SoundCue::Roll,
+                SoundCue::Alert,
+                SoundCue::Wake,
+                SoundCue::Rub,
+                SoundCue::Drop,
+                SoundCue::Sleep,
+            ] {
+                let pcm = synthesize_cue_for_species(cue, 1.0, species);
+                assert!(pcm.len() > 1000, "{species:?} cue {cue:?} too short");
+                let peak = pcm.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+                assert!(
+                    peak > 0.05 && peak <= 1.0,
+                    "{species:?} cue {cue:?} peak={peak}"
+                );
+            }
+        }
+        assert_eq!(
+            synthesize_cue(SoundCue::Meow),
+            synthesize_cue_for_species(SoundCue::Meow, 1.0, VoiceSpecies::Cat)
+        );
+    }
+
+    #[test]
+    fn dog_voices_are_distinct_from_cat_voices_across_cues_and_loops() {
+        assert_eq!(
+            voice_species_for_pack_id(BUILTIN_BLACK_CAT_ID),
+            VoiceSpecies::Cat
+        );
+        assert_eq!(
+            voice_species_for_pack_id(BUILTIN_ORANGE_CAT_ID),
+            VoiceSpecies::Cat
+        );
+        assert_eq!(
+            voice_species_for_pack_id(BUILTIN_SHIBA_YELLOW_ID),
+            VoiceSpecies::Dog
+        );
+        assert_eq!(
+            voice_species_for_pack_id(BUILTIN_SHIBA_BLACK_ID),
+            VoiceSpecies::Dog
+        );
+
         for cue in [
             SoundCue::Meow,
             SoundCue::Purr,
@@ -1172,11 +1640,18 @@ mod tests {
             SoundCue::Drop,
             SoundCue::Sleep,
         ] {
-            let pcm = synthesize_cue(cue);
-            assert!(pcm.len() > 1000, "cue {cue:?} too short");
-            let peak = pcm.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
-            assert!(peak > 0.05 && peak <= 1.0, "cue {cue:?} peak={peak}");
+            let cat = synthesize_cue_for_species(cue, 1.0, VoiceSpecies::Cat);
+            let dog = synthesize_cue_for_species(cue, 1.0, VoiceSpecies::Dog);
+            assert_ne!(
+                cat, dog,
+                "expected distinct dog vs cat waveform for {cue:?}"
+            );
         }
+
+        assert_ne!(synthesize_purr_loop(1.0), synthesize_dog_pant_loop(1.0));
+        assert_ne!(synthesize_roll_loop(1.0), synthesize_dog_roll_loop(1.0));
+        assert_ne!(synthesize_sleep_loop(1.0), synthesize_dog_sleep_loop(1.0));
+        assert_ne!(synthesize_bark(1.0, 0.3), synthesize_bark(1.0, 0.9));
     }
 
     #[test]

@@ -12,7 +12,8 @@ use crate::widgets::{
 };
 use crate::SoundAuditionCallback;
 use egui::{
-    Color32, ColorImage, CornerRadius, Margin, RichText, TextureHandle, TextureOptions, Ui, Vec2,
+    Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions, Ui,
+    Vec2,
 };
 use petxcursor_core::blacklist::{COMMON_CREATIVE_APPS, COMMON_GAME_APPS};
 use petxcursor_core::config::{
@@ -26,10 +27,11 @@ use petxcursor_pack::{
     BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID,
     BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
-use petxcursor_platform::{Autostart, PlatformAutostart};
-use petxcursor_render::ProceduralCoat;
+use petxcursor_platform::{apply_app_icon_png, Autostart, PlatformAutostart};
+use petxcursor_render::{pixmap_to_straight_rgba, render_pack_app_icon_pixmap, ProceduralCoat};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::{info, warn};
 
 /// Compatibility alias kept for callers expecting the previous theme helper name.
@@ -58,6 +60,8 @@ pub struct SettingsApp {
     packs: Vec<PackSummary>,
     active_pack: LoadedPetPack,
     icon_textures: HashMap<String, TextureHandle>,
+    app_icon_textures: HashMap<String, TextureHandle>,
+    last_applied_app_icon_pack_id: Option<String>,
     active_view: StudioView,
     preview: PetPreviewState,
     ipc: SettingsIpcBridge,
@@ -112,6 +116,8 @@ impl SettingsApp {
             packs,
             active_pack,
             icon_textures: HashMap::new(),
+            app_icon_textures: HashMap::new(),
+            last_applied_app_icon_pack_id: None,
             active_view: StudioView::Stage,
             preview: PetPreviewState::new(),
             ipc,
@@ -175,6 +181,7 @@ impl SettingsApp {
     fn refresh_pack_list(&mut self) {
         self.packs = list_all_pack_summaries(self.packs_dir.as_deref());
         self.icon_textures.clear();
+        self.app_icon_textures.clear();
     }
 
     fn select_pack(&mut self, pack_id: &str) {
@@ -359,6 +366,58 @@ impl SettingsApp {
         Some(id)
     }
 
+    fn ensure_app_icon_texture(
+        &mut self,
+        ctx: &egui::Context,
+        pack_id: &str,
+        source_path: Option<&Path>,
+    ) -> Option<egui::TextureId> {
+        if let Some(tex) = self.app_icon_textures.get(pack_id) {
+            return Some(tex.id());
+        }
+
+        let pack = load_pack_for_app_icon(pack_id, source_path, self.packs_dir.as_deref())?;
+        let pm = render_pack_app_icon_pixmap(&pack, 128)?;
+        let color_img = ColorImage::from_rgba_premultiplied(
+            [pm.width() as usize, pm.height() as usize],
+            pm.data(),
+        );
+        let handle = ctx.load_texture(
+            format!("app_icon_badge_{pack_id}"),
+            color_img,
+            TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.app_icon_textures.insert(pack_id.to_string(), handle);
+        Some(id)
+    }
+
+    fn sync_window_app_icon_if_changed(&mut self, ctx: &egui::Context) {
+        let desired = self.config.effective_app_icon_pack_id().to_string();
+        if self.last_applied_app_icon_pack_id.as_deref() == Some(desired.as_str()) {
+            return;
+        }
+        self.last_applied_app_icon_pack_id = Some(desired.clone());
+
+        if let Some(pack) = load_pack_for_app_icon(&desired, None, self.packs_dir.as_deref()) {
+            if let Some(pm) = render_pack_app_icon_pixmap(&pack, 256) {
+                let icon_data = egui::IconData {
+                    rgba: pixmap_to_straight_rgba(&pm),
+                    width: pm.width(),
+                    height: pm.height(),
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon_data))));
+                if cfg!(target_os = "macos") {
+                    if let Ok(png) = pm.encode_png() {
+                        if let Err(err) = apply_app_icon_png(&png) {
+                            warn!(pack_id = %desired, error = %err, "failed to apply macOS settings app icon");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn render_header(&mut self, ui: &mut Ui) {
         let lang = self.lang();
         let mut clicked_pack: Option<String> = None;
@@ -399,14 +458,24 @@ impl SettingsApp {
         let nav_min_seg_w = 58.0_f32;
         let nav_w = segmented_control_width(ui, &nav_options, nav_seg_pad_x, nav_min_seg_w);
 
-        // Left zone: Minimalist black cat emblem + wordmark (+ restrained status pill when paused).
+        // Left zone: Live selected app entry logo emblem + wordmark (+ restrained status pill when paused).
         let cy = header_rect.center().y;
-        let logo_size = 30.0_f32;
+        let logo_size = 32.0_f32;
         let logo_rect = egui::Rect::from_center_size(
             egui::pos2(header_rect.min.x + logo_size * 0.5, cy),
             Vec2::splat(logo_size),
         );
-        draw_cat_logo_mark(ui.painter(), logo_rect);
+        let icon_pack_id = self.config.effective_app_icon_pack_id().to_string();
+        if let Some(tex_id) = self.ensure_app_icon_texture(ui.ctx(), &icon_pack_id, None) {
+            ui.painter().image(
+                tex_id,
+                logo_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            draw_cat_logo_mark(ui.painter(), logo_rect);
+        }
 
         let wordmark_x = logo_rect.max.x + 6.0;
         let wordmark_font = fonts::semibold_font(19.0);
@@ -998,13 +1067,26 @@ impl SettingsApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        for (action, zh, en) in [
+                                        let is_dog = matches!(
+                                            self.config.active_pack_id.as_str(),
+                                            BUILTIN_SHIBA_YELLOW_ID | BUILTIN_SHIBA_BLACK_ID
+                                        );
+                                        let cues = [
                                             (PetAction::Fall, "摔倒", "Fall"),
                                             (PetAction::Roll, "翻滚", "Roll"),
-                                            (PetAction::Meow, "喵叫", "Meow"),
-                                            (PetAction::Purr, "呼噜", "Purr"),
+                                            if is_dog {
+                                                (PetAction::Meow, "汪叫", "Bark")
+                                            } else {
+                                                (PetAction::Meow, "喵叫", "Meow")
+                                            },
+                                            if is_dog {
+                                                (PetAction::Purr, "喘气", "Pant")
+                                            } else {
+                                                (PetAction::Purr, "呼噜", "Purr")
+                                            },
                                             (PetAction::PawLeft, "拍爪", "Pat"),
-                                        ] {
+                                        ];
+                                        for (action, zh, en) in cues {
                                             if compact_pill_button(ui, lang.t(zh, en), false)
                                                 .clicked()
                                             {
@@ -1129,6 +1211,108 @@ impl SettingsApp {
                                     self.config.blacklist_apps.remove(idx);
                                     changed_immediate = true;
                                 }
+                            }
+                        },
+                    );
+
+                    // 5.5. App Logo Icon picker (built-in & custom packs)
+                    hairline_section(
+                        ui,
+                        false,
+                        lang.t("应用图标", "App icon"),
+                        Some(lang.t(
+                            "选择任意宠物作为应用 Logo（Dock / 窗口 / 托盘）",
+                            "Pick any pet as the app logo (Dock / window / tray)",
+                        )),
+                        |ui| {
+                            let follow_active = self.config.app_icon_pack_id.is_none();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                if pill_button(
+                                    ui,
+                                    lang.t("跟随当前宠物", "Follow active pet"),
+                                    follow_active,
+                                )
+                                .clicked()
+                                    && !follow_active
+                                {
+                                    self.config.app_icon_pack_id = None;
+                                    changed_immediate = true;
+                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            let summaries = self.packs.clone();
+                            let selected_icon_id =
+                                self.config.effective_app_icon_pack_id().to_string();
+                            let mut picked_icon: Option<String> = None;
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                                for summary in &summaries {
+                                    let id = &summary.meta.id;
+                                    let tex = self.ensure_app_icon_texture(
+                                        ui.ctx(),
+                                        id,
+                                        summary.source_path.as_deref(),
+                                    );
+                                    let is_selected = selected_icon_id == *id;
+                                    let name = pack_display_name(summary, lang);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::splat(60.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let resp = resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(&name);
+
+                                    if ui.is_rect_visible(rect) {
+                                        if let Some(tex_id) = tex {
+                                            let img_rect = rect.shrink(3.5);
+                                            ui.painter().image(
+                                                tex_id,
+                                                img_rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            ui.painter().rect_filled(
+                                                rect.shrink(4.0),
+                                                CornerRadius::same(13),
+                                                palette::PAPER,
+                                            );
+                                        }
+
+                                        if is_selected {
+                                            ui.painter().rect_stroke(
+                                                rect.shrink(1.25),
+                                                CornerRadius::same(15),
+                                                Stroke::new(2.5, palette::AMBER),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_stroke(
+                                                rect.shrink(1.25),
+                                                CornerRadius::same(15),
+                                                Stroke::new(1.8, palette::DOT_INACTIVE),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+
+                                    if resp.clicked() {
+                                        picked_icon = Some(id.clone());
+                                    }
+                                }
+                            });
+
+                            if let Some(id) = picked_icon {
+                                self.config.app_icon_pack_id = Some(id);
+                                changed_immediate = true;
                             }
                         },
                     );
@@ -1478,6 +1662,8 @@ impl SettingsApp {
                     // Borderless warm studio pack grid (2 columns, uniform 14px gap).
                     let summaries = self.packs.clone();
                     let active_id = self.config.active_pack_id.clone();
+                    let effective_icon_id = self.config.effective_app_icon_pack_id().to_string();
+                    let mut clicked_set_icon: Option<String> = None;
                     let gap = 14.0_f32;
                     let tile_w = ((max_w - gap) * 0.5).max(260.0);
                     let tile_h = 94.0_f32;
@@ -1489,6 +1675,7 @@ impl SettingsApp {
                             ui.spacing_mut().item_spacing.x = gap;
                             for summary in row_pair {
                                 let is_active = summary.meta.id == active_id;
+                                let is_app_icon = summary.meta.id == effective_icon_id;
                                 let tex = self.ensure_pack_avatar(
                                     ui.ctx(),
                                     &summary.meta.id,
@@ -1531,7 +1718,8 @@ impl SettingsApp {
 
                                 // Optically centered, safely truncated name & metadata.
                                 let text_x = rect.min.x + 94.0;
-                                let right_reserve = if is_active { 40.0 } else { 20.0 };
+                                let badge_w = if lang.is_zh() { 68.0 } else { 66.0 };
+                                let right_reserve = 26.0 + badge_w;
                                 let text_max_w = (rect.max.x - right_reserve - text_x).max(60.0);
 
                                 let name = pack_display_name(summary, lang);
@@ -1585,16 +1773,58 @@ impl SettingsApp {
                                     text_max_w,
                                 );
 
-                                if is_active {
-                                    let dot_c = egui::pos2(rect.max.x - 22.0, rect.center().y);
-                                    ui.painter().circle_filled(dot_c, 5.0, palette::AMBER);
-                                }
+                                let badge_label = if is_app_icon {
+                                    lang.t("当前图标", "Logo")
+                                } else {
+                                    lang.t("设为图标", "Set logo")
+                                };
+                                let badge_rect = egui::Rect::from_center_size(
+                                    egui::pos2(rect.max.x - 16.0 - badge_w * 0.5, rect.center().y),
+                                    Vec2::new(badge_w, 26.0),
+                                );
+                                let badge_resp = ui
+                                    .interact(
+                                        badge_rect,
+                                        ui.scope_id().with(("pack_logo_btn", &summary.meta.id)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let badge_bg = if is_app_icon {
+                                    palette::AMBER
+                                } else if badge_resp.hovered() {
+                                    palette::WARM_HOVER
+                                } else {
+                                    Color32::from_rgb(0xE6, 0xE6, 0xE1)
+                                };
+                                ui.painter().rect_filled(
+                                    badge_rect,
+                                    CornerRadius::same(13),
+                                    badge_bg,
+                                );
+                                ui.painter().text(
+                                    badge_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    badge_label,
+                                    egui::FontId::proportional(11.5),
+                                    if is_app_icon || badge_resp.hovered() {
+                                        palette::INK
+                                    } else {
+                                        palette::INK_MUTED
+                                    },
+                                );
 
-                                if resp.clicked() && !is_active {
+                                if badge_resp.clicked() {
+                                    clicked_set_icon = Some(summary.meta.id.clone());
+                                } else if resp.clicked() && !is_active {
                                     clicked_pack = Some(summary.meta.id.clone());
                                 }
                             }
                         });
+                    }
+
+                    if let Some(pack_id) = clicked_set_icon {
+                        self.config.app_icon_pack_id = Some(pack_id);
+                        self.on_config_changed(true);
                     }
 
                     ui.add_space(20.0);
@@ -1610,6 +1840,7 @@ impl SettingsApp {
 impl eframe::App for SettingsApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_incoming_ipc(ctx);
+        self.sync_window_app_icon_if_changed(ctx);
 
         let current_lang = self.lang();
         if self.last_title_lang != Some(current_lang) {
@@ -1711,10 +1942,20 @@ fn indented_label_offset(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     });
 }
 
+fn centered_row(ui: &mut Ui, height: f32, body: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_height(height);
+            body(ui);
+        },
+    );
+}
+
 fn toggle_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.set_min_height(layout::ROW_H);
+    centered_row(ui, layout::ROW_H, |ui| {
         ui.label(RichText::new(label).size(14.0).color(palette::INK));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if studio_toggle(ui, value).changed() {
@@ -1732,8 +1973,7 @@ fn segmented_row<T: Copy + PartialEq>(
     options: &[(T, &str)],
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.set_min_height(layout::CONTROL_H);
+    centered_row(ui, layout::CONTROL_H, |ui| {
         ui.label(RichText::new(label).size(14.0).color(palette::INK));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if segmented_control(ui, current, options, layout::CONTROL_H) {
@@ -1877,6 +2117,45 @@ fn pack_display_name(summary: &PackSummary, lang: Lang) -> String {
         }
     }
     summary.meta.name.clone()
+}
+
+fn load_pack_for_app_icon(
+    pack_id: &str,
+    source_path: Option<&Path>,
+    packs_dir: Option<&Path>,
+) -> Option<LoadedPetPack> {
+    if let Some(pack) = builtin_pack_light(pack_id) {
+        return Some(pack);
+    }
+    if let Some(path) = source_path {
+        if let Ok(pack) = load_pack(path) {
+            return Some(pack);
+        }
+    }
+    let dir = packs_dir?;
+    for candidate in [
+        dir.join(pack_id),
+        dir.join(format!("{pack_id}.petpack")),
+        dir.join(format!("{pack_id}.zip")),
+    ] {
+        if candidate.exists() {
+            if let Ok(pack) = load_pack(&candidate) {
+                return Some(pack);
+            }
+        }
+    }
+    None
+}
+
+/// Renders an `egui::IconData` window/taskbar icon for the specified pet pack ID.
+pub fn build_window_icon_data(pack_id: &str, packs_dir: Option<&Path>) -> Option<egui::IconData> {
+    let pack = load_pack_for_app_icon(pack_id, None, packs_dir)?;
+    let pm = render_pack_app_icon_pixmap(&pack, 256)?;
+    Some(egui::IconData {
+        rgba: pixmap_to_straight_rgba(&pm),
+        width: pm.width(),
+        height: pm.height(),
+    })
 }
 
 fn load_pack_for_preview(pack_id: &str, packs_dir: Option<&Path>) -> LoadedPetPack {

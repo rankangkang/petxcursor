@@ -46,12 +46,20 @@ pub fn run_settings_window(opts: SettingsLaunchOptions) -> Result<(), String> {
 
     let initial_lang = i18n::Lang::resolve(initial_config.language);
     let initial_title = initial_lang.t("petxcursor — 宠物工作室", "petxcursor — Studio");
+    let initial_icon_pack_id = initial_config.effective_app_icon_pack_id().to_string();
+    let initial_icon_data =
+        app::build_window_icon_data(&initial_icon_pack_id, packs_dir.as_deref());
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(initial_title)
+        .with_inner_size([1080.0, 700.0])
+        .with_min_inner_size([880.0, 580.0]);
+    if let Some(icon_data) = initial_icon_data {
+        viewport = viewport.with_icon(Arc::new(icon_data));
+    }
 
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(initial_title)
-            .with_inner_size([1080.0, 700.0])
-            .with_min_inner_size([880.0, 580.0]),
+        viewport,
         ..Default::default()
     };
 

@@ -238,6 +238,22 @@ pub fn detect_system_language_is_zh() -> bool {
     }
 }
 
+/// Applies a PNG image as the native OS application icon when supported by the host platform.
+/// - On macOS: updates `NSApplication.applicationIconImage` (Dock / Cmd+Tab) and, when launched
+///   from a `.app` bundle, sets the bundle's Finder/Launchpad icon via `NSWorkspace.setIcon`.
+/// - On Windows/other: returns `Ok(())`; window/taskbar and tray icons are updated directly.
+pub fn apply_app_icon_png(png_bytes: &[u8]) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_macos_app_icon_png(png_bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = png_bytes;
+        Ok(())
+    }
+}
+
 pub use petxcursor_core::blacklist::ForegroundApp;
 pub use stub::{
     StubAutostart, StubCursorController, StubForegroundMonitor, StubInputSampler, StubOverlay,
