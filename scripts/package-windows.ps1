@@ -108,7 +108,7 @@ Write-Host "==> Creating portable archive $ZipPath..."
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath -Force
 
 $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-"$Hash  $PackageName.zip" | Set-Content -Path $ShaPath -Encoding ASCII
+[System.IO.File]::WriteAllText($ShaPath, "$Hash  $PackageName.zip`n", [System.Text.Encoding]::ASCII)
 
 Write-Host "==> Windows packaging complete:"
 Write-Host "    Folder:   $StageDir"
