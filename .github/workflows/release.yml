@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    name: Verify tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      prerelease: ${{ steps.verify.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify release tag
+        id: verify
+        run: |
+          version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          if [[ "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} must match workspace version v${version} in Cargo.toml" >&2
+            exit 1
+          fi
+          version_without_build="${version%%+*}"
+          if [[ "${version_without_build}" == *-* ]]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+          echo "Releasing petxcursor v${version} (prerelease=${prerelease})"
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check runner architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+
+      - name: Clippy (macOS workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Package macOS .app & .zip
+        run: bash scripts/package-macos.sh
+
+      - name: Verify packaged macOS bundle
+        run: |
+          test -d dist/macos/petxcursor.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' dist/macos/petxcursor.app/Contents/Info.plist)" = "true"
+          test -f dist/macos/petxcursor.app/Contents/Resources/petxcursor.icns
+          codesign --verify --deep --strict dist/macos/petxcursor.app
+          dist/macos/petxcursor.app/Contents/MacOS/petxcursor --smoke-check "./smoke-macos-${{ matrix.arch }}"
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: petxcursor-macos-${{ matrix.arch }}
+          path: |
+            dist/macos/*.zip
+            dist/macos/*.zip.sha256
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    needs: verify-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (Windows workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Package Windows portable .zip
+        shell: pwsh
+        run: pwsh -File scripts/package-windows.ps1
+
+      - name: Verify packaged Windows portable bundle
+        shell: pwsh
+        run: |
+          $dir = Get-ChildItem -Directory dist/windows/petxcursor-*-windows-x64 | Select-Object -First 1
+          if (-not $dir) { throw "Missing portable folder" }
+          $exe = Join-Path $dir.FullName "petxcursor.exe"
+          $manifest = Join-Path $dir.FullName "petxcursor.exe.manifest"
+          $ico = Join-Path $dir.FullName "petxcursor.ico"
+          if (-not (Test-Path $exe)) { throw "Missing petxcursor.exe" }
+          if (-not (Test-Path $manifest)) { throw "Missing PerMonitorV2 manifest" }
+          if (-not (Test-Path $ico)) { throw "Missing petxcursor.ico" }
+          Select-String -Path $manifest -Pattern "PerMonitorV2" -Quiet | ForEach-Object { if (-not $_) { throw "Manifest missing PerMonitorV2" } }
+          & $exe --smoke-check ./smoke-win-bundle
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: petxcursor-windows-x64
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.zip.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify-version, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: petxcursor-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: |
+          cd release
+          ls -lh
+          test "$(find . -maxdepth 1 -name '*.zip' | wc -l)" -eq 3
+          test "$(find . -maxdepth 1 -name '*.zip.sha256' | wc -l)" -eq 3
+          sha256sum -c *.zip.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.verify-version.outputs.prerelease }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          prerelease_args=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            prerelease_args=(--prerelease --latest=false)
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber --repo "$GITHUB_REPOSITORY"
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              gh release edit "$tag" --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release create "$tag" release/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --generate-notes \
+              --title "petxcursor ${tag}" \
+              "${prerelease_args[@]}"
+          fi

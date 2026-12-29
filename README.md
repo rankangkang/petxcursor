@@ -115,3 +115,16 @@ pwsh -File scripts/package-windows.ps1
 #   dist\windows\petxcursor-<version>-windows-x64.zip
 #   dist\windows\petxcursor-<version>-windows-x64.zip.sha256
 ```
+
+### Releasing
+
+Push a tag matching the workspace version in `Cargo.toml`:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+For an alpha, beta, or release candidate, update `Cargo.toml` to the same SemVer version before tagging, for example `0.2.0-beta.1` and `v0.2.0-beta.1`. Tags with a prerelease suffix are published as GitHub prereleases and do not replace the latest stable release.
+
+The `Release` workflow runs tests and Clippy, builds macOS Apple Silicon / Intel and Windows x64 archives, verifies their SHA-256 checksums, and publishes them to a GitHub Release.

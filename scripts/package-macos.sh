@@ -7,6 +7,12 @@ cd "${REPO_ROOT}"
 
 VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
 VERSION="${VERSION:-0.1.0}"
+# Apple bundle versions are numeric; archive and binary names keep the SemVer suffix.
+VERSION_CORE="${VERSION%%[-+]*}"
+if [[ ! "${VERSION_CORE}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "error: Cargo.toml version '${VERSION}' must start with MAJOR.MINOR.PATCH" >&2
+  exit 1
+fi
 ARCH="$(uname -m)"
 
 OUT_DIR="${REPO_ROOT}/dist/macos"
@@ -80,9 +86,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>${VERSION}</string>
+  <string>${VERSION_CORE}</string>
   <key>CFBundleVersion</key>
-  <string>${VERSION}</string>
+  <string>${VERSION_CORE}</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key>
