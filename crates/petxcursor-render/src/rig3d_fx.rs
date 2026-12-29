@@ -9,15 +9,13 @@ use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::rig3d::{rgba, rgba_alpha, CoatPalette, AMBER_RGBA, INK_RGBA, PART_SKULL, STICKER_RGBA};
-use crate::skeleton3d::{
-    project_22, SkeletonDebug, SolvedSkeleton, Vec3, HEAD_SCALE, SKULL_RADII, TWO_PI,
+use crate::rig3d::{
+    rgba, rgba_alpha, CoatPalette, AMBER_RGBA, INK_RGBA, PART_MUZZLE, PART_SKULL, STICKER_RGBA,
 };
+use crate::skeleton3d::{project_22, SkeletonDebug, SolvedSkeleton, Vec3, TWO_PI};
 
 const EYE_AZ: f64 = 0.485;
 const EYE_EL: f64 = 0.12;
-const EYE_R: f64 = 5.6;
-const EYE_W: f64 = 1.5;
 const SPIN_EL: f64 = 0.99;
 const SPIN_R: f64 = 7.4;
 const SPOKE_L: f64 = 5.4;
@@ -48,7 +46,8 @@ fn make_skull_decal<'a, D>(
 where
     D: Fn(f64, f64, u32) -> f64,
 {
-    let k = SKULL_RADII;
+    let k = skel.species.skull_radii();
+    let head_scale = skel.species.head_scale();
     let dx = az.sin() * el.cos();
     let dy = el.sin();
     let dz = az.cos() * el.cos();
@@ -60,6 +59,7 @@ where
         .norm_or(Vec3::new(0.0, 0.0, 1.0));
     let tan_x = Vec3::new(n.z, 0.0, -n.x).norm_or(Vec3::new(1.0, 0.0, 0.0));
     let tan_y = n.cross(tan_x);
+    let excl = (1u32 << PART_SKULL) | (1u32 << PART_MUZZLE);
 
     move |bx: f64, by: f64| {
         let mut lx = gx + tan_x.x * bx + tan_y.x * by;
@@ -78,7 +78,7 @@ where
         let wy = ha.x.y * nx + ha.y.y * ny + ha.z.y * nz;
         let wz = ha.x.z * nx + ha.y.z * ny + ha.z.z * nz;
         let world = skel.head_pt(lx, ly, lz);
-        let facing = (wy * SIN_ELEV + wz * COS_ELEV) / nlen / HEAD_SCALE;
+        let facing = (wy * SIN_ELEV + wz * COS_ELEV) / nlen / head_scale;
         let u = world.x;
         let v = world.z * SIN_ELEV - world.y * COS_ELEV;
         let depth = world.z * COS_ELEV + world.y * SIN_ELEV;
@@ -86,7 +86,7 @@ where
             u,
             v,
             f: facing,
-            ok: facing > 0.06 && depth_at(u, v, 1 << PART_SKULL) < depth + bias,
+            ok: facing > 0.06 && depth_at(u, v, excl) < depth + bias,
         }
     }
 }
@@ -181,13 +181,16 @@ pub fn draw_face_decals<D>(
     let happy = clamp_f64(eyes.happy, 0.0, 1.0);
     let dizzy = clamp_f64(eyes.dizzy, 0.0, 1.0);
 
+    let eye_r = palette.eye_r;
+    let eye_w = palette.eye_w;
+
     // Eyes (left + right)
     for side in [1.0, -1.0] {
         let proj = make_skull_decal(
             skel,
             side * EYE_AZ + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.09,
             EYE_EL + clamp_f64(eyes.look_y, -1.0, 1.0) * 0.09,
-            0.3,
+            if skel.species.is_dog() { 4.2 } else { 0.3 },
             &depth_at,
         );
         let alpha = smoothstep_f64(0.08, 0.26, proj(0.0, 0.0).f) as f32;
@@ -204,7 +207,7 @@ pub fn draw_face_decals<D>(
         if dizzy > 0.5 {
             let segs = if hi_detail { 44 } else { 30 };
             let phase = eyes.phase * side;
-            let r_max = EYE_R + 0.5;
+            let r_max = eye_r + 0.5;
             let mut pts = Vec::with_capacity(segs + 1);
             for i in 0..=segs {
                 let u = i as f64 / segs as f64;
@@ -216,7 +219,7 @@ pub fn draw_face_decals<D>(
                 pixmap,
                 &pts,
                 false,
-                EYE_W * 0.92,
+                eye_w * 0.92,
                 min_w,
                 stroke_col,
                 alpha,
@@ -225,7 +228,7 @@ pub fn draw_face_decals<D>(
             continue;
         }
 
-        let r = EYE_R * mix_f64(1.0, 0.75, dizzy * 2.0);
+        let r = eye_r * mix_f64(1.0, 0.75, dizzy * 2.0);
         let segs = if hi_detail { 40 } else { 26 };
         let p = open.min(1.0);
         let mut top = if p > 0.12 {
@@ -290,7 +293,7 @@ pub fn draw_face_decals<D>(
             pixmap,
             &pts,
             true,
-            EYE_W * mix_f64(1.0, 1.12, happy),
+            eye_w * mix_f64(1.0, 1.12, happy),
             min_w,
             stroke_col,
             alpha,
@@ -298,29 +301,132 @@ pub fn draw_face_decals<D>(
         );
     }
 
+    // Cute 3D nose decal (dark button nose on muzzle tip for Shibas, petite pink nose for Tuxedo/Calico)
+    if let Some(nose_col) = palette.nose {
+        if skel.species.is_dog() {
+            let hz_n = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
+            let hx_n = skel.head_axes.x.norm_or(Vec3::new(1.0, 0.0, 0.0));
+            let hy_n = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
+            let nose_w = skel
+                .muzzle_tip
+                .add_scaled(hz_n, skel.muzzle_r1 * 0.88)
+                .add_scaled(hy_n, 0.85);
+            let facing = hz_n.y * SIN_ELEV + hz_n.z * COS_ELEV;
+            let np = project_22(nose_w);
+            let excl = (1u32 << PART_SKULL) | (1u32 << PART_MUZZLE);
+            let alpha = smoothstep_f64(-0.10, 0.22, facing) as f32;
+            if alpha > 0.02 && depth_at(np.x, np.y, excl) < np.depth + 8.5 {
+                let mut pb = PathBuilder::new();
+                let segs = 20;
+                for i in 0..segs {
+                    let ang = i as f64 / segs as f64 * TWO_PI;
+                    let ca = ang.cos();
+                    let sa = ang.sin();
+                    // Soft rounded-triangular Shiba button nose slightly wider on top.
+                    let widen = if sa > 0.0 { 1.08 } else { 0.86 };
+                    let pt = project_22(
+                        nose_w
+                            .add_scaled(hx_n, ca * 3.7 * widen)
+                            .add_scaled(hy_n, sa * 2.55),
+                    );
+                    if i == 0 {
+                        pb.move_to(pt.x as f32, pt.y as f32);
+                    } else {
+                        pb.line_to(pt.x as f32, pt.y as f32);
+                    }
+                }
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color(rgba_alpha(nose_col, alpha));
+                    paint.anti_alias = true;
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+                }
+            }
+        } else {
+            let proj = make_skull_decal(skel, 0.0, -0.17, 1.0, &depth_at);
+            let alpha = smoothstep_f64(0.10, 0.28, proj(0.0, 0.0).f) as f32;
+            if alpha > 0.02 {
+                let mut pb = PathBuilder::new();
+                let segs = 16;
+                for i in 0..segs {
+                    let ang = i as f64 / segs as f64 * TWO_PI;
+                    let ca = ang.cos();
+                    let sa = ang.sin();
+                    let widen = if sa > 0.0 { 1.12 } else { 0.72 };
+                    let pt = proj(ca * 2.1 * widen, sa * 1.45);
+                    if i == 0 {
+                        pb.move_to(pt.u as f32, pt.v as f32);
+                    } else {
+                        pb.line_to(pt.u as f32, pt.v as f32);
+                    }
+                }
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color(rgba_alpha(nose_col, alpha));
+                    paint.anti_alias = true;
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+                }
+            }
+        }
+    }
+
     // Open 3D mouth with pink tongue and white fangs
     let mouth_open = clamp_f64(pose.mouth.open, 0.0, 1.15);
     if mouth_open > 0.03 {
-        let proj = make_skull_decal(skel, 0.0, -0.3, 0.6, &depth_at);
+        let proj = make_skull_decal(
+            skel,
+            0.0,
+            -0.34,
+            if skel.species.is_dog() { 10.0 } else { 0.6 },
+            &depth_at,
+        );
         let alpha = smoothstep_f64(0.06, 0.24, proj(0.0, 0.0).f) as f32;
         if alpha > 0.0 {
-            let rx = mix_f64(2.8, 8.0, mouth_open.min(1.0).sqrt());
-            let ry = 12.5 * mouth_open;
+            let hz_n = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
+            let hx_n = skel.head_axes.x.norm_or(Vec3::new(1.0, 0.0, 0.0));
+            let hy_n = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
+            let rx = mix_f64(
+                2.5,
+                if skel.species.is_dog() { 5.6 } else { 8.0 },
+                mouth_open.min(1.0).sqrt(),
+            );
+            let ry = (if skel.species.is_dog() { 9.2 } else { 12.5 }) * mouth_open;
             let qy = 3.2;
             let segs = if hi_detail { 36 } else { 22 };
+            let dog_mouth_origin = skel
+                .muzzle_base
+                .lerp(skel.muzzle_tip, 0.48)
+                .add_scaled(hy_n, -3.6)
+                .add_scaled(hz_n, 2.8);
 
             let fill_poly = |pixmap: &mut Pixmap, pts: &[(f64, f64)], col: [u8; 4]| {
                 let mut pb = PathBuilder::new();
                 let mut vis = 0usize;
                 for &(bx, by) in pts {
-                    let pt = proj(bx, by);
-                    if pt.ok {
+                    if skel.species.is_dog() {
+                        let p = project_22(
+                            dog_mouth_origin
+                                .add_scaled(hx_n, bx)
+                                .add_scaled(hy_n, by - 2.6),
+                        );
                         if vis == 0 {
-                            pb.move_to(pt.u as f32, pt.v as f32);
+                            pb.move_to(p.x as f32, p.y as f32);
                         } else {
-                            pb.line_to(pt.u as f32, pt.v as f32);
+                            pb.line_to(p.x as f32, p.y as f32);
                         }
                         vis += 1;
+                    } else {
+                        let pt = proj(bx, by);
+                        if pt.ok {
+                            if vis == 0 {
+                                pb.move_to(pt.u as f32, pt.v as f32);
+                            } else {
+                                pb.line_to(pt.u as f32, pt.v as f32);
+                            }
+                            vis += 1;
+                        }
                     }
                 }
                 if vis >= 3 {
@@ -351,7 +457,7 @@ pub fn draw_face_decals<D>(
             fill_poly(pixmap, &mouth_pts, palette.mouth);
             fill_poly(pixmap, &tongue_pts, [0xF2, 0x87, 0x8C, 0xFF]);
 
-            if mouth_open > 0.35 {
+            if mouth_open > 0.35 && !skel.species.is_dog() {
                 for side in [1.0, -1.0] {
                     fill_poly(
                         pixmap,
@@ -568,6 +674,10 @@ fn letter_glyph(ch: char) -> (f64, &'static [&'static [(f64, f64)]]) {
     ];
     const W_STROKES: &[&[(f64, f64)]] = &[W_S0];
 
+    const F_S0: &[(f64, f64)] = &[(6.4, 0.2), (0.6, 0.0), (0.1, 10.2)];
+    const F_S1: &[(f64, f64)] = &[(-0.2, 5.1), (5.2, 4.7)];
+    const F_STROKES: &[&[(f64, f64)]] = &[F_S0, F_S1];
+
     const BANG_S0: &[(f64, f64)] = &[(0.9, -0.9), (0.4, 6.3)];
     const BANG_S1: &[(f64, f64)] = &[(0.1, 9.7), (0.4, 10.0)];
     const BANG_STROKES: &[&[(f64, f64)]] = &[BANG_S0, BANG_S1];
@@ -577,6 +687,7 @@ fn letter_glyph(ch: char) -> (f64, &'static [&'static [(f64, f64)]]) {
         'E' => (6.6, E_STROKES),
         'O' => (9.4, O_STROKES),
         'W' => (12.0, W_STROKES),
+        'F' => (6.6, F_STROKES),
         _ => (1.2, BANG_STROKES),
     }
 }
@@ -596,7 +707,17 @@ fn draw_meow_bubble(
         return;
     }
 
-    let word = if loud > 0.5 { "MEOW!" } else { "MEOW" };
+    let word = if skel.species.is_dog() {
+        if loud > 0.5 {
+            "WOOF!"
+        } else {
+            "WOOF"
+        }
+    } else if loud > 0.5 {
+        "MEOW!"
+    } else {
+        "MEOW"
+    };
     let gap = 3.1;
     let boil = pose.fx.boil * 31.0;
     let sc = mix_f64(0.72, 1.0, loud) * mix_f64(0.35, 1.0, meow);
@@ -605,7 +726,11 @@ fn draw_meow_bubble(
     let ry = 13.6 * sc;
 
     let head_p = project_22(skel.head);
-    let side_bias = clamp_f64(skel.head_axes.z.x / HEAD_SCALE * 1.5, -1.0, 1.0);
+    let side_bias = clamp_f64(
+        skel.head_axes.z.x / skel.species.head_scale() * 1.5,
+        -1.0,
+        1.0,
+    );
     let mut bx = head_p.x + side_bias * 24.0;
     let mut by = head_p.y - 53.5 - 4.0 * loud;
     if let Some([vx0, vy0, vx1, vy1]) = rig_view {

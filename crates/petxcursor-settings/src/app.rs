@@ -21,7 +21,8 @@ use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
     builtin_pack, export_pack_template, format_pack_error, import_pack_to_dir,
     list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack, PackSummary,
-    BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID,
+    BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{Autostart, PlatformAutostart};
 use petxcursor_render::ProceduralCoat;
@@ -418,19 +419,32 @@ impl SettingsApp {
 
                 ui.add_space(4.0);
 
-                // Circular built-in coat avatars (ordered right-to-left so left-to-right reads Black, Orange, Tuxedo, Calico).
-                let coats: [(&str, &str, &str, Color32); 4] = [
+                // Circular built-in coat avatars (ordered right-to-left so left-to-right reads
+                // Black Cat, Orange Cat, Tuxedo Cat, Calico Cat, Yellow Shiba, Black Mameshiba).
+                let coats: [(&str, &str, &str, Color32); 6] = [
+                    (
+                        BUILTIN_SHIBA_BLACK_ID,
+                        "黑豆柴",
+                        "Black Mameshiba",
+                        Color32::from_rgb(0x24, 0x20, 0x1D),
+                    ),
+                    (
+                        BUILTIN_SHIBA_YELLOW_ID,
+                        "黄柴犬",
+                        "Shiba Inu",
+                        Color32::from_rgb(0xDD, 0x8A, 0x3B),
+                    ),
                     (
                         BUILTIN_CALICO_CAT_ID,
                         "三花猫",
                         "Calico Cat",
-                        Color32::from_rgb(0xF7, 0xF1, 0xE5),
+                        Color32::from_rgb(0xF6, 0xEE, 0xDF),
                     ),
                     (
                         BUILTIN_TUXEDO_CAT_ID,
                         "奶牛猫",
                         "Tuxedo Cat",
-                        Color32::from_rgb(0x16, 0x19, 0x22),
+                        Color32::from_rgb(0x1C, 0x1B, 0x1E),
                     ),
                     (
                         BUILTIN_ORANGE_CAT_ID,

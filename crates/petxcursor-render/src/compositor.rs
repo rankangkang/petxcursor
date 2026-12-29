@@ -845,6 +845,8 @@ mod tests {
             ProceduralCoat::Orange,
             ProceduralCoat::Tuxedo,
             ProceduralCoat::Calico,
+            ProceduralCoat::ShibaYellow,
+            ProceduralCoat::ShibaBlack,
         ] {
             let mut pose = eval_clip(ClipId::Meow, 0.45, DEFAULT_PAW_YAW);
             pose.root.yaw = DEFAULT_PAW_YAW;

@@ -14,7 +14,7 @@ mod watchdog_win;
 use petxcursor_pack::{
     export_pack_template, load_pack_from_dir, render_builtin_app_icon_ico,
     render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
-    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use std::env;
 use std::path::PathBuf;
@@ -113,7 +113,7 @@ fn main() -> ExitCode {
                         continue;
                     } else {
                         eprintln!(
-                            "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})"
+                            "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID} | {BUILTIN_SHIBA_YELLOW_ID} | {BUILTIN_SHIBA_BLACK_ID})"
                         );
                         return ExitCode::FAILURE;
                     }

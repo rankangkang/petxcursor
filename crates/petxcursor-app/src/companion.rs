@@ -2204,7 +2204,7 @@ mod tests {
     use petxcursor_core::cursor_morph::CursorKind;
     use petxcursor_pack::{
         export_pack_template, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-        BUILTIN_TUXEDO_CAT_ID,
+        BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
     };
     use petxcursor_platform::{CursorController, StubCursorController, StubOverlay};
 
@@ -2336,11 +2336,13 @@ mod tests {
         assert!(meow_out.presented);
         assert!(meow_out.meow_loud.is_some_and(|l| l >= 0.9));
 
-        // Switch across all 4 built-in procedural coats cleanly.
+        // Switch across all built-in procedural coats cleanly.
         for coat_id in [
             BUILTIN_ORANGE_CAT_ID,
             BUILTIN_TUXEDO_CAT_ID,
             BUILTIN_CALICO_CAT_ID,
+            BUILTIN_SHIBA_YELLOW_ID,
+            BUILTIN_SHIBA_BLACK_ID,
         ] {
             let before_present = engine.frames_presented();
             let selected = engine.select_pack(coat_id, None);
