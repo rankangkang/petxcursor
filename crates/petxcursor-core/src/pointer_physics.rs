@@ -4,6 +4,8 @@ use crate::Vec2;
 const YARN_TAIL_REST: Vec2 = Vec2::new(13.5, 5.5);
 const YARN_PRESS_SQUISH: Vec2 = Vec2::new(1.03, 0.96);
 const YARN_CAT_PRESS_SQUISH: Vec2 = Vec2::new(1.045, 0.94);
+const PRESENCE_RETRACT_SCALE: f32 = 0.42;
+const PRESENCE_SETTLE_EPS: f32 = 0.008;
 /// Orthonormal 3x3 resting orientation showing three interlocking yarn bundles.
 pub const YARN_REST_MATRIX: [f32; 9] = [0.8, 0.36, 0.48, -0.6, 0.48, 0.64, 0.0, -0.8, 0.6];
 const VELOCITY_LIMIT: f32 = 2500.0;
@@ -28,6 +30,12 @@ pub struct PointerPhysicsSnapshot {
     pub tail_offset: Vec2,
     /// Bone tilt offset from its resting `-22°` angle in radians.
     pub bone_tilt: f32,
+    /// Smooth visual presence (`1.0` fully visible, `0.0` retracted for semantic OS cursor).
+    pub presence: f32,
+    /// Spring-driven scale multiplier for appear/retract transitions (`1.0` at rest).
+    pub presence_scale: f32,
+    /// Smooth hover emphasis (`0.0` normal, `1.0` hovering clickable `PointingHand` target).
+    pub hover_emphasis: f32,
 }
 
 impl Default for PointerPhysicsSnapshot {
@@ -41,6 +49,9 @@ impl Default for PointerPhysicsSnapshot {
             yarn_matrix: YARN_REST_MATRIX,
             tail_offset: YARN_TAIL_REST,
             bone_tilt: 0.0,
+            presence: 1.0,
+            presence_scale: 1.0,
+            hover_emphasis: 0.0,
         }
     }
 }
@@ -67,6 +78,12 @@ pub struct PointerPhysics {
     cat_pressing: bool,
     yarn_spin_velocity: Vec2,
     slide_phase: f32,
+    presence: f32,
+    presence_target: f32,
+    presence_scale: f32,
+    presence_scale_velocity: f32,
+    hover_emphasis: f32,
+    hover_target: f32,
 }
 
 impl Default for PointerPhysics {
@@ -97,6 +114,12 @@ impl PointerPhysics {
             cat_pressing: false,
             yarn_spin_velocity: Vec2::ZERO,
             slide_phase: 0.0,
+            presence: 1.0,
+            presence_target: 1.0,
+            presence_scale: 1.0,
+            presence_scale_velocity: 0.0,
+            hover_emphasis: 0.0,
+            hover_target: 0.0,
         }
     }
 
@@ -119,6 +142,39 @@ impl PointerPhysics {
         self.cat_pressing = false;
         self.yarn_spin_velocity = Vec2::ZERO;
         self.slide_phase = 0.0;
+        self.presence = 1.0;
+        self.presence_target = 1.0;
+        self.presence_scale = 1.0;
+        self.presence_scale_velocity = 0.0;
+        self.hover_emphasis = 0.0;
+        self.hover_target = 0.0;
+    }
+
+    /// Starts a smooth bloom-in animation (e.g. when selecting a custom pointer style).
+    pub fn begin_appear(&mut self) {
+        self.presence = 0.0;
+        self.presence_target = 1.0;
+        self.presence_scale = 0.56;
+        self.presence_scale_velocity = 2.2;
+    }
+
+    /// Sets whether the custom pointer should be visible (`true`) or smoothly retracted (`false`).
+    pub fn set_visible_target(&mut self, visible: bool) {
+        let next = if visible { 1.0 } else { 0.0 };
+        if (next - self.presence_target).abs() > 0.5 && visible && self.presence < 0.25 {
+            self.presence_scale = self.presence_scale.max(0.50);
+            self.presence_scale_velocity = self.presence_scale_velocity.max(2.0);
+        }
+        self.presence_target = next;
+    }
+
+    /// Sets whether the pointer is currently hovering a clickable target (`CursorKind::PointingHand`).
+    pub fn set_hover_emphasis(&mut self, emphasized: bool) {
+        self.hover_target = if emphasized { 1.0 } else { 0.0 };
+    }
+
+    pub fn presence(&self) -> f32 {
+        self.presence
     }
 
     pub fn set_cat_pressing(&mut self, pressing: bool) {
@@ -174,11 +230,29 @@ impl PointerPhysics {
             yarn_matrix: self.yarn_matrix,
             tail_offset: self.tail_offset,
             bone_tilt: self.bone_tilt,
+            presence: self.presence,
+            presence_scale: self.presence_scale,
+            hover_emphasis: self.hover_emphasis,
         }
     }
 
+    fn presence_is_active(&self) -> bool {
+        let scale_target = if self.presence_target > 0.5 {
+            1.0
+        } else {
+            PRESENCE_RETRACT_SCALE
+        };
+        (self.presence - self.presence_target).abs() > PRESENCE_SETTLE_EPS
+            || (self.presence_scale - scale_target).abs() > 0.004
+            || self.presence_scale_velocity.abs() > 0.02
+            || (self.hover_emphasis - self.hover_target).abs() > 0.005
+    }
+
     pub fn is_active(&self) -> bool {
-        if self.velocity.length_sq() > 0.0 {
+        if self.style == PointerStyle::System {
+            return false;
+        }
+        if self.presence_is_active() || self.velocity.length_sq() > 0.0 {
             return true;
         }
         match self.style {
@@ -226,6 +300,138 @@ impl PointerPhysics {
         }
     }
 
+    fn step_presence_and_hover(&mut self, style: PointerStyle, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let appearing = self.presence_target > 0.5;
+        let presence_tau = if appearing { 0.036 } else { 0.034 };
+        let alpha = 1.0 - (-dt / presence_tau).exp();
+        self.presence += (self.presence_target - self.presence) * alpha;
+        if appearing && self.presence >= 1.0 - PRESENCE_SETTLE_EPS {
+            self.presence = 1.0;
+        } else if !appearing && self.presence <= 0.015 {
+            self.presence = 0.0;
+        }
+
+        if appearing {
+            let (k, c) = match style {
+                // Optical laser ignites cleanly without rubbery overshoot.
+                PointerStyle::LaserDot => (680.0, 52.0),
+                // Physical toys & soft dot settle with a subtle, organic 3-4% bloom.
+                PointerStyle::YarnBall | PointerStyle::Bone | PointerStyle::SoftDot => {
+                    (520.0, 34.0)
+                }
+                PointerStyle::System => (600.0, 48.0),
+            };
+            spring_scalar(
+                &mut self.presence_scale,
+                &mut self.presence_scale_velocity,
+                1.0,
+                k,
+                c,
+                dt,
+            );
+            self.presence_scale = self.presence_scale.clamp(0.35, 1.10);
+            if (self.presence_scale - 1.0).abs() < 0.004
+                && self.presence_scale_velocity.abs() < 0.04
+            {
+                self.presence_scale = 1.0;
+                self.presence_scale_velocity = 0.0;
+            }
+        } else {
+            let scale_alpha = 1.0 - (-dt / 0.040).exp();
+            self.presence_scale += (PRESENCE_RETRACT_SCALE - self.presence_scale) * scale_alpha;
+            self.presence_scale_velocity = 0.0;
+            if self.presence <= 0.015 {
+                self.presence_scale = PRESENCE_RETRACT_SCALE;
+            }
+        }
+
+        let hover_tau = if self.hover_target > self.hover_emphasis {
+            0.045
+        } else {
+            0.075
+        };
+        let hover_alpha = 1.0 - (-dt / hover_tau).exp();
+        self.hover_emphasis += (self.hover_target - self.hover_emphasis) * hover_alpha;
+        if (self.hover_emphasis - self.hover_target).abs() < 0.005 {
+            self.hover_emphasis = self.hover_target;
+        }
+    }
+
+    /// Gently retracts the custom pointer while yielding to a native semantic OS cursor
+    /// (e.g. I-Beam / Resize / Crosshair) WITHOUT resetting `yarn_matrix` or spiking velocity
+    /// when the pointer leaves the semantic region.
+    pub fn update_yielding(
+        &mut self,
+        style: PointerStyle,
+        pos: Vec2,
+        raw_dt: f32,
+    ) -> PointerPhysicsSnapshot {
+        let dt = if raw_dt.is_finite() && raw_dt > 0.0 {
+            raw_dt.min(0.05)
+        } else {
+            0.0
+        };
+        let pos = if pos.is_finite() { pos } else { self.last_pos };
+        if !self.initialized || self.style != style {
+            self.style = style;
+            self.reset(pos);
+        }
+
+        self.left_down = false;
+        self.cat_pressing = false;
+        self.presence_target = 0.0;
+        self.hover_target = 0.0;
+        self.last_pos = pos;
+
+        if dt > 0.0 {
+            let decay = (-dt / 0.045).exp();
+            self.velocity = self.velocity * decay;
+            if self.velocity.length() < VELOCITY_STOP {
+                self.velocity = Vec2::ZERO;
+            }
+            self.yarn_spin_velocity = self.yarn_spin_velocity * decay;
+            if self.yarn_spin_velocity.length() < 0.5 {
+                self.yarn_spin_velocity = Vec2::ZERO;
+            }
+            self.click_energy *= decay;
+            if self.click_energy < 0.002 {
+                self.click_energy = 0.0;
+            }
+            self.release_pulse = (self.release_pulse - dt / 0.14).max(0.0);
+            if self.release_pulse < 1e-3 {
+                self.release_pulse = 0.0;
+            }
+            let relax = 1.0 - (-dt / 0.05).exp();
+            self.press_scale += (1.0 - self.press_scale) * relax;
+            self.press_velocity = 0.0;
+            if (self.press_scale - 1.0).abs() < 0.002 {
+                self.press_scale = 1.0;
+            }
+            self.squish = self.squish + (Vec2::new(1.0, 1.0) - self.squish) * relax;
+            self.squish_velocity = Vec2::ZERO;
+            if (self.squish - Vec2::new(1.0, 1.0)).length() < 0.002 {
+                self.squish = Vec2::new(1.0, 1.0);
+            }
+            self.tail_offset = self.tail_offset + (YARN_TAIL_REST - self.tail_offset) * relax;
+            self.tail_velocity = Vec2::ZERO;
+            if (self.tail_offset - YARN_TAIL_REST).length() < 0.05 {
+                self.tail_offset = YARN_TAIL_REST;
+            }
+            self.bone_tilt += (0.0 - self.bone_tilt) * relax;
+            self.bone_velocity = 0.0;
+            if self.bone_tilt.abs() < 0.01 {
+                self.bone_tilt = 0.0;
+            }
+            self.slide_phase = 0.0;
+            self.step_presence_and_hover(style, dt);
+        }
+
+        self.snapshot()
+    }
+
     pub fn update(
         &mut self,
         style: PointerStyle,
@@ -247,12 +453,32 @@ impl PointerPhysics {
         };
 
         if !self.initialized {
+            let presence = self.presence;
+            let presence_target = self.presence_target;
+            let presence_scale = self.presence_scale;
+            let presence_scale_velocity = self.presence_scale_velocity;
+            let hover_target = self.hover_target;
             self.style = style;
             self.reset(pos);
+            self.presence = presence;
+            self.presence_target = presence_target;
+            self.presence_scale = presence_scale;
+            self.presence_scale_velocity = presence_scale_velocity;
+            self.hover_target = hover_target;
         } else if self.style != style {
             let previous_pos = self.last_pos;
+            let presence = self.presence;
+            let presence_target = self.presence_target;
+            let presence_scale = self.presence_scale;
+            let presence_scale_velocity = self.presence_scale_velocity;
+            let hover_target = self.hover_target;
             self.style = style;
             self.reset(previous_pos);
+            self.presence = presence;
+            self.presence_target = presence_target;
+            self.presence_scale = presence_scale;
+            self.presence_scale_velocity = presence_scale_velocity;
+            self.hover_target = hover_target;
         }
 
         let delta = pos - self.last_pos;
@@ -442,6 +668,7 @@ impl PointerPhysics {
             }
         }
 
+        self.step_presence_and_hover(style, dt);
         self.last_pos = pos;
         self.snapshot()
     }
@@ -877,5 +1104,88 @@ mod tests {
         }
         assert!(!physics.is_active());
         equilibrium_snapshot(released);
+    }
+
+    #[test]
+    fn semantic_yield_retracts_smoothly_preserves_yarn_orientation_and_blooms_back() {
+        let mut physics = PointerPhysics::new();
+        let mut pos = Vec2::new(100.0, 100.0);
+        physics.reset(pos);
+
+        // Roll the yarn ball noticeably away from its resting matrix.
+        for _ in 0..10 {
+            pos = pos + Vec2::new(6.0, 3.0);
+            physics.update(PointerStyle::YarnBall, pos, false, 1.0, 1.0 / 60.0);
+        }
+        let rolled_matrix = physics.snapshot().yarn_matrix;
+        assert_ne!(rolled_matrix, YARN_REST_MATRIX);
+
+        // Enter semantic yield (e.g. I-Beam) while moving cursor across text.
+        let mut snap = physics.snapshot();
+        for _ in 0..20 {
+            pos = pos + Vec2::new(8.0, 0.0);
+            snap = physics.update_yielding(PointerStyle::YarnBall, pos, 1.0 / 60.0);
+        }
+        assert_eq!(snap.presence, 0.0);
+        assert_eq!(
+            snap.yarn_matrix, rolled_matrix,
+            "yielding to semantic cursor must preserve 3D yarn orientation"
+        );
+        assert!(!physics.is_active());
+
+        // Leave semantic yield -> smooth bloom-in without velocity spike.
+        physics.set_visible_target(true);
+        let first_back = physics.update(PointerStyle::YarnBall, pos, false, 1.0, 1.0 / 60.0);
+        assert!(first_back.presence > 0.0 && first_back.presence < 0.8);
+        assert_eq!(
+            first_back.velocity,
+            Vec2::ZERO,
+            "tracking cursor during yield prevents velocity spike on return"
+        );
+        let mut max_scale = first_back.presence_scale;
+        let mut final_snap = first_back;
+        for _ in 0..45 {
+            final_snap = physics.update(PointerStyle::YarnBall, pos, false, 1.0, 1.0 / 60.0);
+            max_scale = max_scale.max(final_snap.presence_scale);
+        }
+        assert!(
+            max_scale > 1.005 && max_scale < 1.08,
+            "yarn ball should bloom with subtle organic settle, max_scale={max_scale}"
+        );
+        assert_eq!(final_snap.presence, 1.0);
+        assert_eq!(final_snap.presence_scale, 1.0);
+        assert_eq!(final_snap.yarn_matrix, rolled_matrix);
+        assert!(!physics.is_active());
+    }
+
+    #[test]
+    fn laser_dot_blooms_cleanly_without_overshoot_and_hover_emphasis_settles() {
+        let pos = Vec2::new(200.0, 200.0);
+        let mut physics = PointerPhysics::new();
+        physics.reset(pos);
+        physics.begin_appear();
+        physics.set_hover_emphasis(true);
+
+        let mut max_scale = 0.0_f32;
+        let mut last = physics.snapshot();
+        for _ in 0..45 {
+            last = physics.update(PointerStyle::LaserDot, pos, false, 1.0, 1.0 / 60.0);
+            max_scale = max_scale.max(last.presence_scale);
+        }
+        assert!(
+            max_scale <= 1.02,
+            "optical laser should ignite cleanly without rubbery bounce, max_scale={max_scale}"
+        );
+        assert_eq!(last.presence, 1.0);
+        assert_eq!(last.presence_scale, 1.0);
+        assert_eq!(last.hover_emphasis, 1.0);
+        assert!(!physics.is_active());
+
+        physics.set_hover_emphasis(false);
+        for _ in 0..45 {
+            last = physics.update(PointerStyle::LaserDot, pos, false, 1.0, 1.0 / 60.0);
+        }
+        assert_eq!(last.hover_emphasis, 0.0);
+        assert!(!physics.is_active());
     }
 }

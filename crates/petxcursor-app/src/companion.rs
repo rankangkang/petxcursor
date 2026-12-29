@@ -29,6 +29,9 @@ use petxcursor_render::{
 use std::path::{Path, PathBuf};
 
 const CURSOR_KIND_RELEASE_MS: f64 = 180.0;
+const SEMANTIC_YIELD_RELEASE_MS: f64 = 110.0;
+const SEMANTIC_YIELD_FAST_EXIT_PX: f32 = 36.0;
+const TOY_PRESENCE_VISIBLE_EPS: f32 = 0.015;
 
 /// Result of a single simulation tick across Companion and Replace modes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -162,6 +165,9 @@ struct PointerDrawKey {
     tail_x_1e2: i16,
     tail_y_1e2: i16,
     bone_tilt_1e3: i16,
+    presence_1e3: u16,
+    presence_scale_1e3: i16,
+    hover_emphasis_1e3: u16,
 }
 
 impl PointerDrawKey {
@@ -186,6 +192,9 @@ impl PointerDrawKey {
                 tail_x_1e2: 650,
                 tail_y_1e2: 450,
                 bone_tilt_1e3: 0,
+                presence_1e3: 1000,
+                presence_scale_1e3: 1000,
+                hover_emphasis_1e3: 0,
             };
         }
         Self {
@@ -204,6 +213,9 @@ impl PointerDrawKey {
             tail_x_1e2: quantize_i16(physics.tail_offset.x * 100.0),
             tail_y_1e2: quantize_i16(physics.tail_offset.y * 100.0),
             bone_tilt_1e3: quantize_i16(physics.bone_tilt * 1000.0),
+            presence_1e3: (physics.presence.clamp(0.0, 1.0) * 1000.0).round() as u16,
+            presence_scale_1e3: quantize_i16(physics.presence_scale * 1000.0),
+            hover_emphasis_1e3: (physics.hover_emphasis.clamp(0.0, 1.0) * 1000.0).round() as u16,
         }
     }
 }
@@ -225,6 +237,8 @@ pub struct CompanionEngine {
     last_procedural_origin: Option<(Vec2, (u32, u32))>,
     last_text_cursor_ms: Option<f64>,
     last_interactive_cursor_ms: Option<f64>,
+    last_semantic_yield_ms: Option<f64>,
+    last_semantic_yield_pos: Vec2,
     // Legacy sprite-pack simulation (used for custom user-imported PetPack v1 packs)
     motion: MotionTracker,
     state_machine: PetStateMachine,
@@ -306,6 +320,8 @@ impl CompanionEngine {
             last_procedural_origin: None,
             last_text_cursor_ms: None,
             last_interactive_cursor_ms: None,
+            last_semantic_yield_ms: None,
+            last_semantic_yield_pos: initial_cursor,
             motion,
             state_machine,
             last_presented: None,
@@ -420,6 +436,7 @@ impl CompanionEngine {
         self.last_cursor_under_pet = false;
         self.last_text_cursor_ms = None;
         self.last_interactive_cursor_ms = None;
+        self.last_semantic_yield_ms = None;
         self.last_procedural_origin = None;
         self.cat_controller.drop_grab();
         self.cat_controller.set_laser_stalk(false);
@@ -498,6 +515,39 @@ impl CompanionEngine {
                 .last_interactive_cursor_ms
                 .is_some_and(|t| now_ms - t < CURSOR_KIND_RELEASE_MS);
         (effective_text_cursor, effective_interactive)
+    }
+
+    fn effective_semantic_yield(
+        &mut self,
+        os_kind: CursorKind,
+        cursor_pos: Vec2,
+        now_ms: f64,
+    ) -> bool {
+        if !self.config.pointer_semantic_morph {
+            self.last_semantic_yield_ms = None;
+            return false;
+        }
+        if should_yield_to_native_semantic_cursor(os_kind) {
+            self.last_semantic_yield_ms = Some(now_ms);
+            self.last_semantic_yield_pos = cursor_pos;
+            return true;
+        }
+        // Moving onto a clickable target (PointingHand) exits text yield immediately so the
+        // toy cursor perks up right away without feeling sluggish.
+        if os_kind == CursorKind::PointingHand {
+            self.last_semantic_yield_ms = None;
+            return false;
+        }
+        if let Some(last_ms) = self.last_semantic_yield_ms {
+            let within_grace = now_ms - last_ms < SEMANTIC_YIELD_RELEASE_MS;
+            let near_last =
+                cursor_pos.distance(self.last_semantic_yield_pos) < SEMANTIC_YIELD_FAST_EXIT_PX;
+            if within_grace && near_last {
+                return true;
+            }
+        }
+        self.last_semantic_yield_ms = None;
+        false
     }
 
     fn cursor_draw_params(
@@ -798,13 +848,15 @@ impl CompanionEngine {
         let reset_cursor_hysteresis = new_config.text_auto_shrink != self.config.text_auto_shrink
             || new_config.occlusion_on_interactive_cursor
                 != self.config.occlusion_on_interactive_cursor
-            || new_config.occlusion_mode != self.config.occlusion_mode;
+            || new_config.occlusion_mode != self.config.occlusion_mode
+            || new_config.pointer_semantic_morph != self.config.pointer_semantic_morph;
 
         let requested_pack = new_config.active_pack_id.clone();
         self.config = new_config;
         if reset_cursor_hysteresis {
             self.last_text_cursor_ms = None;
             self.last_interactive_cursor_ms = None;
+            self.last_semantic_yield_ms = None;
         }
 
         if pack_changed {
@@ -950,6 +1002,9 @@ impl CompanionEngine {
         mut cursor_overlay: Option<&mut O2>,
         cursor_ctrl: &mut C,
     ) -> Result<CompanionTickOutcome, PlatformError> {
+        let dt_clamped = dt.clamp(1.0 / 240.0, 0.1);
+        let now_ms = self.elapsed_ms + (dt_clamped as f64) * 1000.0;
+
         self.recovery
             .set_on_active_space(overlay.is_on_active_space());
         self.recovery.set_cursor_in_bounds(cursor_in_bounds);
@@ -960,16 +1015,16 @@ impl CompanionEngine {
         {
             cursor_ctrl.poll_cursor_state();
         }
+        let os_kind = cursor_ctrl.current_cursor_kind();
         if self.recovery.effective_mode() == CursorMode::Replace {
             self.recovery
                 .set_native_cursor_showing(cursor_ctrl.is_native_cursor_showing());
-            let os_kind = cursor_ctrl.current_cursor_kind();
-            let yield_to_native = self.config.pointer_semantic_morph
-                && should_yield_to_native_semantic_cursor(os_kind);
+            let yield_to_native = self.effective_semantic_yield(os_kind, input.cursor_pos, now_ms);
             self.recovery.set_semantic_cursor_yield(yield_to_native);
         } else {
             self.recovery.set_native_cursor_showing(true);
             self.recovery.set_semantic_cursor_yield(false);
+            self.last_semantic_yield_ms = None;
         }
 
         let mode_degraded = self.reconcile_cursor_visibility(cursor_ctrl);
@@ -989,7 +1044,15 @@ impl CompanionEngine {
             ));
         }
 
-        if directive.should_hide_system_cursor {
+        let semantic_yielding_toy = self.recovery.effective_mode() == CursorMode::Replace
+            && self.recovery.is_semantic_cursor_yield()
+            && self.config.pointer_style.is_custom()
+            && cursor_ctrl.is_native_cursor_showing();
+
+        if directive.should_draw_self_cursor {
+            self.pointer_physics.set_visible_target(true);
+            self.pointer_physics
+                .set_hover_emphasis(os_kind == CursorKind::PointingHand);
             self.pointer_snapshot = self.pointer_physics.update(
                 self.config.pointer_style,
                 input.cursor_pos,
@@ -997,11 +1060,22 @@ impl CompanionEngine {
                 self.config.pointer_scale,
                 dt,
             );
+        } else if semantic_yielding_toy {
+            // Smoothly retract/dissolve the toy pointer around the revealed native semantic
+            // cursor while preserving 3D yarn orientation and cursor tracking continuity.
+            self.pointer_snapshot = self.pointer_physics.update_yielding(
+                self.config.pointer_style,
+                input.cursor_pos,
+                dt,
+            );
         } else {
             self.reset_pointer_physics();
         }
 
-        if !directive.should_draw_self_cursor {
+        let should_render_cursor_layer = directive.should_draw_self_cursor
+            || (semantic_yielding_toy && self.pointer_snapshot.presence > TOY_PRESENCE_VISIBLE_EPS);
+
+        if !should_render_cursor_layer {
             self.hide_cursor_overlay_if_visible(cursor_overlay.as_deref_mut())?;
         }
 
@@ -1017,6 +1091,7 @@ impl CompanionEngine {
                 screen,
                 dt,
                 directive.should_draw_self_cursor,
+                should_render_cursor_layer,
                 separate_cursor_overlay,
                 mode_degraded,
                 overlay,
@@ -1030,6 +1105,7 @@ impl CompanionEngine {
             screen,
             dt,
             directive.should_draw_self_cursor,
+            should_render_cursor_layer,
             separate_cursor_overlay,
             mode_degraded,
             overlay,
@@ -1046,6 +1122,7 @@ impl CompanionEngine {
         screen: ScreenInfo,
         dt: f32,
         should_draw_self_cursor: bool,
+        should_render_cursor_layer: bool,
         separate_cursor_overlay: bool,
         mode_degraded: bool,
         overlay: &mut O,
@@ -1084,6 +1161,7 @@ impl CompanionEngine {
         self.left_down_prev = input.buttons.left;
 
         let toy_interacting_pre = self.pointer_hold_active
+            || (allow_toy_hold && input.buttons.left)
             || self.last_grip_weight > 0.05
             || self.last_stalk_weight > 0.05;
         let suppress = self.last_petting_or_spinning || toy_interacting_pre;
@@ -1092,13 +1170,23 @@ impl CompanionEngine {
             && input.cursor_pos.distance(self.last_body_center) < self.last_body_radius;
         let interactive_hit = self.config.occlusion_on_interactive_cursor
             && !suppress
-            && (interactive_kind || input.buttons.left);
+            && (interactive_kind || (!allow_toy_hold && input.buttons.left));
         let target_shrink = if self.config.text_auto_shrink && effective_text_cursor {
             self.config.text_shrink_scale
         } else {
             1.0
         };
-        self.current_shrink_mult = damp(self.current_shrink_mult, target_shrink, dt_clamped, 0.10);
+        let shrink_tau = if target_shrink < self.current_shrink_mult {
+            0.10
+        } else {
+            0.16
+        };
+        self.current_shrink_mult = damp(
+            self.current_shrink_mult,
+            target_shrink,
+            dt_clamped,
+            shrink_tau,
+        );
         let (pack_scale, dot_radius, dot_rim) = self
             .pack_cache
             .active()
@@ -1195,8 +1283,16 @@ impl CompanionEngine {
         self.last_petting_or_spinning = tick_out.petting_or_spinning;
         self.last_grip_weight = tick_out.grip_weight;
         self.last_stalk_weight = tick_out.stalk_weight;
-        let toy_interacting_now =
-            self.pointer_hold_active || tick_out.grip_weight > 0.05 || tick_out.stalk_weight > 0.05;
+        let toy_swatting = allow_toy_hold
+            && matches!(
+                tick_out.state,
+                PetAction::PawLeft | PetAction::PawRight | PetAction::PawBoth
+            );
+        let toy_interacting_now = self.pointer_hold_active
+            || (allow_toy_hold && input.buttons.left)
+            || toy_swatting
+            || tick_out.grip_weight > 0.05
+            || tick_out.stalk_weight > 0.05;
         let suppress_now = tick_out.petting_or_spinning || toy_interacting_now;
         let cat_pressing = matches!(
             self.config.pointer_style,
@@ -1219,24 +1315,33 @@ impl CompanionEngine {
         let body_center = tick_out.body_center_screen;
         let body_radius = tick_out.body_radius_px;
         let cursor_distance = input.cursor_pos.distance(body_center);
-        let hover_now =
-            self.config.occlusion_on_hover && !suppress_now && cursor_distance < body_radius;
+        let hover_strength = if self.config.occlusion_on_hover && !suppress_now {
+            smoothstep_range(body_radius * 1.45, body_radius * 0.85, cursor_distance)
+        } else {
+            0.0
+        };
+        let hover_now = hover_strength > 0.01;
         let interactive_hit_now = self.config.occlusion_on_interactive_cursor
             && !suppress_now
-            && (interactive_kind || input.buttons.left);
+            && (interactive_kind || (!allow_toy_hold && input.buttons.left));
+        let interactive_near_strength = if interactive_hit_now {
+            smoothstep_range(body_radius * 2.55, body_radius * 1.65, cursor_distance)
+        } else {
+            0.0
+        };
         let rest_hit = self.config.occlusion_on_rest
             && matches!(self.last_action, PetAction::Sit | PetAction::Sleep);
-        let target_opacity = occlusion_target_opacity(
+        let target_opacity = occlusion_target_opacity_smooth(
             &self.config,
-            hover_now,
+            hover_strength,
             interactive_hit_now,
-            cursor_distance < body_radius * 2.15,
+            interactive_near_strength,
             rest_hit,
         );
         let opacity_tau = if toy_interacting_now {
             0.06
         } else if target_opacity < self.current_opacity {
-            0.08
+            0.085
         } else {
             0.18
         };
@@ -1260,7 +1365,7 @@ impl CompanionEngine {
         };
 
         let is_low_power = tick_out.is_low_power && self.config.low_power_idle;
-        let morph_animating = should_draw_self_cursor && self.cursor_morph.is_animating();
+        let morph_animating = should_render_cursor_layer && self.cursor_morph.is_animating();
         let physics_animating =
             self.cursor_mode() == CursorMode::Replace && self.pointer_physics.is_active();
         let settling = (target_opacity - self.current_opacity).abs() > 0.005
@@ -1281,19 +1386,21 @@ impl CompanionEngine {
             0.0
         };
 
-        let include_cursor_in_cat = should_draw_self_cursor && !separate_cursor_overlay;
+        let include_cursor_in_cat = should_render_cursor_layer && !separate_cursor_overlay;
         let is_physical_toy = matches!(
             self.config.pointer_style,
             PointerStyle::YarnBall | PointerStyle::Bone
         );
-        let near_for_depth =
-            input.cursor_pos.distance(tick_out.root_screen_pos) < 160.0 * pet_scale;
+        let dx_to_cat = (input.cursor_pos.x - tick_out.root_screen_pos.x).abs();
+        let dy_to_cat = (input.cursor_pos.y - tick_out.root_screen_pos.y).abs();
+        let near_for_depth = dx_to_cat < 88.0 * pet_scale && dy_to_cat < 110.0 * pet_scale;
+        let depth_hyst = 5.0 * pet_scale.clamp(0.7, 1.5);
         let behind_cat_y = if self.last_cursor_under_pet {
-            input.cursor_pos.y < tick_out.root_screen_pos.y + 3.0
+            input.cursor_pos.y < tick_out.root_screen_pos.y + depth_hyst
         } else {
-            input.cursor_pos.y < tick_out.root_screen_pos.y - 2.0
+            input.cursor_pos.y < tick_out.root_screen_pos.y - depth_hyst
         };
-        let cursor_under_pet = should_draw_self_cursor
+        let cursor_under_pet = should_render_cursor_layer
             && is_physical_toy
             && (tick_out.grip_weight > 0.05 || (near_for_depth && behind_cat_y));
         let include_cursor_bounds = include_cursor_in_cat || cursor_under_pet;
@@ -1409,7 +1516,7 @@ impl CompanionEngine {
         };
 
         let cursor_presented_before_cat =
-            if separate_cursor_overlay && should_draw_self_cursor && !cursor_under_pet {
+            if separate_cursor_overlay && should_render_cursor_layer && !cursor_under_pet {
                 if let Some(cursor_overlay) = cursor_overlay.as_deref_mut() {
                     self.present_cursor_overlay(
                         cursor_overlay,
@@ -1506,6 +1613,7 @@ impl CompanionEngine {
         screen: ScreenInfo,
         dt: f32,
         should_draw_self_cursor: bool,
+        should_render_cursor_layer: bool,
         separate_cursor_overlay: bool,
         mode_degraded: bool,
         overlay: &mut O,
@@ -1543,9 +1651,19 @@ impl CompanionEngine {
         } else {
             1.0
         };
-        self.current_shrink_mult = damp(self.current_shrink_mult, target_shrink, dt_clamped, 0.10);
+        let shrink_tau = if target_shrink < self.current_shrink_mult {
+            0.10
+        } else {
+            0.16
+        };
+        self.current_shrink_mult = damp(
+            self.current_shrink_mult,
+            target_shrink,
+            dt_clamped,
+            shrink_tau,
+        );
 
-        let morph_animating = should_draw_self_cursor && self.cursor_morph.is_animating();
+        let morph_animating = should_render_cursor_layer && self.cursor_morph.is_animating();
         let physics_animating =
             self.cursor_mode() == CursorMode::Replace && self.pointer_physics.is_active();
 
@@ -1582,16 +1700,26 @@ impl CompanionEngine {
         self.last_petting_or_spinning = false;
 
         let cursor_distance = input.cursor_pos.distance(body_center);
-        let hover_now = self.config.occlusion_on_hover && cursor_distance < body_radius;
-        let interactive_hit =
-            self.config.occlusion_on_interactive_cursor && (interactive_kind || input.buttons.left);
+        let hover_strength = if self.config.occlusion_on_hover {
+            smoothstep_range(body_radius * 1.45, body_radius * 0.85, cursor_distance)
+        } else {
+            0.0
+        };
+        let hover_now = hover_strength > 0.01;
+        let interactive_hit = self.config.occlusion_on_interactive_cursor
+            && (interactive_kind || (!should_draw_self_cursor && input.buttons.left));
+        let interactive_near_strength = if interactive_hit {
+            smoothstep_range(body_radius * 2.55, body_radius * 1.65, cursor_distance)
+        } else {
+            0.0
+        };
         let rest_hit = self.config.occlusion_on_rest
             && matches!(self.last_action, PetAction::Sit | PetAction::Sleep);
-        let target_opacity = occlusion_target_opacity(
+        let target_opacity = occlusion_target_opacity_smooth(
             &self.config,
-            hover_now,
+            hover_strength,
             interactive_hit,
-            cursor_distance < body_radius * 2.15,
+            interactive_near_strength,
             rest_hit,
         );
         let opacity_tau = if target_opacity < self.current_opacity {
@@ -1631,7 +1759,7 @@ impl CompanionEngine {
             0.0
         };
 
-        let cursor_presented_before_cat = if separate_cursor_overlay && should_draw_self_cursor {
+        let cursor_presented_before_cat = if separate_cursor_overlay && should_render_cursor_layer {
             if let Some(cursor_overlay) = cursor_overlay {
                 self.present_cursor_overlay(
                     cursor_overlay,
@@ -1667,7 +1795,7 @@ impl CompanionEngine {
             shadow.enabled = false;
         }
 
-        let include_cursor_in_cat = should_draw_self_cursor && !separate_cursor_overlay;
+        let include_cursor_in_cat = should_render_cursor_layer && !separate_cursor_overlay;
         let (screen_origin, logical_size) = if include_cursor_in_cat {
             compute_replace_canvas_rect(
                 motion_step.pet_pos,
@@ -1898,7 +2026,17 @@ fn should_yield_to_native_semantic_cursor(kind: CursorKind) -> bool {
             | CursorKind::ResizeEW
             | CursorKind::ResizeNWSE
             | CursorKind::ResizeNESW
+            | CursorKind::NotAllowed
     )
+}
+
+#[inline]
+fn smoothstep_range(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn damp(current: f32, target: f32, dt: f32, tau: f32) -> f32 {
@@ -1932,33 +2070,33 @@ fn quantize_i16(value: f32) -> i16 {
     }
 }
 
-fn occlusion_target_opacity(
+fn occlusion_target_opacity_smooth(
     config: &AppConfig,
-    hover_now: bool,
+    hover_strength: f32,
     interactive_hit: bool,
-    interactive_near: bool,
+    interactive_near_strength: f32,
     rest_hit: bool,
 ) -> f32 {
     let target = config.occlusion_opacity;
+    let rest_target = if rest_hit { target.max(0.45) } else { 1.0 };
     match config.occlusion_mode {
         OcclusionMode::Off | OcclusionMode::Dodge => 1.0,
         OcclusionMode::Fade => {
-            if hover_now || interactive_hit {
-                target
-            } else if rest_hit {
-                target.max(0.45)
-            } else {
-                1.0
-            }
+            let strength =
+                hover_strength
+                    .clamp(0.0, 1.0)
+                    .max(if interactive_hit { 1.0 } else { 0.0 });
+            let active_target = 1.0 + (target - 1.0) * strength;
+            active_target.min(rest_target)
         }
         OcclusionMode::DodgeAndFade => {
-            if hover_now || (interactive_hit && interactive_near) {
-                target
-            } else if rest_hit {
-                target.max(0.45)
+            let strength = hover_strength.clamp(0.0, 1.0).max(if interactive_hit {
+                interactive_near_strength.clamp(0.0, 1.0)
             } else {
-                1.0
-            }
+                0.0
+            });
+            let active_target = 1.0 + (target - 1.0) * strength;
+            active_target.min(rest_target)
         }
     }
 }
@@ -3223,7 +3361,16 @@ mod tests {
             "auto-shrink should damp rather than snap: {}",
             engine.current_shrink_mult
         );
-        assert!(max_pixel_alpha(cursor_overlay.last_frame_bytes()) > 240);
+        // Entering I-Beam smoothly begins retracting the custom pointer instead of hard-cutting it.
+        assert!(
+            cursor_overlay.is_visible(),
+            "custom pointer should animate its retract over the first I-Beam frame"
+        );
+        assert!(
+            engine.pointer_snapshot.presence > 0.1 && engine.pointer_snapshot.presence < 0.95,
+            "pointer presence should ease down on I-Beam entry: {}",
+            engine.pointer_snapshot.presence
+        );
 
         for _ in 0..10 {
             let _ = engine
@@ -3244,7 +3391,10 @@ mod tests {
             shrunk_pixels * 100 < baseline_pixels * 70,
             "IBeam shrink should reduce rendered cat footprint: baseline={baseline_pixels}, shrunk={shrunk_pixels}"
         );
-        assert!(max_pixel_alpha(cursor_overlay.last_frame_bytes()) > 240);
+        assert!(
+            !cursor_overlay.is_visible() && engine.pointer_snapshot.presence == 0.0,
+            "custom pointer should hide cleanly once retract finishes"
+        );
 
         cursor_ctrl.set_cursor_kind(CursorKind::Arrow);
         for _ in 0..3 {
@@ -3265,7 +3415,7 @@ mod tests {
             "IBeam shrink should hold briefly over line gaps: {}",
             engine.current_shrink_mult
         );
-        for _ in 0..13 {
+        for _ in 0..20 {
             let _ = engine
                 .tick_with_cursor_overlay(
                     input,
@@ -3279,6 +3429,10 @@ mod tests {
                 .expect("shrink recovery tick");
         }
         assert!(engine.current_shrink_mult > 0.99);
+        assert!(
+            cursor_overlay.is_visible() && max_pixel_alpha(cursor_overlay.last_frame_bytes()) > 240,
+            "custom pointer should bloom back to full opacity after leaving I-Beam"
+        );
 
         let body_center = engine.last_body_center;
         let hover_input = InputSnapshot {
@@ -3885,5 +4039,202 @@ mod tests {
             false,
             &[],
         ));
+    }
+
+    #[test]
+    fn yarn_semantic_yield_hysteresis_smooth_retract_preserves_roll_and_avoids_prehold_flinch() {
+        let mut cat_overlay = StubOverlay::new();
+        let mut cursor_overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo {
+            origin: Vec2::ZERO,
+            size: Vec2::new(1920.0, 1080.0),
+            dpi_scale: 1.0,
+            is_primary: true,
+        };
+        let mut pos = Vec2::new(500.0, 400.0);
+        let cfg = AppConfig {
+            pointer_style: PointerStyle::YarnBall,
+            occlusion_mode: OcclusionMode::DodgeAndFade,
+            occlusion_opacity: 0.30,
+            occlusion_on_hover: true,
+            occlusion_on_interactive_cursor: true,
+            ..Default::default()
+        };
+        let mut engine = CompanionEngine::new(cfg, None, pos);
+        assert_eq!(
+            engine.set_pointer_style(PointerStyle::YarnBall, &mut cursor_ctrl),
+            CursorMode::Replace
+        );
+
+        // Roll the yarn ball away from rest orientation.
+        for _ in 0..12 {
+            pos = pos + Vec2::new(5.0, 2.0);
+            let _ = engine
+                .tick_with_cursor_overlay(
+                    InputSnapshot {
+                        cursor_pos: pos,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut cat_overlay,
+                    Some(&mut cursor_overlay),
+                    &mut cursor_ctrl,
+                )
+                .expect("roll tick");
+        }
+
+        // Pressing left mouse button on the yarn ball must NOT make the cat flinch/fade during
+        // the first 160ms before hold-grab engages.
+        let opacity_before_press = engine.current_opacity;
+        for i in 0..8 {
+            let _ = engine
+                .tick_with_cursor_overlay(
+                    InputSnapshot {
+                        cursor_pos: pos,
+                        buttons: petxcursor_core::MouseButtons {
+                            left: true,
+                            ..Default::default()
+                        },
+                        just_pressed: petxcursor_core::MouseButtons {
+                            left: i == 0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut cat_overlay,
+                    Some(&mut cursor_overlay),
+                    &mut cursor_ctrl,
+                )
+                .expect("pre-hold press tick");
+        }
+        assert!(
+            engine.current_opacity >= opacity_before_press - 0.02,
+            "pressing toy should not make cat flinch-fade before hold starts: before={opacity_before_press}, now={}",
+            engine.current_opacity
+        );
+
+        // Enter text (IBeam): native cursor restores immediately while yarn smoothly retracts.
+        let matrix_before_ibeam = engine.pointer_snapshot.yarn_matrix;
+        assert_ne!(
+            matrix_before_ibeam,
+            petxcursor_core::pointer_physics::YARN_REST_MATRIX
+        );
+        cursor_ctrl.set_cursor_kind(CursorKind::IBeam);
+        let _ = engine
+            .tick_with_cursor_overlay(
+                InputSnapshot {
+                    cursor_pos: pos,
+                    ..Default::default()
+                },
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut cat_overlay,
+                Some(&mut cursor_overlay),
+                &mut cursor_ctrl,
+            )
+            .expect("ibeam enter tick");
+        assert!(!cursor_ctrl.is_system_cursor_hidden());
+        assert!(cursor_overlay.is_visible());
+        assert!(engine.pointer_snapshot.presence < 0.9 && engine.pointer_snapshot.presence > 0.1);
+
+        for _ in 0..16 {
+            let _ = engine
+                .tick_with_cursor_overlay(
+                    InputSnapshot {
+                        cursor_pos: pos,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut cat_overlay,
+                    Some(&mut cursor_overlay),
+                    &mut cursor_ctrl,
+                )
+                .expect("ibeam settle tick");
+        }
+        assert!(!cursor_overlay.is_visible());
+        assert_eq!(engine.pointer_snapshot.presence, 0.0);
+        assert_eq!(
+            engine.pointer_snapshot.yarn_matrix, matrix_before_ibeam,
+            "3D yarn orientation must be preserved across semantic cursor yield"
+        );
+
+        // Brief 1-frame Arrow flicker (text line gap) must NOT flicker the yarn ball back!
+        cursor_ctrl.set_cursor_kind(CursorKind::Arrow);
+        let _ = engine
+            .tick_with_cursor_overlay(
+                InputSnapshot {
+                    cursor_pos: pos + Vec2::new(2.0, 2.0),
+                    ..Default::default()
+                },
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut cat_overlay,
+                Some(&mut cursor_overlay),
+                &mut cursor_ctrl,
+            )
+            .expect("line gap flicker tick");
+        assert!(
+            !cursor_ctrl.is_system_cursor_hidden() && !cursor_overlay.is_visible(),
+            "tiny text line gap should hold semantic yield without flickering"
+        );
+
+        // Decisively moving away (>36px) exits hysteresis immediately and blooms yarn back in
+        // with its 3D roll orientation preserved!
+        let away = pos + Vec2::new(60.0, 0.0);
+        let _ = engine
+            .tick_with_cursor_overlay(
+                InputSnapshot {
+                    cursor_pos: away,
+                    ..Default::default()
+                },
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut cat_overlay,
+                Some(&mut cursor_overlay),
+                &mut cursor_ctrl,
+            )
+            .expect("fast exit tick");
+        assert!(cursor_ctrl.is_system_cursor_hidden());
+        assert!(cursor_overlay.is_visible());
+        assert!(engine.pointer_snapshot.presence > 0.0 && engine.pointer_snapshot.presence < 1.0);
+        assert_ne!(
+            engine.pointer_snapshot.yarn_matrix,
+            petxcursor_core::pointer_physics::YARN_REST_MATRIX
+        );
+
+        // Hovering a link (PointingHand) activates smooth hover_emphasis.
+        cursor_ctrl.set_cursor_kind(CursorKind::PointingHand);
+        for _ in 0..16 {
+            let _ = engine
+                .tick_with_cursor_overlay(
+                    InputSnapshot {
+                        cursor_pos: away,
+                        ..Default::default()
+                    },
+                    screen,
+                    true,
+                    1.0 / 60.0,
+                    &mut cat_overlay,
+                    Some(&mut cursor_overlay),
+                    &mut cursor_ctrl,
+                )
+                .expect("pointing hand tick");
+        }
+        assert!(
+            engine.pointer_snapshot.hover_emphasis > 0.9,
+            "PointingHand should smoothly emphasize the custom pointer: {}",
+            engine.pointer_snapshot.hover_emphasis
+        );
     }
 }

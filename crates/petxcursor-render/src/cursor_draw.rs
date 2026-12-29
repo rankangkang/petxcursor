@@ -40,6 +40,9 @@ pub fn draw_cursor(pixmap: &mut Pixmap, params: &CursorDrawParams, dpi: f32) {
     }
     let pointer_scale = finite_or(params.pointer_scale, 1.0).clamp(0.70, 1.60);
     let morph_t = finite_or(params.morph_t, 0.0).clamp(0.0, 1.0);
+    let presence = finite_or(params.physics.presence, 1.0).clamp(0.0, 1.0);
+    let presence_alpha = smoothstep(presence);
+    let presence_scale = finite_or(params.physics.presence_scale, 1.0).clamp(0.35, 1.15);
     let has_shape = !params.shape_rows.is_empty();
 
     match params.style {
@@ -52,7 +55,17 @@ pub fn draw_cursor(pixmap: &mut Pixmap, params: &CursorDrawParams, dpi: f32) {
         }
         PointerStyle::SoftDot => {
             if morph_t <= 0.02 || !has_shape {
-                draw_soft_dot(pixmap, hx, hy, dpi, pointer_scale, &params.physics, 1.0);
+                if presence_alpha >= 0.01 {
+                    draw_soft_dot(
+                        pixmap,
+                        hx,
+                        hy,
+                        dpi,
+                        pointer_scale * presence_scale,
+                        &params.physics,
+                        presence_alpha,
+                    );
+                }
             } else {
                 draw_semantic_scanlines(pixmap, hx, hy, params, dpi, 1.0);
             }
@@ -60,13 +73,15 @@ pub fn draw_cursor(pixmap: &mut Pixmap, params: &CursorDrawParams, dpi: f32) {
         PointerStyle::LaserDot | PointerStyle::YarnBall | PointerStyle::Bone => {
             let morphing = morph_t > 0.02 && has_shape;
             if !morphing {
-                draw_toy(pixmap, hx, hy, dpi, params, 1.0, 1.0);
+                if presence_alpha >= 0.01 {
+                    draw_toy(pixmap, hx, hy, dpi, params, presence_alpha, presence_scale);
+                }
                 return;
             }
 
             let semantic_t = smoothstep(morph_t);
-            let toy_alpha = 1.0 - semantic_t;
-            let toy_scale = (1.0 - 0.25 * morph_t).clamp(0.75, 1.0);
+            let toy_alpha = (1.0 - semantic_t) * presence_alpha;
+            let toy_scale = ((1.0 - 0.25 * morph_t) * presence_scale).clamp(0.35, 1.15);
             if toy_alpha >= 0.02 {
                 draw_toy(pixmap, hx, hy, dpi, params, toy_alpha, toy_scale);
             }
@@ -136,7 +151,8 @@ fn draw_soft_dot(
     opacity: f32,
 ) {
     let press = finite_or(physics.press_scale, 1.0).clamp(0.5, 1.25);
-    let scale = pointer_scale * press * dpi;
+    let hover = finite_or(physics.hover_emphasis, 0.0).clamp(0.0, 1.0);
+    let scale = pointer_scale * press * (1.0 + 0.11 * hover) * dpi;
     let velocity = finite_vec(physics.velocity);
     let speed = velocity.length();
     let stretch = (speed / 1400.0).clamp(0.0, 0.16);
@@ -150,9 +166,9 @@ fn draw_soft_dot(
     // Neutral mid-graphite reads cleanly on both light pages and dark IDEs.
     let outer_r = 8.4 * scale;
     let stops = vec![
-        GradientStop::new(0.0, rgba(108, 110, 114, 0.50, opacity)),
-        GradientStop::new(0.52, rgba(108, 110, 114, 0.42, opacity)),
-        GradientStop::new(0.76, rgba(108, 110, 114, 0.14, opacity)),
+        GradientStop::new(0.0, rgba(108, 110, 114, 0.50 + 0.06 * hover, opacity)),
+        GradientStop::new(0.52, rgba(108, 110, 114, 0.42 + 0.06 * hover, opacity)),
+        GradientStop::new(0.76, rgba(108, 110, 114, 0.14 + 0.04 * hover, opacity)),
         GradientStop::new(1.0, rgba(108, 110, 114, 0.0, opacity)),
     ];
     if let (Some(path), Some(shader)) = (
@@ -178,6 +194,19 @@ fn draw_soft_dot(
             Transform::identity(),
             None,
         );
+    }
+
+    if hover > 0.01 {
+        if let Some(path) = transformed_circle(outer_r * 0.84, xf) {
+            stroke_path(
+                pixmap,
+                &path,
+                rgba(130, 134, 140, 0.28 * hover, opacity),
+                1.05 * dpi,
+                false,
+                Transform::identity(),
+            );
+        }
     }
 
     let pulse = finite_or(physics.release_pulse, 0.0).clamp(0.0, 1.0);
@@ -206,13 +235,16 @@ fn draw_laser_dot(
     opacity: f32,
 ) {
     let press = finite_or(physics.press_scale, 1.0).clamp(0.5, 1.25);
+    let presence = finite_or(physics.presence, 1.0).clamp(0.0, 1.0);
+    let hover = finite_or(physics.hover_emphasis, 0.0).clamp(0.0, 1.0);
     let s = pointer_scale * press;
     let boost = finite_or(physics.click_energy, 0.0).clamp(0.0, 1.0);
     let velocity = finite_vec(physics.velocity);
     let speed = velocity.length();
 
     // Continuous optical motion-blur streak behind fast movement (no disconnected polka dots).
-    if speed > 60.0 {
+    let streak_opacity = opacity * presence.powf(1.5);
+    if speed > 60.0 && streak_opacity >= 0.02 {
         let angle = velocity.y.atan2(velocity.x);
         let (sin, cos) = angle.sin_cos();
         let streak_len = (speed / 750.0).clamp(0.0, 1.0) * 16.0 * s * dpi;
@@ -222,9 +254,9 @@ fn draw_laser_dot(
         let cy = hy - sin * streak_len * 0.42;
         let streak_xf = Transform::from_row(cos * rx, sin * rx, -sin * ry, cos * ry, cx, cy);
         let streak_stops = vec![
-            GradientStop::new(0.0, rgba(255, 52, 38, 0.44 + boost * 0.12, opacity)),
-            GradientStop::new(0.45, rgba(255, 22, 22, 0.16 + boost * 0.05, opacity)),
-            GradientStop::new(1.0, rgba(220, 0, 12, 0.0, opacity)),
+            GradientStop::new(0.0, rgba(255, 52, 38, 0.44 + boost * 0.12, streak_opacity)),
+            GradientStop::new(0.45, rgba(255, 22, 22, 0.16 + boost * 0.05, streak_opacity)),
+            GradientStop::new(1.0, rgba(220, 0, 12, 0.0, streak_opacity)),
         ];
         if let (Some(path), Some(shader)) = (
             transformed_circle(1.0, streak_xf),
@@ -253,12 +285,21 @@ fn draw_laser_dot(
     }
 
     // Realistic 650nm optical laser dot: smooth exponential bloom + blinding white-hot pinpoint core.
-    let bloom_r = (13.5 + boost * 2.5) * s * dpi;
+    let bloom_r = (13.5 + boost * 2.5 + hover * 1.6) * s * dpi;
     let bloom_stops = vec![
         GradientStop::new(0.0, rgba(255, 255, 255, 1.0, opacity)),
-        GradientStop::new(0.09 + boost * 0.02, rgba(255, 240, 234, 0.98, opacity)),
-        GradientStop::new(0.18 + boost * 0.02, rgba(255, 58, 42, 0.94, opacity)),
-        GradientStop::new(0.34, rgba(255, 22, 22, 0.46 + boost * 0.10, opacity)),
+        GradientStop::new(
+            0.09 + boost * 0.02 + hover * 0.015,
+            rgba(255, 240, 234, 0.98, opacity),
+        ),
+        GradientStop::new(
+            0.18 + boost * 0.02 + hover * 0.015,
+            rgba(255, 58, 42, 0.94, opacity),
+        ),
+        GradientStop::new(
+            0.34,
+            rgba(255, 22, 22, 0.46 + boost * 0.10 + hover * 0.06, opacity),
+        ),
         GradientStop::new(0.58, rgba(235, 8, 18, 0.15 + boost * 0.05, opacity)),
         GradientStop::new(0.82, rgba(215, 0, 12, 0.04, opacity)),
         GradientStop::new(1.0, rgba(200, 0, 10, 0.0, opacity)),
@@ -287,6 +328,20 @@ fn draw_laser_dot(
             Transform::identity(),
             None,
         );
+    }
+
+    if hover > 0.01 {
+        let ring_r = (6.8 + 0.6 * hover) * s * dpi;
+        if let Some(ring_path) = PathBuilder::from_circle(hx, hy, ring_r) {
+            stroke_path(
+                pixmap,
+                &ring_path,
+                rgba(255, 88, 72, 0.28 * hover, opacity),
+                0.95 * dpi,
+                false,
+                Transform::identity(),
+            );
+        }
     }
 }
 
@@ -333,6 +388,9 @@ fn draw_yarn_ball(
     physics: &PointerPhysicsSnapshot,
     opacity: f32,
 ) {
+    let presence = finite_or(physics.presence, 1.0).clamp(0.0, 1.0);
+    let hover = finite_or(physics.hover_emphasis, 0.0).clamp(0.0, 1.0);
+    let s = s * (1.0 + 0.065 * hover);
     let radius = YARN_RADIUS * s * dpi;
     if !radius.is_finite() || radius <= 0.0 {
         return;
@@ -353,27 +411,33 @@ fn draw_yarn_ball(
     let paper = rgba(PAPER.0, PAPER.1, PAPER.2, 1.0, opacity);
 
     // 1. Soft elliptical ground shadow under the ball and wavy thread.
-    if let Some(path) = transformed_circle(
-        radius * 1.12,
-        Transform::from_row(
-            sqx * 1.18,
-            0.0,
-            0.0,
-            sqy * 0.42,
-            hx + 1.8 * s * dpi,
-            hy + radius * 0.88,
-        ),
-    ) {
-        fill_path(
-            pixmap,
-            &path,
-            rgba(20, 20, 22, 0.13, opacity),
-            Transform::identity(),
-        );
+    let shadow_opacity = opacity * presence * (1.0 - 0.22 * hover);
+    if shadow_opacity > 0.01 {
+        if let Some(path) = transformed_circle(
+            radius * (1.12 - 0.06 * hover),
+            Transform::from_row(
+                sqx * 1.18,
+                0.0,
+                0.0,
+                sqy * 0.42,
+                hx + 1.8 * s * dpi,
+                hy + radius * 0.88 + 1.0 * hover * dpi,
+            ),
+        ) {
+            fill_path(
+                pixmap,
+                &path,
+                rgba(20, 20, 22, 0.13, shadow_opacity),
+                Transform::identity(),
+            );
+        }
     }
 
     // 2. Wavy S-curve trailing yarn thread with white sticker halo.
-    let tail = finite_vec_or(physics.tail_offset, YARN_TAIL_FALLBACK);
+    // Smoothly tucks inward toward the ball center while retracting for a semantic cursor.
+    let tail_retract = 0.28 + 0.72 * smoothstep(presence);
+    let thread_opacity = opacity * (0.20 + 0.80 * presence);
+    let tail = finite_vec_or(physics.tail_offset, YARN_TAIL_FALLBACK) * tail_retract;
     let tail_len = tail.length();
     let tail_dir = if tail_len > 1e-4 {
         tail * (1.0 / tail_len)
@@ -401,7 +465,7 @@ fn draw_yarn_ball(
         stroke_path(
             pixmap,
             &thread,
-            paper,
+            rgba(PAPER.0, PAPER.1, PAPER.2, 1.0, thread_opacity),
             3.9 * s * dpi,
             true,
             Transform::identity(),
@@ -409,7 +473,7 @@ fn draw_yarn_ball(
         stroke_path(
             pixmap,
             &thread,
-            yarn_gold,
+            rgba(233, 181, 58, 1.0, thread_opacity),
             1.85 * s * dpi,
             true,
             Transform::identity(),
@@ -520,6 +584,16 @@ fn draw_yarn_ball(
         false,
         Transform::identity(),
     );
+    if hover > 0.01 {
+        stroke_path(
+            pixmap,
+            &sphere_path,
+            rgba(255, 245, 205, 0.38 * hover, opacity),
+            1.15 * dpi,
+            false,
+            Transform::identity(),
+        );
+    }
 }
 
 fn draw_bone(
@@ -532,15 +606,19 @@ fn draw_bone(
     opacity: f32,
 ) {
     let press = finite_or(physics.press_scale, 1.0).clamp(0.5, 1.25);
-    let unit = s * press * dpi;
+    let presence = finite_or(physics.presence, 1.0).clamp(0.0, 1.0);
+    let hover = finite_or(physics.hover_emphasis, 0.0).clamp(0.0, 1.0);
+    let unit = s * press * (1.0 + 0.055 * hover) * dpi;
     if !unit.is_finite() || unit <= 0.0 {
         return;
     }
     let tilt = finite_or(physics.bone_tilt, 0.0).clamp(-1.0, 1.0);
-    let angle = BONE_REST_ANGLE + tilt;
+    let retract_twist = -(1.0 - smoothstep(presence)) * 0.28;
+    let hover_perk = 0.11 * hover;
+    let angle = BONE_REST_ANGLE + tilt + retract_twist + hover_perk;
     let (sin, cos) = angle.sin_cos();
     let xf = Transform::from_row(cos, sin, -sin, cos, hx, hy);
-    let shadow_xf = Transform::from_row(cos, sin, -sin, cos, hx, hy + 1.3 * unit);
+    let shadow_xf = Transform::from_row(cos, sin, -sin, cos, hx, hy + (1.3 + 0.6 * hover) * unit);
 
     let Some(outline) = bone_path(unit, 1.35 * unit) else {
         return;
@@ -549,7 +627,12 @@ fn draw_bone(
         return;
     };
 
-    fill_path(pixmap, &outline, rgba(20, 20, 22, 0.16, opacity), shadow_xf);
+    fill_path(
+        pixmap,
+        &outline,
+        rgba(20, 20, 22, 0.16 * (1.0 - 0.20 * hover), opacity * presence),
+        shadow_xf,
+    );
     fill_path(
         pixmap,
         &outline,
@@ -853,6 +936,90 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pointer_presence_retract_fades_cleanly_and_hover_emphasis_stays_in_bounds() {
+        for style in [
+            PointerStyle::SoftDot,
+            PointerStyle::LaserDot,
+            PointerStyle::YarnBall,
+            PointerStyle::Bone,
+        ] {
+            let mut full = Pixmap::new(96, 96).expect("full pixmap");
+            let mut mid = Pixmap::new(96, 96).expect("mid pixmap");
+            let mut hidden = Pixmap::new(96, 96).expect("hidden pixmap");
+            let mut hovered = Pixmap::new(96, 96).expect("hovered pixmap");
+
+            let base_params = |physics: PointerPhysicsSnapshot| CursorDrawParams {
+                hotspot_pos: Vec2::new(48.0, 48.0),
+                style,
+                pointer_scale: 1.0,
+                dot_radius: 5.0,
+                dot_rim: 2.5,
+                morph_t: 0.0,
+                shape_rows: Vec::new(),
+                physics,
+            };
+
+            draw_cursor(
+                &mut full,
+                &base_params(PointerPhysicsSnapshot::default()),
+                1.0,
+            );
+            draw_cursor(
+                &mut mid,
+                &base_params(PointerPhysicsSnapshot {
+                    presence: 0.5,
+                    presence_scale: 0.72,
+                    ..Default::default()
+                }),
+                1.0,
+            );
+            draw_cursor(
+                &mut hidden,
+                &base_params(PointerPhysicsSnapshot {
+                    presence: 0.0,
+                    presence_scale: 0.42,
+                    ..Default::default()
+                }),
+                1.0,
+            );
+            draw_cursor(
+                &mut hovered,
+                &base_params(PointerPhysicsSnapshot {
+                    hover_emphasis: 1.0,
+                    ..Default::default()
+                }),
+                1.0,
+            );
+
+            let alpha_sum = |pm: &Pixmap| -> u64 {
+                pm.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| p[3] as u64)
+                    .sum()
+            };
+            let full_sum = alpha_sum(&full);
+            let mid_sum = alpha_sum(&mid);
+            let hidden_sum = alpha_sum(&hidden);
+            let hovered_sum = alpha_sum(&hovered);
+
+            assert!(
+                full_sum > mid_sum && mid_sum > 0,
+                "{style:?}: full={full_sum}, mid={mid_sum}"
+            );
+            assert_eq!(
+                hidden_sum, 0,
+                "{style:?} should be completely transparent at presence=0"
+            );
+            assert!(
+                hovered_sum > full_sum,
+                "{style:?} hover emphasis should gently enrich pointer"
+            );
         }
     }
 }

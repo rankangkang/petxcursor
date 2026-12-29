@@ -321,51 +321,56 @@ where
 
     let cb_clone = Rc::clone(&callback);
     let block = RcBlock::new(move |timer_ptr: NonNull<NSTimer>| {
-        let timer = unsafe { timer_ptr.as_ref() };
+        // Drain Objective-C autoreleased temporaries (NSDate, NSCursor, CATransaction, etc.)
+        // on every timer tick; Accessory apps without active window NSEvents otherwise accumulate
+        // them until the next AppKit event arrives.
+        objc2::rc::autoreleasepool(|_| {
+            let timer = unsafe { timer_ptr.as_ref() };
 
-        if EXIT_REQUESTED.load(Ordering::SeqCst) {
-            emergency_restore_system_cursor();
-            timer.invalidate();
-            stop_ns_app(&app_retained);
-            return;
-        }
+            if EXIT_REQUESTED.load(Ordering::SeqCst) {
+                emergency_restore_system_cursor();
+                timer.invalidate();
+                stop_ns_app(&app_retained);
+                return;
+            }
 
-        let next_remaining = {
-            let Ok(mut f) = cb_clone.try_borrow_mut() else {
+            let next_remaining = {
+                let Ok(mut f) = cb_clone.try_borrow_mut() else {
+                    return;
+                };
+                let control = (f.on_tick)();
+                if control.should_exit || EXIT_REQUESTED.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    let target = tick_interval(control.next_interval_ms);
+                    let now = Instant::now();
+                    if control.next_interval_ms != f.last_interval_ms {
+                        f.next_deadline = now + target;
+                    } else {
+                        f.next_deadline += target;
+                        if now.saturating_duration_since(f.next_deadline) > target * 2 {
+                            f.next_deadline = now + target;
+                        }
+                    }
+                    f.last_interval_ms = control.next_interval_ms;
+                    Some(
+                        f.next_deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    )
+                }
+            };
+
+            let Some(remaining) = next_remaining else {
+                emergency_restore_system_cursor();
+                timer.invalidate();
+                stop_ns_app(&app_retained);
                 return;
             };
-            let control = (f.on_tick)();
-            if control.should_exit || EXIT_REQUESTED.load(Ordering::SeqCst) {
-                None
-            } else {
-                let target = tick_interval(control.next_interval_ms);
-                let now = Instant::now();
-                if control.next_interval_ms != f.last_interval_ms {
-                    f.next_deadline = now + target;
-                } else {
-                    f.next_deadline += target;
-                    if now.saturating_duration_since(f.next_deadline) > target * 2 {
-                        f.next_deadline = now + target;
-                    }
-                }
-                f.last_interval_ms = control.next_interval_ms;
-                Some(
-                    f.next_deadline
-                        .saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(1)),
-                )
-            }
-        };
 
-        let Some(remaining) = next_remaining else {
-            emergency_restore_system_cursor();
-            timer.invalidate();
-            stop_ns_app(&app_retained);
-            return;
-        };
-
-        let next_fire = NSDate::dateWithTimeIntervalSinceNow(remaining.as_secs_f64());
-        timer.setFireDate(&next_fire);
+            let next_fire = NSDate::dateWithTimeIntervalSinceNow(remaining.as_secs_f64());
+            timer.setFireDate(&next_fire);
+        });
     });
 
     let initial_secs = initial_deadline
