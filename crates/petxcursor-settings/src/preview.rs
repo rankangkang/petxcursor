@@ -1,5 +1,5 @@
 use crate::i18n::{clip_label, direction_short_label, Lang};
-use crate::theme::palette;
+use crate::theme::{layout, palette};
 use crate::widgets::{
     icon_circle_button, paint_chevron_icon, paint_direction_arrow_icon, paint_play_pause_icon,
     pill_button, pointer_style_picker, segmented_control, studio_slider,
@@ -387,16 +387,20 @@ impl PetPreviewState {
 
         let avail = ui.available_size();
         let right_w = 408.0_f32.min((avail.x * 0.44).max(340.0));
-        let col_gap = 34.0_f32;
+        let col_gap = 32.0_f32;
         let left_w = (avail.x - right_w - col_gap).max(340.0);
+        let stage_col_h = avail.y.max(440.0);
 
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
             // LEFT COLUMN: Hero 22° Turntable Stage
             ui.allocate_ui_with_layout(
-                EguiVec2::new(left_w, avail.y.max(460.0)),
-                egui::Layout::top_down(egui::Align::Center),
+                EguiVec2::new(left_w, stage_col_h),
+                egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    let stage_events = self.render_hero_stage(ui, pack, config, lang, dt, left_w);
+                    let stage_events =
+                        self.render_hero_stage(ui, pack, config, lang, dt, left_w, stage_col_h);
                     events.action = stage_events.action;
                     events.config_changed = stage_events.config_changed;
                 },
@@ -406,9 +410,15 @@ impl PetPreviewState {
 
             // RIGHT COLUMN: 16 Action Pills, Transport, Scrubber, 8-Dir Compass, Speed & Show Bones
             ui.allocate_ui_with_layout(
-                EguiVec2::new(right_w, avail.y.max(460.0)),
+                EguiVec2::new(right_w, stage_col_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
+                    // Optically center the inspector controls beside the turntable stage.
+                    let est_inspector_h = 398.0_f32;
+                    let top_pad = ((stage_col_h - est_inspector_h) * 0.42).max(0.0);
+                    if top_pad > 0.0 {
+                        ui.add_space(top_pad);
+                    }
                     if let Some(act) = self.render_inspector_panel(ui, pack, lang, right_w) {
                         events.action = Some(act);
                     }
@@ -424,6 +434,7 @@ impl PetPreviewState {
         events
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_hero_stage(
         &mut self,
         ui: &mut Ui,
@@ -432,6 +443,7 @@ impl PetPreviewState {
         lang: Lang,
         dt: f32,
         col_w: f32,
+        col_h: f32,
     ) -> StageEvents {
         let mut events = StageEvents::default();
         let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
@@ -439,69 +451,89 @@ impl PetPreviewState {
             self.reset_occlusion_feedback();
         }
 
-        // Top-left subtle stage mode switch: Inspect | Live (only procedural supports full Live CatController).
-        ui.horizontal(|ui| {
-            if is_procedural {
-                let mut mode = self.mode;
-                if segmented_control(
-                    ui,
-                    &mut mode,
-                    &[
-                        (StageMode::Inspect, lang.t("检视", "Inspect")),
-                        (StageMode::Live, lang.t("互动舞台", "Live stage")),
-                    ],
-                    34.0,
-                ) {
-                    self.mode = mode;
-                    if mode == StageMode::Live {
-                        self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
-                        self.controller.set_bounds(440.0, 340.0);
+        let top_start_y = ui.cursor().min.y;
+
+        // Top control header: left-aligned `Inspect | Live` & pointer picker, right-aligned pet name.
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            ui.spacing_mut().item_spacing = EguiVec2::new(8.0, 6.0);
+
+            ui.horizontal(|ui| {
+                ui.set_min_height(layout::CONTROL_H);
+                if is_procedural {
+                    let mut mode = self.mode;
+                    if segmented_control(
+                        ui,
+                        &mut mode,
+                        &[
+                            (StageMode::Inspect, lang.t("检视", "Inspect")),
+                            (StageMode::Live, lang.t("互动舞台", "Live stage")),
+                        ],
+                        layout::CONTROL_H,
+                    ) {
+                        self.mode = mode;
+                        if mode == StageMode::Live {
+                            self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
+                            self.controller.set_bounds(440.0, 340.0);
+                        }
+                        self.reset_occlusion_feedback();
                     }
-                    self.reset_occlusion_feedback();
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let coat_name = if lang.is_zh() {
-                    pack.manifest
-                        .meta
-                        .name_zh
-                        .as_deref()
-                        .unwrap_or(&pack.manifest.meta.name)
-                } else {
-                    &pack.manifest.meta.name
-                };
-                ui.label(
-                    egui::RichText::new(coat_name)
-                        .size(13.0)
-                        .color(palette::INK_MUTED),
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let coat_name = if lang.is_zh() {
+                        pack.manifest
+                            .meta
+                            .name_zh
+                            .as_deref()
+                            .unwrap_or(&pack.manifest.meta.name)
+                    } else {
+                        &pack.manifest.meta.name
+                    };
+                    ui.label(
+                        egui::RichText::new(coat_name)
+                            .size(13.0)
+                            .color(palette::INK_MUTED),
+                    );
+                });
             });
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(lang.t("指针样式", "Pointer style"))
+                    .size(12.0)
+                    .color(palette::INK_MUTED),
+            );
+            if pointer_style_picker(ui, &mut config.pointer_style, lang, true) {
+                events.config_changed = true;
+                self.reset_live_hold();
+                self.pointer_physics.reset(self.sim_cursor_local);
+                self.pointer_snapshot = PointerPhysicsSnapshot::default();
+                self.cursor_morph.set_progress(0.0);
+            }
         });
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(lang.t("指针样式", "Pointer style"))
-                .size(12.0)
-                .color(palette::INK_MUTED),
-        );
-        if pointer_style_picker(ui, &mut config.pointer_style, lang, true) {
-            events.config_changed = true;
-            self.reset_live_hold();
-            self.pointer_physics.reset(self.sim_cursor_local);
-            self.pointer_snapshot = PointerPhysicsSnapshot::default();
-            self.cursor_morph.set_progress(0.0);
-        }
         let live_active = self.mode == StageMode::Live && is_procedural;
 
-        ui.add_space(4.0);
-
+        let chrome_used_h = (ui.cursor().min.y - top_start_y).max(0.0);
+        let hint_reserve_h = 28.0_f32;
         let stage_logical = (440u32, 340u32);
         let stage_dpi = 2.0f32;
-        let stage_w = col_w.clamp(320.0, 560.0);
-        let stage_h =
-            (stage_w * (stage_logical.1 as f32 / stage_logical.0 as f32)).clamp(260.0, 430.0);
+        let aspect = stage_logical.1 as f32 / stage_logical.0 as f32;
+        let max_stage_h = (col_h - chrome_used_h - hint_reserve_h).max(220.0);
+        let stage_w = (max_stage_h / aspect).min(col_w).clamp(280.0, 560.0);
+        let stage_h = stage_w * aspect;
+        let stage_gap_top = ((max_stage_h - stage_h) * 0.42).max(4.0);
+        ui.add_space(stage_gap_top);
 
-        let (rect, response) =
-            ui.allocate_exact_size(EguiVec2::new(stage_w, stage_h), Sense::click_and_drag());
+        let stage_pad_x = ((col_w - stage_w) * 0.5).max(0.0);
+        let (rect, response) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if stage_pad_x > 0.0 {
+                    ui.add_space(stage_pad_x);
+                }
+                ui.allocate_exact_size(EguiVec2::new(stage_w, stage_h), Sense::click_and_drag())
+            })
+            .inner;
 
         // Map screen pointer to logical stage coordinates.
         let to_logical = |pos: Pos2| -> Vec2 {
@@ -879,7 +911,7 @@ impl PetPreviewState {
             );
         }
 
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let hint = if self.mode == StageMode::Live {
             lang.t(
                 "移动跟随 · 点击三连拍爪 · 拖拽伸懒腰 · 摇晃呼噜/摔倒 · 滚轮翻滚",
@@ -891,10 +923,16 @@ impl PetPreviewState {
                 "Drag to orbit 360° · Click to paw · Explore all 16 actions & bones",
             )
         };
-        ui.label(
-            egui::RichText::new(hint)
-                .size(12.0)
-                .color(palette::INK_MUTED),
+        ui.allocate_ui_with_layout(
+            EguiVec2::new(col_w, 20.0),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(hint)
+                        .size(12.0)
+                        .color(palette::INK_MUTED),
+                );
+            },
         );
 
         events
@@ -910,9 +948,12 @@ impl PetPreviewState {
         let mut emitted = None;
         let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
 
+        // Keep explicit vertical gaps predictable by zeroing outer item_spacing.y.
+        ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+
         // 1. All 16 Action Pills in a clean wrapping cloud (matching `06-spritesheet-player.png`).
-        ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 6.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 6.0);
             for clip in STUDIO_CLIPS {
                 let selected = self.clip == clip;
                 let label = clip_label(clip, lang);
@@ -923,13 +964,15 @@ impl PetPreviewState {
             }
         });
 
-        ui.add_space(18.0);
+        ui.add_space(20.0);
 
-        // 2. Transport row: Circular `<`, `Play/Pause`, `>` buttons + tabular Frame X of N.
+        // 2. Transport row: Circular `<`, `Play/Pause`, `>` left + flush-right tabular Frame X of N.
         let count = self.frame_count(pack).max(1);
         let current_idx = self.current_frame_index(pack);
 
         ui.horizontal(|ui| {
+            ui.set_width(panel_w);
+            ui.set_min_height(38.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             if icon_circle_button(ui, 38.0, false, |p, c, r, col| {
                 paint_chevron_icon(p, c, r, col, false);
@@ -968,36 +1011,40 @@ impl PetPreviewState {
                 self.step_frame(pack, 1);
             }
 
-            ui.add_space(8.0);
             let counter = if lang.is_zh() {
                 format!("第 {} / {} 帧", current_idx + 1, count)
             } else {
                 format!("Frame {} of {}", current_idx + 1, count)
             };
-            ui.label(
-                egui::RichText::new(counter)
-                    .size(13.5)
-                    .color(palette::INK_MUTED),
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(counter)
+                        .size(13.0)
+                        .color(palette::INK_MUTED),
+                );
+            });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
-        // 3. Slim studio frame scrubber (`#CFCFCC` 6px track, `#050505` thumb with `#F6F6F3` ring).
+        // 3. Slim studio frame scrubber spanning the exact inspector width.
         let mut frame_f = current_idx as f32;
         let max_f = (count.saturating_sub(1)).max(1) as f32;
-        if studio_slider(ui, &mut frame_f, 0.0..=max_f, 1.0, panel_w - 4.0, false).changed() {
+        if studio_slider(ui, &mut frame_f, 0.0..=max_f, 1.0, panel_w, false).changed() {
             self.mode = StageMode::Inspect;
             self.set_manual_frame(pack, frame_f.round() as usize);
         }
 
-        ui.add_space(18.0);
+        ui.add_space(22.0);
 
-        // 4. Bottom control cluster: 3×3 Circular 8-Direction Vector Compass + Speed & Show Bones.
+        // 4. Bottom control cluster: 3×3 Circular 8-Direction Vector Compass + vertically centered Speed & Show Bones.
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
             // Left: 3×3 Circular Vector Arrow Compass (`#dirs`)
             let cell = 38.0_f32;
             let gap = 6.0_f32;
+            let compass_h = cell * 3.0 + gap * 2.0;
             let grid_dirs: [[Option<(Direction8, f32)>; 3]; 3] = [
                 [
                     Some((Direction8::NorthWest, -3.0 * FRAC_PI_4)),
@@ -1047,9 +1094,18 @@ impl PetPreviewState {
 
             ui.add_space(24.0);
 
-            // Right: Speed pills (`0.25x`, `0.5x`, `1x`) + `Show bones` amber toggle pill.
+            // Right: Speed pills (`0.25x`, `0.5x`, `1x`) + `Show bones` amber toggle pill,
+            // optically centered against the 126px-tall 3×3 compass.
+            let right_stack_h = if is_procedural {
+                layout::CONTROL_H * 2.0 + 10.0
+            } else {
+                layout::CONTROL_H
+            };
+            let right_top_pad = ((compass_h - right_stack_h) * 0.5).max(0.0);
+
             ui.vertical(|ui| {
-                ui.add_space(14.0);
+                ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+                ui.add_space(right_top_pad);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (preset, label) in [(0.25_f32, "0.25x"), (0.5, "0.5x"), (1.0, "1x")] {
@@ -1060,9 +1116,8 @@ impl PetPreviewState {
                     }
                 });
 
-                ui.add_space(10.0);
-
                 if is_procedural {
+                    ui.add_space(10.0);
                     let bones_label = lang.t("显示骨骼", "Show bones");
                     if pill_button(ui, bones_label, self.show_bones).clicked() {
                         self.show_bones = !self.show_bones;

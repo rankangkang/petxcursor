@@ -1,5 +1,6 @@
+use crate::fonts;
 use crate::i18n::Lang;
-use crate::theme::palette;
+use crate::theme::{layout, palette};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
     StrokeKind, TextureId, Ui, Vec2,
@@ -55,12 +56,93 @@ pub fn draw_cat_logo_mark(painter: &Painter, rect: Rect) {
 
 /// Borderless warm studio pill button (`#F6F6F3` inactive, `#E9B53A` amber active).
 pub fn pill_button(ui: &mut Ui, label: &str, active: bool) -> Response {
-    pill_button_sized(ui, label, active, 34.0, 14.0, 13.5)
+    pill_button_sized(ui, label, active, layout::CONTROL_H, 14.0, 13.5)
 }
 
 /// Compact borderless warm pill button for secondary toolbars & tags.
 pub fn compact_pill_button(ui: &mut Ui, label: &str, active: bool) -> Response {
-    pill_button_sized(ui, label, active, 30.0, 12.0, 12.5)
+    pill_button_sized(ui, label, active, layout::COMPACT_CONTROL_H, 12.0, 12.5)
+}
+
+/// Header-height borderless warm pill button (matches circular header controls cleanly).
+pub fn header_pill_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    pill_button_sized(ui, label, active, layout::HEADER_CONTROL_H, 12.0, 12.5)
+}
+
+/// Centers a fixed-max-width column cleanly without introducing accidental `item_spacing.x` shift.
+pub fn centered_column(ui: &mut Ui, max_w: f32, add_contents: impl FnOnce(&mut Ui)) {
+    let avail_w = ui.available_width();
+    let col_w = max_w.min(avail_w).max(0.0);
+    let pad_x = ((avail_w - col_w) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if pad_x > 0.0 {
+            ui.add_space(pad_x);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            add_contents(ui);
+        });
+    });
+}
+
+/// Renders text using a real Medium weight family when `bold` is true,
+/// avoiding blurry horizontal double-draw fake bold on Retina displays.
+pub fn paint_text_weighted(
+    painter: &Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    bold: bool,
+) {
+    let resolved = if bold {
+        fonts::medium_font(font.size)
+    } else {
+        font
+    };
+    painter.text(pos, align, text, resolved, color);
+}
+
+/// Paints single-line text truncated cleanly with `…` if wider than `max_width`.
+pub fn paint_truncated_text(
+    painter: &Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) {
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_width || max_width <= 8.0 {
+        painter.galley(align.anchor_size(pos, full.size()).min, full, color);
+        return;
+    }
+
+    let ellipsis = "…";
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = ellipsis.to_owned();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push_str(ellipsis);
+        let g = painter.layout_no_wrap(candidate.clone(), font.clone(), color);
+        if g.size().x <= max_width {
+            best = candidate;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let g = painter.layout_no_wrap(best, font, color);
+    painter.galley(align.anchor_size(pos, g.size()).min, g, color);
 }
 
 /// Shared bilingual pointer-style picker used by both Preferences and the Stage toolbar.
@@ -124,17 +206,15 @@ pub fn pointer_style_picker(
                 } else {
                     palette::INK_SUBTLE
                 };
-                if active {
-                    ui.painter().text(
-                        text_pos + Vec2::new(0.3, 0.0),
-                        Align2::LEFT_CENTER,
-                        label,
-                        font.clone(),
-                        text_color,
-                    );
-                }
-                ui.painter()
-                    .text(text_pos, Align2::LEFT_CENTER, label, font, text_color);
+                paint_text_weighted(
+                    ui.painter(),
+                    text_pos,
+                    Align2::LEFT_CENTER,
+                    label,
+                    font,
+                    text_color,
+                    active,
+                );
             }
 
             resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -335,21 +415,15 @@ fn pill_button_sized(
         };
 
         // Bold simulation for active pills keeps high contrast without needing a second font family.
-        let center = rect.center();
-        if active {
-            ui.painter().text(
-                center + Vec2::new(0.35, 0.0),
-                Align2::CENTER_CENTER,
-                label,
-                font.clone(),
-                text_color,
-            );
-            ui.painter()
-                .text(center, Align2::CENTER_CENTER, label, font, text_color);
-        } else {
-            ui.painter()
-                .text(center, Align2::CENTER_CENTER, label, font, text_color);
-        }
+        paint_text_weighted(
+            ui.painter(),
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            text_color,
+            active,
+        );
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -392,12 +466,31 @@ pub fn ghost_circle_button(
     diameter: f32,
     draw_icon: impl FnOnce(&Painter, Pos2, f32, Color32),
 ) -> Response {
+    ghost_circle_button_tinted(
+        ui,
+        diameter,
+        palette::INK,
+        palette::WARM_HOVER,
+        palette::LINE,
+        draw_icon,
+    )
+}
+
+/// Ghost circular button with customizable icon and hover/press tints (used on tinted banners).
+pub fn ghost_circle_button_tinted(
+    ui: &mut Ui,
+    diameter: f32,
+    icon_color: Color32,
+    hover_bg: Color32,
+    active_bg: Color32,
+    draw_icon: impl FnOnce(&Painter, Pos2, f32, Color32),
+) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
     if ui.is_rect_visible(rect) {
         let bg = if resp.is_pointer_button_down_on() {
-            palette::LINE
+            active_bg
         } else if resp.hovered() {
-            palette::WARM_HOVER
+            hover_bg
         } else {
             Color32::TRANSPARENT
         };
@@ -405,9 +498,59 @@ pub fn ghost_circle_button(
         if bg != Color32::TRANSPARENT {
             ui.painter().circle_filled(rect.center(), r, bg);
         }
-        draw_icon(ui.painter(), rect.center(), r * 0.48, palette::INK);
+        draw_icon(ui.painter(), rect.center(), r * 0.48, icon_color);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Visual ring state for circular pet portraits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarRingState {
+    Idle,
+    Hovered,
+    Pressed,
+    Active,
+}
+
+/// Shared circular pet portrait renderer with proportional `2.5px #E9B53A` amber active ring.
+pub fn paint_circular_avatar(
+    painter: &Painter,
+    center: Pos2,
+    outer_diameter: f32,
+    texture: Option<TextureId>,
+    fallback_fill: Color32,
+    ring: AvatarRingState,
+) {
+    let active_stroke = 2.5_f32;
+    let gap = (outer_diameter * 0.036).clamp(1.4, 2.2);
+    let ring_r = outer_diameter * 0.5 - active_stroke * 0.5;
+    let visible_r = ring_r - active_stroke * 0.5 - gap;
+    let img_d = visible_r / 0.485;
+
+    if let Some(tex_id) = texture {
+        let img_rect = Rect::from_center_size(center, Vec2::splat(img_d));
+        painter.image(
+            tex_id,
+            img_rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.circle_filled(center, visible_r, fallback_fill);
+    }
+
+    match ring {
+        AvatarRingState::Active => {
+            painter.circle_stroke(center, ring_r, Stroke::new(active_stroke, palette::AMBER));
+        }
+        AvatarRingState::Pressed => {
+            painter.circle_stroke(center, ring_r, Stroke::new(1.8, palette::INK_MUTED));
+        }
+        AvatarRingState::Hovered => {
+            painter.circle_stroke(center, ring_r, Stroke::new(1.8, palette::DOT_INACTIVE));
+        }
+        AvatarRingState::Idle => {}
+    }
 }
 
 /// Circular coat avatar button with crisp circular portrait and `2.5px #E9B53A` amber ring when active.
@@ -421,34 +564,47 @@ pub fn coat_avatar_button(
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
     if ui.is_rect_visible(rect) {
-        let c = rect.center();
-        let outer_r = diameter * 0.5 - 1.25;
-
-        if let Some(tex_id) = texture {
-            let img_rect = rect.shrink(3.5);
-            ui.painter().image(
-                tex_id,
-                img_rect,
-                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            ui.painter().circle_filled(c, outer_r - 2.0, fallback_fill);
-        }
-
-        if active {
-            ui.painter()
-                .circle_stroke(c, outer_r, Stroke::new(2.5, palette::AMBER));
+        let ring = if active {
+            AvatarRingState::Active
         } else if resp.is_pointer_button_down_on() {
-            ui.painter()
-                .circle_stroke(c, outer_r, Stroke::new(1.8, palette::INK_MUTED));
+            AvatarRingState::Pressed
         } else if resp.hovered() {
-            ui.painter()
-                .circle_stroke(c, outer_r, Stroke::new(1.8, palette::DOT_INACTIVE));
-        }
+            AvatarRingState::Hovered
+        } else {
+            AvatarRingState::Idle
+        };
+        paint_circular_avatar(
+            ui.painter(),
+            rect.center(),
+            diameter,
+            texture,
+            fallback_fill,
+            ring,
+        );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)
+}
+
+/// Measures the exact total width of a `segmented_control` without allocating UI space.
+pub fn segmented_control_width<T: Copy + PartialEq>(
+    ui: &Ui,
+    options: &[(T, &str)],
+    seg_pad_x: f32,
+    min_seg_w: f32,
+) -> f32 {
+    let font = FontId::proportional(13.5);
+    let inset = 3.0_f32;
+    let sum: f32 = options
+        .iter()
+        .map(|(_, label)| {
+            let g = ui
+                .painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), palette::INK);
+            (g.size().x + seg_pad_x).max(min_seg_w)
+        })
+        .sum();
+    sum + inset * 2.0
 }
 
 /// Warm pill segmented control (`#E2E2DD` track, `3px` inset, `#F6F6F3` active pill).
@@ -457,6 +613,18 @@ pub fn segmented_control<T: Copy + PartialEq>(
     current: &mut T,
     options: &[(T, &str)],
     height: f32,
+) -> bool {
+    segmented_control_sized(ui, current, options, height, 28.0, 58.0)
+}
+
+/// Warm pill segmented control with explicit segment padding & minimum width.
+pub fn segmented_control_sized<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, &str)],
+    height: f32,
+    seg_pad_x: f32,
+    min_seg_w: f32,
 ) -> bool {
     let mut changed = false;
     let font = FontId::proportional(13.5);
@@ -469,12 +637,13 @@ pub fn segmented_control<T: Copy + PartialEq>(
             let g = ui
                 .painter()
                 .layout_no_wrap((*label).to_owned(), font.clone(), palette::INK);
-            (g.size().x + 28.0).max(58.0)
+            (g.size().x + seg_pad_x).max(min_seg_w)
         })
         .collect();
     let total_w: f32 = widths.iter().sum::<f32>() + inset * 2.0;
 
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+    let (track_rect, track_resp) =
+        ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
     let track_r = CornerRadius::same((height * 0.5).round() as u8);
     if ui.is_rect_visible(track_rect) {
         ui.painter()
@@ -489,7 +658,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
             Pos2::new(x, track_rect.min.y + inset),
             Vec2::new(w, inner_h),
         );
-        let seg_id = ui.scope_id().with(("seg", idx, label));
+        let seg_id = track_resp.id.with(("seg", idx));
         let resp = ui
             .interact(seg_rect, seg_id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -512,18 +681,15 @@ pub fn segmented_control<T: Copy + PartialEq>(
             } else {
                 palette::INK_MUTED
             };
-            let c = seg_rect.center();
-            if selected {
-                ui.painter().text(
-                    c + Vec2::new(0.35, 0.0),
-                    Align2::CENTER_CENTER,
-                    label,
-                    font.clone(),
-                    fg,
-                );
-            }
-            ui.painter()
-                .text(c, Align2::CENTER_CENTER, label, font.clone(), fg);
+            paint_text_weighted(
+                ui.painter(),
+                seg_rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                fg,
+                selected,
+            );
         }
 
         x += w;
@@ -630,31 +796,50 @@ pub fn studio_slider(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Frameless studio text input on warm `#F6F6F3` pill surface.
+/// Frameless studio text input on warm `#F6F6F3` pill surface with exact outer width/height
+/// and pixel-accurate amber focus ring.
 pub fn studio_text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
-    let frame = egui::Frame::NONE
-        .fill(palette::PAPER)
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(egui::Margin::symmetric(12, 6));
-    let mut inner_resp = None;
-    frame.show(ui, |ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(value)
-                .frame(egui::Frame::NONE)
-                .desired_width(width)
-                .hint_text(egui::RichText::new(hint).color(palette::INK_MUTED)),
+    studio_text_input_sized(ui, value, hint, width, layout::CONTROL_H)
+}
+
+/// Sized frameless studio text input on warm `#F6F6F3` pill surface.
+pub fn studio_text_input_sized(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    height: f32,
+) -> Response {
+    let total_w = width.max(80.0);
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+    let radius = CornerRadius::same((height * 0.5).round() as u8);
+    if ui.is_rect_visible(outer_rect) {
+        ui.painter().rect_filled(outer_rect, radius, palette::PAPER);
+    }
+
+    let inner_rect = outer_rect.shrink2(Vec2::new(14.0, 0.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let edit_w = inner_rect.width().max(24.0);
+    let resp = child.add(
+        egui::TextEdit::singleline(value)
+            .frame(egui::Frame::NONE)
+            .desired_width(edit_w)
+            .align(egui::Align2::LEFT_CENTER)
+            .hint_text(egui::RichText::new(hint).color(palette::INK_MUTED)),
+    );
+    if resp.has_focus() && ui.is_rect_visible(outer_rect) {
+        ui.painter().rect_stroke(
+            outer_rect,
+            radius,
+            Stroke::new(1.5, palette::AMBER),
+            StrokeKind::Inside,
         );
-        if resp.has_focus() {
-            ui.painter().rect_stroke(
-                resp.rect.expand2(Vec2::new(11.0, 5.0)),
-                CornerRadius::same(16),
-                Stroke::new(1.5, palette::AMBER),
-                StrokeKind::Outside,
-            );
-        }
-        inner_resp = Some(resp);
-    });
-    inner_resp.expect("inner text edit")
+    }
+    resp
 }
 
 /// Frameless hairline-separated editorial section for the Settings & Packs views.
@@ -666,23 +851,22 @@ pub fn hairline_section(
     body: impl FnOnce(&mut Ui),
 ) {
     if !first {
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         let (line_rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
         ui.painter()
             .rect_filled(line_rect, CornerRadius::ZERO, palette::LINE);
-        ui.add_space(16.0);
+        ui.add_space(10.0);
     }
 
-    ui.horizontal(|ui| {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
         ui.label(
             egui::RichText::new(title)
-                .size(16.5)
-                .strong()
+                .font(fonts::semibold_font(16.0))
                 .color(palette::INK),
         );
         if let Some(sub) = subtitle {
-            ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(sub)
                     .size(12.5)
@@ -690,8 +874,22 @@ pub fn hairline_section(
             );
         }
     });
-    ui.add_space(10.0);
+    ui.add_space(4.0);
     body(ui);
+}
+
+/// Crisp vector close (`×`) icon for dismiss buttons.
+pub fn paint_close_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    let d = r * 0.65;
+    let st = Stroke::new(1.7, color);
+    painter.line_segment(
+        [Pos2::new(center.x - d, center.y - d), Pos2::new(center.x + d, center.y + d)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x + d, center.y - d), Pos2::new(center.x - d, center.y + d)],
+        st,
+    );
 }
 
 /// Vector speaker icon (sound on waves or muted X).
