@@ -3,7 +3,7 @@
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
     LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-    BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use rodio::buffer::SamplesBuffer;
@@ -96,15 +96,22 @@ impl SoundCue {
     }
 }
 
-/// Coat-based vocal pitch multiplier matching the procedural cat showcase.
+/// Coat-based vocal pitch multiplier matching the procedural showcase.
 pub fn coat_pitch_multiplier(pack_id: &str) -> f32 {
     match pack_id {
         BUILTIN_BLACK_CAT_ID => 1.06,
         BUILTIN_ORANGE_CAT_ID => 0.88,
         BUILTIN_TUXEDO_CAT_ID => 1.02,
         BUILTIN_CALICO_CAT_ID => 0.96,
+        BUILTIN_SHIBA_YELLOW_ID => 0.90,
+        BUILTIN_SHIBA_BLACK_ID => 0.98,
         _ => 1.0,
     }
+}
+
+#[inline]
+fn is_dog_pack(pack_id: &str) -> bool {
+    matches!(pack_id, BUILTIN_SHIBA_YELLOW_ID | BUILTIN_SHIBA_BLACK_ID)
 }
 
 #[derive(Debug, Clone)]
@@ -449,12 +456,18 @@ impl AudioController {
         }
         self.last_played.insert(SoundCue::Meow, now);
 
+        let is_dog = pack.is_some_and(|p| is_dog_pack(p.id()));
         let coat_pitch = pack.map_or(1.0, |p| coat_pitch_multiplier(p.id()));
         let pitch_mult = coat_pitch * self.next_jitter(0.08);
         let payload = load_pack_sound_bytes(pack, "meow")
             .map(AudioPayload::WavBytes)
             .unwrap_or_else(|| {
-                AudioPayload::SynthPcm(Arc::from(synthesize_meow(pitch_mult, loud)))
+                let pcm = if is_dog {
+                    synthesize_bark(pitch_mult, loud)
+                } else {
+                    synthesize_meow(pitch_mult, loud)
+                };
+                AudioPayload::SynthPcm(Arc::from(pcm))
             });
         let vol = (self.volume * (0.78 + 0.22 * loud.clamp(0.0, 1.0))).clamp(0.0, 1.0);
         self.dispatch_command(AudioCommand::Play {
@@ -705,6 +718,35 @@ pub fn synthesize_cue_pitched(cue: SoundCue, pitch_mult: f32) -> Vec<f32> {
 #[cfg(test)]
 pub fn synthesize_cue(cue: SoundCue) -> Vec<f32> {
     synthesize_cue_pitched(cue, 1.0)
+}
+
+/// Compact, warm procedural Shiba bark ("woof") synthesizer (44.1 kHz mono f32).
+fn synthesize_bark(pitch_mult: f32, loud: f32) -> Vec<f32> {
+    let dur_s = 0.21 + 0.05 * loud.clamp(0.0, 1.0);
+    let len = (SAMPLE_RATE as f32 * dur_s) as usize;
+    let mut out = Vec::with_capacity(len);
+    let mut phase = 0.0_f32;
+    let mut rng = 0xB412_CAFE_u32;
+    let f0 = 260.0 * pitch_mult.clamp(0.7, 1.4);
+    for i in 0..len {
+        let t = i as f32 / len as f32;
+        // Quick upward attack then rounded downward chesty fall.
+        let freq = if t < 0.18 {
+            f0 * (0.85 + 0.55 * (t / 0.18))
+        } else {
+            f0 * (1.40 - 0.72 * ((t - 0.18) / 0.82).powf(0.85))
+        };
+        phase += freq / SAMPLE_RATE as f32;
+        let harmonic = (phase * std::f32::consts::TAU).sin() * 0.62
+            + (phase * std::f32::consts::TAU * 2.0).sin() * 0.26
+            + (phase * std::f32::consts::TAU * 3.0).sin() * 0.10;
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let breath = (((rng >> 9) as f32) / ((1u32 << 23) as f32) * 2.0 - 1.0) * 0.14;
+        let env = (t / 0.08).min(1.0) * (1.0 - t).powf(1.65);
+        let amp = (0.58 + 0.22 * loud.clamp(0.0, 1.0)) * env;
+        out.push(((harmonic + breath) * amp).clamp(-0.98, 0.98));
+    }
+    out
 }
 
 fn synthesize_meow(pitch_mult: f32, loud: f32) -> Vec<f32> {
@@ -1059,6 +1101,8 @@ mod tests {
         assert!((coat_pitch_multiplier(BUILTIN_ORANGE_CAT_ID) - 0.88).abs() < 1e-4);
         assert!((coat_pitch_multiplier(BUILTIN_TUXEDO_CAT_ID) - 1.02).abs() < 1e-4);
         assert!((coat_pitch_multiplier(BUILTIN_CALICO_CAT_ID) - 0.96).abs() < 1e-4);
+        assert!((coat_pitch_multiplier(BUILTIN_SHIBA_YELLOW_ID) - 0.90).abs() < 1e-4);
+        assert!((coat_pitch_multiplier(BUILTIN_SHIBA_BLACK_ID) - 0.98).abs() < 1e-4);
         assert!((coat_pitch_multiplier("custom-pack") - 1.0).abs() < 1e-4);
     }
 

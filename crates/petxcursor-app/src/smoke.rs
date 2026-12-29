@@ -11,7 +11,7 @@ use petxcursor_core::state_machine::{
 use petxcursor_core::{Direction8, InputSnapshot, MouseButtons, Vec2};
 use petxcursor_pack::{
     builtin_pack, validate_manifest, LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
-    BUILTIN_ORANGE_CAT_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{
     CursorController, InputSampler, PlatformOverlay, ScreenInfo, StubCursorController,
@@ -98,8 +98,19 @@ pub fn run_smoke_check(output_dir: &Path) -> Result<SmokeReport, String> {
         .ok_or_else(|| "missing built-in tuxedo cat pack".to_string())?;
     let calico_cat = builtin_pack(BUILTIN_CALICO_CAT_ID)
         .ok_or_else(|| "missing built-in calico cat pack".to_string())?;
+    let shiba_yellow = builtin_pack(BUILTIN_SHIBA_YELLOW_ID)
+        .ok_or_else(|| "missing built-in yellow shiba pack".to_string())?;
+    let shiba_black = builtin_pack(BUILTIN_SHIBA_BLACK_ID)
+        .ok_or_else(|| "missing built-in black mameshiba pack".to_string())?;
 
-    let all_cats = [&black_cat, &orange_cat, &tuxedo_cat, &calico_cat];
+    let all_cats = [
+        &black_cat,
+        &orange_cat,
+        &tuxedo_cat,
+        &calico_cat,
+        &shiba_yellow,
+        &shiba_black,
+    ];
     for pack in all_cats {
         let issues = validate_manifest(&pack.manifest);
         if !issues.is_empty() {

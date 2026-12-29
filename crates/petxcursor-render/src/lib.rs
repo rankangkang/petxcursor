@@ -16,5 +16,6 @@ pub use rig3d::{
     Rig3dRenderer,
 };
 pub use skeleton3d::{
-    project_22, solve_skeleton, ProjectedPt, SkeletonDebug, SolvedSkeleton, Vec3,
+    project_22, solve_skeleton, solve_skeleton_for_species, ProjectedPt, SkeletonDebug,
+    SolvedSkeleton, SpeciesRig, Vec3,
 };

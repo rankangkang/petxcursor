@@ -1230,7 +1230,7 @@ fps = 6.0
         assert!(!imported.builtin);
 
         let all = list_all_pack_summaries(Some(&packs_dir));
-        assert_eq!(all.len(), 5, "4 built-in cats + 1 custom imported pack");
+        assert_eq!(all.len(), 7, "6 built-in pets + 1 custom imported pack");
         assert!(all.iter().any(|s| s.meta.id == "custom-mochi-cat"));
 
         // Also package into .petpack zip and re-import over existing custom pack cleanly.

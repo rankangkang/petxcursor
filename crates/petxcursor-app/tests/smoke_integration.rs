@@ -25,6 +25,8 @@ fn cli_smoke_check_renders_all_expected_pngs_and_passes() {
     assert!(stdout.contains("builtin-orange-cat"));
     assert!(stdout.contains("builtin-tuxedo-cat"));
     assert!(stdout.contains("builtin-calico-cat"));
+    assert!(stdout.contains("builtin-shiba-yellow"));
+    assert!(stdout.contains("builtin-shiba-black"));
 
     for filename in [
         "cat-sprites-showcase.png",

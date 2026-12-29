@@ -160,6 +160,8 @@ pub(crate) enum CoatPattern {
     Tabby,
     Tuxedo,
     Calico,
+    ShibaYellow,
+    ShibaBlack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,47 +235,91 @@ impl CatStyle {
         }
     }
 
-    /// Classic tuxedo cat with snowy bib/paws, emerald-green eyes, pink nose, and ruby bow tie.
+    /// Sleek warm-charcoal tuxedo cat with snowy inverted-V blaze, bib, paw socks, and pink nose.
     pub const fn tuxedo() -> Self {
         Self {
             pattern: CoatPattern::Tuxedo,
-            fur_primary: Rgb::from_u8(24, 26, 33),
-            fur_secondary: Rgb::from_u8(250, 248, 244),
-            fur_tertiary: Rgb::from_u8(250, 248, 244),
+            fur_primary: Rgb::from_u8(28, 27, 30),
+            fur_secondary: Rgb::from_u8(245, 241, 232),
+            fur_tertiary: Rgb::from_u8(245, 241, 232),
             belly_tint: None,
-            eye_iris: Rgb::from_u8(126, 202, 86),
-            eye_pupil: Rgb::from_u8(14, 15, 18),
-            pupil_ratio: 0.68,
-            eye_scale: 1.04,
-            inner_ear: Rgb::from_u8(236, 162, 168),
-            nose_color: Some(Rgb::from_u8(238, 146, 154)),
-            outline: Rgb::from_u8(248, 249, 251),
+            eye_iris: Rgb::from_u8(243, 241, 230),
+            eye_pupil: Rgb::from_u8(22, 20, 18),
+            pupil_ratio: 0.72,
+            eye_scale: 1.08,
+            inner_ear: Rgb::from_u8(140, 98, 104),
+            nose_color: Some(Rgb::from_u8(233, 156, 162)),
+            outline: Rgb::from_u8(246, 246, 243),
             outline_width: 3.1,
-            accessory: CatAccessory::BowTie,
+            accessory: CatAccessory::None,
             accessory_color: Rgb::from_u8(214, 56, 50),
-            chub: 1.02,
+            chub: 1.03,
         }
     }
 
-    /// Soft cream calico cat with warm ginger and dark cocoa patches and serene sage eyes.
+    /// Warm cream Japanese calico (Mi-ke) with sculpted ginger and espresso patches.
     pub const fn calico() -> Self {
         Self {
             pattern: CoatPattern::Calico,
-            fur_primary: Rgb::from_u8(252, 245, 234),
-            fur_secondary: Rgb::from_u8(234, 136, 54),
-            fur_tertiary: Rgb::from_u8(62, 44, 38),
+            fur_primary: Rgb::from_u8(246, 238, 223),
+            fur_secondary: Rgb::from_u8(223, 133, 50),
+            fur_tertiary: Rgb::from_u8(43, 35, 32),
             belly_tint: None,
-            eye_iris: Rgb::from_u8(94, 164, 108),
-            eye_pupil: Rgb::from_u8(22, 17, 15),
-            pupil_ratio: 0.72,
-            eye_scale: 1.04,
-            inner_ear: Rgb::from_u8(244, 176, 168),
-            nose_color: Some(Rgb::from_u8(238, 138, 144)),
-            outline: Rgb::from_u8(248, 245, 240),
+            eye_iris: Rgb::from_u8(250, 246, 238),
+            eye_pupil: Rgb::from_u8(30, 21, 16),
+            pupil_ratio: 0.74,
+            eye_scale: 1.08,
+            inner_ear: Rgb::from_u8(233, 188, 180),
+            nose_color: Some(Rgb::from_u8(231, 149, 155)),
+            outline: Rgb::from_u8(246, 246, 243),
             outline_width: 3.1,
             accessory: CatAccessory::None,
             accessory_color: Rgb::from_u8(216, 58, 52),
-            chub: 1.05,
+            chub: 1.04,
+        }
+    }
+
+    /// Classic warm red-gold Shiba Inu with soft cream Urajiro and dark button nose.
+    pub const fn shiba_yellow() -> Self {
+        Self {
+            pattern: CoatPattern::ShibaYellow,
+            fur_primary: Rgb::from_u8(217, 141, 64),
+            fur_secondary: Rgb::from_u8(246, 236, 220),
+            fur_tertiary: Rgb::from_u8(246, 236, 220),
+            belly_tint: Some(Rgb::from_u8(246, 236, 220)),
+            eye_iris: Rgb::from_u8(248, 243, 232),
+            eye_pupil: Rgb::from_u8(27, 19, 13),
+            pupil_ratio: 0.72,
+            eye_scale: 1.08,
+            inner_ear: Rgb::from_u8(239, 214, 188),
+            nose_color: Some(Rgb::from_u8(31, 25, 22)),
+            outline: Rgb::from_u8(246, 246, 243),
+            outline_width: 3.1,
+            accessory: CatAccessory::None,
+            accessory_color: Rgb::from_u8(216, 58, 52),
+            chub: 1.07,
+        }
+    }
+
+    /// Normal black Mameshiba inspired by 皮蛋: warm espresso-black, biscuit-cream Urajiro, tan points.
+    pub const fn shiba_black() -> Self {
+        Self {
+            pattern: CoatPattern::ShibaBlack,
+            fur_primary: Rgb::from_u8(36, 32, 29),
+            fur_secondary: Rgb::from_u8(240, 225, 200),
+            fur_tertiary: Rgb::from_u8(206, 153, 96),
+            belly_tint: Some(Rgb::from_u8(240, 225, 200)),
+            eye_iris: Rgb::from_u8(246, 240, 228),
+            eye_pupil: Rgb::from_u8(21, 18, 16),
+            pupil_ratio: 0.72,
+            eye_scale: 1.10,
+            inner_ear: Rgb::from_u8(223, 206, 184),
+            nose_color: Some(Rgb::from_u8(18, 16, 14)),
+            outline: Rgb::from_u8(246, 246, 243),
+            outline_width: 3.1,
+            accessory: CatAccessory::None,
+            accessory_color: Rgb::from_u8(216, 58, 52),
+            chub: 1.09,
         }
     }
 }
@@ -1340,6 +1386,48 @@ fn shade_pixel(p: V2, scene: &BakedScene, unit_scale: f32) -> ([f32; 4], bool) {
                     }
                     col = col.mix(style.fur_secondary, m_orange.clamp(0.0, 1.0));
                     col = col.mix(style.fur_tertiary, m_dark.clamp(0.0, 1.0));
+                }
+                CoatPattern::ShibaYellow | CoatPattern::ShibaBlack => {
+                    let is_black = style.pattern == CoatPattern::ShibaBlack;
+                    let mut m_cream = 0.0_f32;
+                    let mut m_tan = 0.0_f32;
+                    match w.part {
+                        BodyPart::Torso => m_cream = smoothstep(0.08, 0.28, -dorsal),
+                        BodyPart::Neck => m_cream = smoothstep(-0.05, 0.22, -dorsal),
+                        BodyPart::Paw => m_cream = 1.0,
+                        BodyPart::ForeLower | BodyPart::HindLower => {
+                            if is_black {
+                                m_tan = smoothstep(0.45, 0.65, bone_t);
+                                m_cream = smoothstep(0.78, 0.92, bone_t);
+                            } else {
+                                m_cream = smoothstep(0.55, 0.75, bone_t);
+                            }
+                        }
+                        BodyPart::Tail => m_cream = smoothstep(0.10, 0.40, -dorsal) * 0.75,
+                        BodyPart::Head if hh > 0.0 && f > 0.0 => {
+                            let cheeks = smoothstep(
+                                -0.06,
+                                0.08,
+                                0.42 - V2::new((l.abs() - 0.36) * 1.15, u + 0.34).len(),
+                            );
+                            let chin =
+                                smoothstep(-0.04, 0.06, 0.36 - V2::new(l * 0.9, u + 0.56).len());
+                            m_cream = cheeks.max(chin);
+                            if is_black {
+                                let brow = smoothstep(
+                                    0.0,
+                                    0.06,
+                                    0.15 - V2::new(l.abs() - 0.36, u - 0.44).len(),
+                                );
+                                m_tan = brow;
+                            }
+                        }
+                        _ => {}
+                    }
+                    col = col.mix(style.fur_secondary, m_cream.clamp(0.0, 1.0));
+                    if is_black {
+                        col = col.mix(style.fur_tertiary, m_tan.clamp(0.0, 1.0));
+                    }
                 }
             }
 
