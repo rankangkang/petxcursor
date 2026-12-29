@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -26,6 +27,7 @@ const DEFAULT_IDLE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const SLEEP_LOOP_MAX_DURATION: Duration = Duration::from_secs(14);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WAV_CACHE_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SoundCue {
@@ -121,8 +123,11 @@ pub enum AudioPayload {
 }
 
 enum AudioCommand {
-    Play {
-        payload: AudioPayload,
+    PlayCue {
+        cue: SoundCue,
+        loud: Option<f32>,
+        is_dog: bool,
+        wav_path: Option<PathBuf>,
         volume: f32,
         pitch_mult: f32,
     },
@@ -459,19 +464,12 @@ impl AudioController {
         let is_dog = pack.is_some_and(|p| is_dog_pack(p.id()));
         let coat_pitch = pack.map_or(1.0, |p| coat_pitch_multiplier(p.id()));
         let pitch_mult = coat_pitch * self.next_jitter(0.08);
-        let payload = load_pack_sound_bytes(pack, "meow")
-            .map(AudioPayload::WavBytes)
-            .unwrap_or_else(|| {
-                let pcm = if is_dog {
-                    synthesize_bark(pitch_mult, loud)
-                } else {
-                    synthesize_meow(pitch_mult, loud)
-                };
-                AudioPayload::SynthPcm(Arc::from(pcm))
-            });
         let vol = (self.volume * (0.78 + 0.22 * loud.clamp(0.0, 1.0))).clamp(0.0, 1.0);
-        self.dispatch_command(AudioCommand::Play {
-            payload,
+        self.dispatch_command(AudioCommand::PlayCue {
+            cue: SoundCue::Meow,
+            loud: Some(loud),
+            is_dog,
+            wav_path: load_pack_sound_path(pack, "meow"),
             volume: vol,
             pitch_mult,
         })
@@ -544,9 +542,11 @@ impl AudioController {
 
         let coat_pitch = pack.map_or(1.0, |p| coat_pitch_multiplier(p.id()));
         let pitch_mult = coat_pitch * self.next_jitter(0.06);
-        let payload = self.resolve_payload(cue, pack, pitch_mult);
-        self.dispatch_command(AudioCommand::Play {
-            payload,
+        self.dispatch_command(AudioCommand::PlayCue {
+            cue,
+            loud: None,
+            is_dog: false,
+            wav_path: load_pack_sound_path(pack, cue.pack_key()),
             volume: self.volume,
             pitch_mult,
         })
@@ -568,18 +568,6 @@ impl AudioController {
         let sent = worker.tx.send(cmd).is_ok();
         self.worker = Some(worker);
         sent
-    }
-
-    fn resolve_payload(
-        &self,
-        cue: SoundCue,
-        pack: Option<&LoadedPetPack>,
-        pitch_mult: f32,
-    ) -> AudioPayload {
-        if let Some(bytes) = load_pack_sound_bytes(pack, cue.pack_key()) {
-            return AudioPayload::WavBytes(bytes);
-        }
-        AudioPayload::SynthPcm(Arc::from(synthesize_cue_pitched(cue, pitch_mult)))
     }
 
     fn spawn_worker(&self) -> ActiveWorker {
@@ -612,17 +600,11 @@ impl Drop for AudioController {
     }
 }
 
-fn load_pack_sound_bytes(pack: Option<&LoadedPetPack>, key: &str) -> Option<Arc<[u8]>> {
+fn load_pack_sound_path(pack: Option<&LoadedPetPack>, key: &str) -> Option<PathBuf> {
     let pack = pack?;
     let rel = pack.manifest.sounds.get(key)?;
     let root = pack.source_path.as_ref()?;
-    if root.is_dir() {
-        let bytes = std::fs::read(root.join(rel)).ok()?;
-        if !bytes.is_empty() {
-            return Some(Arc::from(bytes));
-        }
-    }
-    None
+    Some(root.join(rel))
 }
 
 fn audio_worker_loop(
@@ -643,6 +625,7 @@ fn audio_worker_loop(
 
     let mut idle_since: Option<Instant> = None;
     let mut last_tick = Instant::now();
+    let mut wav_cache: HashMap<PathBuf, Option<Arc<[u8]>>> = HashMap::new();
 
     loop {
         let poll = WORKER_POLL_INTERVAL.min(idle_timeout / 4 + Duration::from_millis(5));
@@ -652,11 +635,22 @@ fn audio_worker_loop(
         last_tick = now;
 
         match cmd {
-            Ok(AudioCommand::Play {
-                payload,
+            Ok(AudioCommand::PlayCue {
+                cue,
+                loud,
+                is_dog,
+                wav_path,
                 volume,
                 pitch_mult,
             }) => {
+                let payload = resolve_worker_payload(
+                    cue,
+                    loud,
+                    is_dog,
+                    wav_path.as_deref(),
+                    pitch_mult,
+                    &mut wav_cache,
+                );
                 backend.play(payload, volume, pitch_mult);
                 idle_since = None;
             }
@@ -695,6 +689,45 @@ fn audio_worker_loop(
             }
         }
     }
+}
+
+fn resolve_worker_payload(
+    cue: SoundCue,
+    loud: Option<f32>,
+    is_dog: bool,
+    wav_path: Option<&Path>,
+    pitch_mult: f32,
+    wav_cache: &mut HashMap<PathBuf, Option<Arc<[u8]>>>,
+) -> AudioPayload {
+    if let Some(path) = wav_path {
+        if let Some(bytes) = load_wav_cached(path, wav_cache) {
+            return AudioPayload::WavBytes(bytes);
+        }
+    }
+    let pcm = match (cue, loud) {
+        (SoundCue::Meow, Some(loud)) if is_dog => synthesize_bark(pitch_mult, loud),
+        (SoundCue::Meow, Some(loud)) => synthesize_meow(pitch_mult, loud),
+        _ => synthesize_cue_pitched(cue, pitch_mult),
+    };
+    AudioPayload::SynthPcm(Arc::from(pcm))
+}
+
+fn load_wav_cached(
+    path: &Path,
+    cache: &mut HashMap<PathBuf, Option<Arc<[u8]>>>,
+) -> Option<Arc<[u8]>> {
+    if let Some(cached) = cache.get(path) {
+        return cached.clone();
+    }
+    if cache.len() >= WAV_CACHE_LIMIT {
+        cache.clear();
+    }
+    let bytes = std::fs::read(path)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+        .map(Arc::<[u8]>::from);
+    cache.insert(path.to_path_buf(), bytes.clone());
+    bytes
 }
 
 /// Deterministic, pleasant procedural cat sound synthesizer (44.1 kHz mono f32)
@@ -1144,5 +1177,51 @@ mod tests {
             let peak = pcm.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
             assert!(peak > 0.05 && peak <= 1.0, "cue {cue:?} peak={peak}");
         }
+    }
+
+    #[test]
+    fn worker_caches_pack_wav_bytes_and_falls_back_to_synthesis() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav = dir.path().join("meow.wav");
+        std::fs::write(&wav, b"RIFF-cached").expect("write test wav");
+        let mut cache = HashMap::new();
+
+        let AudioPayload::WavBytes(bytes) = resolve_worker_payload(
+            SoundCue::Meow,
+            Some(0.8),
+            false,
+            Some(&wav),
+            1.0,
+            &mut cache,
+        ) else {
+            panic!("existing wav should be used");
+        };
+        assert_eq!(&*bytes, b"RIFF-cached");
+
+        std::fs::remove_file(&wav).expect("remove test wav");
+        let AudioPayload::WavBytes(cached) = resolve_worker_payload(
+            SoundCue::Meow,
+            Some(0.8),
+            false,
+            Some(&wav),
+            1.0,
+            &mut cache,
+        ) else {
+            panic!("cached wav should survive file removal");
+        };
+        assert_eq!(cached, bytes);
+
+        let missing = dir.path().join("missing.wav");
+        let AudioPayload::SynthPcm(pcm) = resolve_worker_payload(
+            SoundCue::Meow,
+            Some(0.8),
+            true,
+            Some(&missing),
+            1.0,
+            &mut cache,
+        ) else {
+            panic!("missing wav should fall back to synthesis");
+        };
+        assert!(pcm.len() > 1000);
     }
 }

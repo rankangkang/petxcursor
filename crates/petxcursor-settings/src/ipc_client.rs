@@ -22,6 +22,7 @@ pub struct SettingsIpcBridge {
     enabled: bool,
     rx: Option<Receiver<MainToSettings>>,
     pending_config: Option<AppConfig>,
+    pending_persist: bool,
     last_sent: Option<Instant>,
     closing_sent: bool,
 }
@@ -67,6 +68,7 @@ impl SettingsIpcBridge {
             enabled,
             rx,
             pending_config: None,
+            pending_persist: false,
             last_sent: None,
             closing_sent: false,
         }
@@ -78,6 +80,7 @@ impl SettingsIpcBridge {
             enabled: false,
             rx: None,
             pending_config: None,
+            pending_persist: false,
             last_sent: None,
             closing_sent: false,
         }
@@ -100,13 +103,14 @@ impl SettingsIpcBridge {
     }
 
     /// Queues an `AppConfig` update for throttled (50 ms) live transmission to the resident process.
-    pub fn queue_config_sync(&mut self, config: AppConfig) {
+    pub fn queue_config_sync(&mut self, config: AppConfig, persist: bool) {
         self.pending_config = Some(config);
+        self.pending_persist |= persist;
     }
 
     /// Sends queued throttled config updates if the throttle interval has elapsed.
-    /// Returns `Some(config)` when a config snapshot was flushed (so caller can also save atomically).
-    pub fn flush_if_due(&mut self, force: bool) -> Option<AppConfig> {
+    /// Returns the flushed snapshot and whether it must be persisted to disk.
+    pub fn flush_if_due(&mut self, force: bool) -> Option<(AppConfig, bool)> {
         let should_send = match (self.pending_config.as_ref(), self.last_sent) {
             (None, _) => false,
             (Some(_), None) => true,
@@ -116,11 +120,13 @@ impl SettingsIpcBridge {
             return None;
         }
         let cfg = self.pending_config.take()?;
+        let persist = std::mem::take(&mut self.pending_persist);
         self.last_sent = Some(Instant::now());
         self.send(&SettingsToMain::ApplyConfig {
             config: cfg.clone(),
+            persist,
         });
-        Some(cfg)
+        Some((cfg, persist))
     }
 
     /// Returns whether a throttled config update is still waiting to be flushed.
@@ -147,7 +153,7 @@ impl SettingsIpcBridge {
     }
 
     /// Flushes any pending config and emits `SettingsToMain::Closing` once on exit.
-    pub fn send_closing(&mut self) -> Option<AppConfig> {
+    pub fn send_closing(&mut self) -> Option<(AppConfig, bool)> {
         let flushed = self.flush_if_due(true);
         self.send(&SettingsToMain::Closing);
         flushed
@@ -167,12 +173,13 @@ mod tests {
             scale: 1.25,
             ..Default::default()
         };
-        bridge.queue_config_sync(c1);
+        bridge.queue_config_sync(c1, false);
         assert!(bridge.has_pending_config());
 
         // First flush sends immediately (no previous send timestamp).
-        let flushed1 = bridge.flush_if_due(false).expect("first flush");
+        let (flushed1, persist1) = bridge.flush_if_due(false).expect("first flush");
         assert_eq!(flushed1.scale, 1.25);
+        assert!(!persist1);
         assert!(!bridge.has_pending_config());
 
         // Rapid second update is throttled until interval elapses unless forced.
@@ -180,9 +187,14 @@ mod tests {
             scale: 1.8,
             ..Default::default()
         };
-        bridge.queue_config_sync(c2);
+        bridge.queue_config_sync(c2.clone(), false);
+        bridge.queue_config_sync(c2.clone(), true);
         assert!(bridge.flush_if_due(false).is_none());
-        let flushed2 = bridge.flush_if_due(true).expect("forced flush");
+        let (flushed2, persist2) = bridge.flush_if_due(true).expect("forced flush");
         assert_eq!(flushed2.scale, 1.8);
+        assert!(
+            persist2,
+            "persist=true must survive a later transient queue update"
+        );
     }
 }

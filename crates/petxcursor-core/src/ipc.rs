@@ -31,11 +31,25 @@ pub enum MainToSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SettingsToMain {
-    ApplyConfig { config: AppConfig },
-    ReloadPacks { select: Option<String> },
-    PreviewAction { action: PetAction },
-    TestSound { action: PetAction },
+    ApplyConfig {
+        config: AppConfig,
+        #[serde(default = "default_true")]
+        persist: bool,
+    },
+    ReloadPacks {
+        select: Option<String>,
+    },
+    PreviewAction {
+        action: PetAction,
+    },
+    TestSound {
+        action: PetAction,
+    },
     Closing,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Error)]
@@ -136,5 +150,27 @@ mod tests {
         assert!(line.contains("\"type\":\"reload_packs\""));
         let parsed: SettingsToMain = decode_json_line(&line).expect("decode");
         assert_eq!(parsed, reply);
+    }
+
+    #[test]
+    fn apply_config_persist_defaults_to_true_for_legacy_messages() {
+        let msg = SettingsToMain::ApplyConfig {
+            config: AppConfig::default(),
+            persist: true,
+        };
+        let mut value = serde_json::to_value(&msg).expect("serialize");
+        value.as_object_mut().expect("object").remove("persist");
+        let decoded: SettingsToMain = serde_json::from_value(value).expect("decode legacy");
+        assert_eq!(decoded, msg);
+
+        let transient = SettingsToMain::ApplyConfig {
+            config: AppConfig::default(),
+            persist: false,
+        };
+        let line = encode_json_line(&transient).expect("encode transient");
+        assert_eq!(
+            decode_json_line::<SettingsToMain>(&line).expect("decode transient"),
+            transient
+        );
     }
 }

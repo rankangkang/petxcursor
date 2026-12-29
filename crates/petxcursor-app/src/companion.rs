@@ -16,7 +16,9 @@ use petxcursor_core::state_machine::{
     OverlayEffect, PetAction, PetStateMachine, StateMachineConfig, StateOutput,
 };
 use petxcursor_core::{InputSnapshot, Vec2, VolumeEvent};
-use petxcursor_pack::{builtin_pack, load_with_fallback, LoadedPetPack, PackCache, PackError};
+use petxcursor_pack::{
+    builtin_pack_light, load_with_fallback, LoadedPetPack, PackCache, PackError,
+};
 use petxcursor_platform::{
     CursorController, PlatformError, PlatformLifecycleEvents, PlatformOverlay, ScreenInfo,
 };
@@ -25,6 +27,8 @@ use petxcursor_render::{
     ProceduralRenderRequest, RenderRequest, SpotlightFade, MAX_LOGICAL_CANVAS_SIZE,
 };
 use std::path::{Path, PathBuf};
+
+const CURSOR_KIND_RELEASE_MS: f64 = 180.0;
 
 /// Result of a single simulation tick across Companion and Replace modes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -218,6 +222,9 @@ pub struct CompanionEngine {
     desktop_bounds: Option<(Vec2, Vec2)>,
     last_root_screen_pos: Vec2,
     last_procedural_key: Option<ProceduralFrameKey>,
+    last_procedural_origin: Option<(Vec2, (u32, u32))>,
+    last_text_cursor_ms: Option<f64>,
+    last_interactive_cursor_ms: Option<f64>,
     // Legacy sprite-pack simulation (used for custom user-imported PetPack v1 packs)
     motion: MotionTracker,
     state_machine: PetStateMachine,
@@ -296,6 +303,9 @@ impl CompanionEngine {
             desktop_bounds: None,
             last_root_screen_pos: target_initial,
             last_procedural_key: None,
+            last_procedural_origin: None,
+            last_text_cursor_ms: None,
+            last_interactive_cursor_ms: None,
             motion,
             state_machine,
             last_presented: None,
@@ -391,6 +401,7 @@ impl CompanionEngine {
     fn invalidate_frame_cache(&mut self) {
         self.last_presented = None;
         self.last_procedural_key = None;
+        self.last_procedural_origin = None;
         self.last_cursor_key = None;
     }
 
@@ -407,6 +418,9 @@ impl CompanionEngine {
         self.last_grip_weight = 0.0;
         self.last_stalk_weight = 0.0;
         self.last_cursor_under_pet = false;
+        self.last_text_cursor_ms = None;
+        self.last_interactive_cursor_ms = None;
+        self.last_procedural_origin = None;
         self.cat_controller.drop_grab();
         self.cat_controller.set_laser_stalk(false);
         self.pointer_physics.set_cat_pressing(false);
@@ -463,6 +477,27 @@ impl CompanionEngine {
         // scanline cursors over custom pointer styles.
         self.cursor_morph.set_target(CursorKind::Arrow, None);
         self.cursor_morph.update(dt);
+    }
+
+    fn effective_cursor_flags(&mut self, os_kind: CursorKind, now_ms: f64) -> (bool, bool) {
+        let raw_text_cursor = matches!(os_kind, CursorKind::IBeam | CursorKind::Crosshair);
+        if raw_text_cursor {
+            self.last_text_cursor_ms = Some(now_ms);
+        }
+        let effective_text_cursor = raw_text_cursor
+            || self
+                .last_text_cursor_ms
+                .is_some_and(|t| now_ms - t < CURSOR_KIND_RELEASE_MS);
+
+        let raw_interactive = is_interactive_cursor(os_kind);
+        if raw_interactive {
+            self.last_interactive_cursor_ms = Some(now_ms);
+        }
+        let effective_interactive = raw_interactive
+            || self
+                .last_interactive_cursor_ms
+                .is_some_and(|t| now_ms - t < CURSOR_KIND_RELEASE_MS);
+        (effective_text_cursor, effective_interactive)
     }
 
     fn cursor_draw_params(
@@ -760,9 +795,17 @@ impl CompanionEngine {
         let requested_mode = requested_style.cursor_mode();
         let style_changed = requested_style != self.config.pointer_style;
         let mode_changed = requested_mode != self.cursor_mode();
+        let reset_cursor_hysteresis = new_config.text_auto_shrink != self.config.text_auto_shrink
+            || new_config.occlusion_on_interactive_cursor
+                != self.config.occlusion_on_interactive_cursor
+            || new_config.occlusion_mode != self.config.occlusion_mode;
 
         let requested_pack = new_config.active_pack_id.clone();
         self.config = new_config;
+        if reset_cursor_hysteresis {
+            self.last_text_cursor_ms = None;
+            self.last_interactive_cursor_ms = None;
+        }
 
         if pack_changed {
             let _ = self.select_pack(&requested_pack, packs_dir);
@@ -911,7 +954,12 @@ impl CompanionEngine {
             .set_on_active_space(overlay.is_on_active_space());
         self.recovery.set_cursor_in_bounds(cursor_in_bounds);
 
-        cursor_ctrl.poll_cursor_state();
+        if !self.recovery.is_paused()
+            && !self.recovery.is_auto_paused()
+            && self.recovery.evaluate().should_show_overlay
+        {
+            cursor_ctrl.poll_cursor_state();
+        }
         if self.recovery.effective_mode() == CursorMode::Replace {
             self.recovery
                 .set_native_cursor_showing(cursor_ctrl.is_native_cursor_showing());
@@ -1012,7 +1060,8 @@ impl CompanionEngine {
         let os_kind = cursor_ctrl.current_cursor_kind();
         self.cat_controller
             .set_loading(matches!(os_kind, CursorKind::Wait));
-        let interactive_kind = is_interactive_cursor(os_kind);
+        let (effective_text_cursor, interactive_kind) =
+            self.effective_cursor_flags(os_kind, now_ms);
         let allow_toy_hold = should_draw_self_cursor
             && !matches!(os_kind, CursorKind::Wait)
             && self.config.pointer_style.is_custom();
@@ -1044,9 +1093,7 @@ impl CompanionEngine {
         let interactive_hit = self.config.occlusion_on_interactive_cursor
             && !suppress
             && (interactive_kind || input.buttons.left);
-        let target_shrink = if self.config.text_auto_shrink
-            && matches!(os_kind, CursorKind::IBeam | CursorKind::Crosshair)
-        {
+        let target_shrink = if self.config.text_auto_shrink && effective_text_cursor {
             self.config.text_shrink_scale
         } else {
             1.0
@@ -1220,7 +1267,7 @@ impl CompanionEngine {
             || (target_shrink - self.current_shrink_mult).abs() > 0.005;
         let next_interval_ms =
             if is_low_power && !morph_animating && !physics_animating && !settling {
-                50
+                low_power_interval_ms(tick_out.state)
             } else {
                 16
             };
@@ -1250,13 +1297,33 @@ impl CompanionEngine {
             && is_physical_toy
             && (tick_out.grip_weight > 0.05 || (near_for_depth && behind_cat_y));
         let include_cursor_bounds = include_cursor_in_cat || cursor_under_pet;
-        let (screen_origin, logical_size) = compute_procedural_canvas_rect(
+        let (ideal_origin, logical_size) = compute_procedural_canvas_rect(
             tick_out.root_screen_pos,
             input.cursor_pos,
             pet_scale,
             include_cursor_bounds,
             &tick_out.click_ripples,
         );
+        let screen_origin = if let Some((prev_origin, prev_size)) = self.last_procedural_origin {
+            if prev_size == logical_size
+                && procedural_content_fits_origin(
+                    prev_origin,
+                    prev_size,
+                    tick_out.root_screen_pos,
+                    input.cursor_pos,
+                    pet_scale,
+                    include_cursor_bounds,
+                    &tick_out.click_ripples,
+                )
+            {
+                prev_origin
+            } else {
+                ideal_origin
+            }
+        } else {
+            ideal_origin
+        };
+        self.last_procedural_origin = Some((screen_origin, logical_size));
 
         let dpi_scale = if screen.dpi_scale.is_finite() && screen.dpi_scale > 0.25 {
             screen.dpi_scale.clamp(0.5, 4.0)
@@ -1341,27 +1408,24 @@ impl CompanionEngine {
             ),
         };
 
-        let transition_out_handoff = separate_cursor_overlay
-            && should_draw_self_cursor
-            && self.last_cursor_under_pet
-            && !cursor_under_pet;
-        let cursor_presented_before_cat = if transition_out_handoff {
-            if let Some(cursor_overlay) = cursor_overlay.as_deref_mut() {
-                self.present_cursor_overlay(
-                    cursor_overlay,
-                    input.cursor_pos,
-                    dpi_scale,
-                    dot_radius,
-                    dot_rim,
-                    morph_progress,
-                    distant_alpha,
-                )?
+        let cursor_presented_before_cat =
+            if separate_cursor_overlay && should_draw_self_cursor && !cursor_under_pet {
+                if let Some(cursor_overlay) = cursor_overlay.as_deref_mut() {
+                    self.present_cursor_overlay(
+                        cursor_overlay,
+                        input.cursor_pos,
+                        dpi_scale,
+                        dot_radius,
+                        dot_rim,
+                        morph_progress,
+                        distant_alpha,
+                    )?
+                } else {
+                    false
+                }
             } else {
                 false
-            }
-        } else {
-            false
-        };
+            };
 
         let mut cat_presented = false;
         if self.last_procedural_key.as_ref() != Some(&key) || !overlay.is_visible() {
@@ -1404,22 +1468,8 @@ impl CompanionEngine {
         }
 
         let cursor_presented_after_cat = if cursor_under_pet {
-            self.hide_cursor_overlay_if_visible(cursor_overlay.as_deref_mut())?;
+            self.hide_cursor_overlay_if_visible(cursor_overlay)?;
             false
-        } else if separate_cursor_overlay && should_draw_self_cursor && !transition_out_handoff {
-            if let Some(cursor_overlay) = cursor_overlay {
-                self.present_cursor_overlay(
-                    cursor_overlay,
-                    input.cursor_pos,
-                    dpi_scale,
-                    dot_radius,
-                    dot_rim,
-                    morph_progress,
-                    distant_alpha,
-                )?
-            } else {
-                false
-            }
         } else {
             false
         };
@@ -1463,6 +1513,8 @@ impl CompanionEngine {
         cursor_ctrl: &mut C,
     ) -> Result<CompanionTickOutcome, PlatformError> {
         let dt_clamped = dt.clamp(1.0 / 240.0, 0.1);
+        self.elapsed_ms += (dt_clamped as f64) * 1000.0;
+        let now_ms = self.elapsed_ms;
         let target_cursor = apply_offset(input.cursor_pos, self.config.offset);
         let motion_step: MotionStep = self.motion.update(target_cursor, dt);
         let state_out: StateOutput = self.state_machine.update(&input, &motion_step, dt);
@@ -1480,14 +1532,13 @@ impl CompanionEngine {
         };
 
         let os_kind = cursor_ctrl.current_cursor_kind();
-        let interactive_kind = is_interactive_cursor(os_kind);
+        let (effective_text_cursor, interactive_kind) =
+            self.effective_cursor_flags(os_kind, now_ms);
         if should_draw_self_cursor {
             self.update_cursor_morph(os_kind, cursor_ctrl, dt);
         }
 
-        let target_shrink = if self.config.text_auto_shrink
-            && matches!(os_kind, CursorKind::IBeam | CursorKind::Crosshair)
-        {
+        let target_shrink = if self.config.text_auto_shrink && effective_text_cursor {
             self.config.text_shrink_scale
         } else {
             1.0
@@ -1498,7 +1549,13 @@ impl CompanionEngine {
         let physics_animating =
             self.cursor_mode() == CursorMode::Replace && self.pointer_physics.is_active();
 
-        let Some(pack) = self.pack_cache.active() else {
+        let Some((display_scale, dot_radius, dot_rim)) = self.pack_cache.active().map(|pack| {
+            (
+                pack.manifest.display.scale,
+                pack.manifest.cursor.dot_radius,
+                pack.manifest.cursor.dot_rim,
+            )
+        }) else {
             let _ = self.hide_cursor_overlay_if_visible(cursor_overlay.as_deref_mut());
             return Ok(CompanionTickOutcome {
                 next_interval_ms: (1000.0 / state_out.target_fps.max(1.0)).round() as u32,
@@ -1517,8 +1574,7 @@ impl CompanionEngine {
         };
 
         let pet_scale =
-            (pack.manifest.display.scale * self.config.scale * self.current_shrink_mult)
-                .clamp(0.3, 4.0);
+            (display_scale * self.config.scale * self.current_shrink_mult).clamp(0.3, 4.0);
         let body_center = motion_step.pet_pos - Vec2::new(0.0, 24.0 * pet_scale);
         let body_radius = 32.0 * pet_scale;
         self.last_body_center = body_center;
@@ -1559,16 +1615,51 @@ impl CompanionEngine {
             next_interval_ms = next_interval_ms.min(16);
         }
 
+        let dpi_scale = if screen.dpi_scale.is_finite() && screen.dpi_scale > 0.25 {
+            screen.dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let morph_progress = self.cursor_morph.progress();
+        let distant_alpha = if separate_cursor_overlay
+            && should_draw_self_cursor
+            && !self.config.pointer_style.is_custom()
+            && motion_step.distance_to_cursor > 24.0
+        {
+            ((motion_step.distance_to_cursor - 24.0) / 38.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let cursor_presented_before_cat = if separate_cursor_overlay && should_draw_self_cursor {
+            if let Some(cursor_overlay) = cursor_overlay {
+                self.present_cursor_overlay(
+                    cursor_overlay,
+                    input.cursor_pos,
+                    dpi_scale,
+                    dot_radius,
+                    dot_rim,
+                    morph_progress,
+                    distant_alpha,
+                )?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let pack = self
+            .pack_cache
+            .active()
+            .expect("active pack checked before cursor presentation");
         let sampled = pack.sample_frame(
             state_out.action,
             motion_step.facing_dir,
             motion_step.facing_left,
             state_out.state_elapsed,
         );
-
         let pack_id = pack.id().to_string();
-        let dot_radius = pack.manifest.cursor.dot_radius;
-        let dot_rim = pack.manifest.cursor.dot_rim;
         let filter = pack.manifest.display.filter;
         let anchor = pack.manifest.display.anchor;
         let mut shadow = pack.manifest.display.shadow;
@@ -1596,28 +1687,12 @@ impl CompanionEngine {
             (origin, size)
         };
 
-        let dpi_scale = if screen.dpi_scale.is_finite() && screen.dpi_scale > 0.25 {
-            screen.dpi_scale.clamp(0.5, 4.0)
-        } else {
-            1.0
-        };
-
         let pet_local = motion_step.pet_pos - screen_origin;
         let cursor_local = input.cursor_pos - screen_origin;
-        let morph_progress = self.cursor_morph.progress();
         let morph_bucket = if include_cursor_in_cat {
             (morph_progress * 1000.0).round() as u16
         } else {
             0
-        };
-        let distant_alpha = if separate_cursor_overlay
-            && should_draw_self_cursor
-            && !self.config.pointer_style.is_custom()
-            && motion_step.distance_to_cursor > 24.0
-        {
-            ((motion_step.distance_to_cursor - 24.0) / 38.0).clamp(0.0, 1.0)
-        } else {
-            0.0
         };
         let pet_opacity = pet_opacity_params(
             &self.config,
@@ -1721,23 +1796,7 @@ impl CompanionEngine {
             cat_presented = true;
         }
 
-        let cursor_presented = if separate_cursor_overlay && should_draw_self_cursor {
-            if let Some(cursor_overlay) = cursor_overlay {
-                self.present_cursor_overlay(
-                    cursor_overlay,
-                    input.cursor_pos,
-                    dpi_scale,
-                    dot_radius,
-                    dot_rim,
-                    morph_progress,
-                    distant_alpha,
-                )?
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let cursor_presented = cursor_presented_before_cat;
 
         let presented = cat_presented || cursor_presented;
         if presented {
@@ -1847,6 +1906,14 @@ fn damp(current: f32, target: f32, dt: f32, tau: f32) -> f32 {
         return target;
     }
     current + (target - current) * (1.0 - (-dt / tau).exp())
+}
+
+fn low_power_interval_ms(action: PetAction) -> u32 {
+    match action {
+        PetAction::Sit => 33,
+        PetAction::Sleep => 50,
+        _ => 16,
+    }
 }
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
@@ -2000,6 +2067,41 @@ pub fn compute_procedural_canvas_rect(
     }
 
     (Vec2::new(origin_x, origin_y), (w, h))
+}
+
+fn procedural_content_fits_origin(
+    origin: Vec2,
+    size: (u32, u32),
+    root_pos: Vec2,
+    cursor_pos: Vec2,
+    pet_scale: f32,
+    include_cursor: bool,
+    ripples: &[ClickRipple],
+) -> bool {
+    let s = pet_scale.clamp(0.3, 4.0);
+    let half_w = 110.0 * s;
+    let mut min_x = root_pos.x - half_w;
+    let mut max_x = root_pos.x + half_w;
+    let mut min_y = root_pos.y - 138.0 * s;
+    let mut max_y = root_pos.y + 62.0 * s;
+
+    for r in ripples {
+        min_x = min_x.min(r.screen_pos.x - 24.0);
+        max_x = max_x.max(r.screen_pos.x + 24.0);
+        min_y = min_y.min(r.screen_pos.y - 24.0);
+        max_y = max_y.max(r.screen_pos.y + 24.0);
+    }
+    if include_cursor {
+        min_x = min_x.min(cursor_pos.x - 40.0);
+        max_x = max_x.max(cursor_pos.x + 40.0);
+        min_y = min_y.min(cursor_pos.y - 40.0);
+        max_y = max_y.max(cursor_pos.y + 40.0);
+    }
+
+    min_x >= origin.x + 2.0
+        && max_x <= origin.x + size.0 as f32 - 2.0
+        && min_y >= origin.y + 2.0
+        && max_y <= origin.y + size.1 as f32 - 2.0
 }
 
 fn hash_procedural_pose(pose: &CatPose) -> u64 {
@@ -2159,7 +2261,7 @@ fn effect_origin(effect: OverlayEffect, pet_pos: Vec2, cursor_local: Vec2, pet_s
 }
 
 fn load_pack_by_id(pack_id: &str, packs_dir: Option<&Path>) -> (LoadedPetPack, Option<PackError>) {
-    if let Some(pack) = builtin_pack(pack_id) {
+    if let Some(pack) = builtin_pack_light(pack_id) {
         return (pack, None);
     }
 
@@ -3145,7 +3247,25 @@ mod tests {
         assert!(max_pixel_alpha(cursor_overlay.last_frame_bytes()) > 240);
 
         cursor_ctrl.set_cursor_kind(CursorKind::Arrow);
-        for _ in 0..10 {
+        for _ in 0..3 {
+            let _ = engine
+                .tick_with_cursor_overlay(
+                    input,
+                    screen,
+                    true,
+                    0.05,
+                    &mut cat_overlay,
+                    Some(&mut cursor_overlay),
+                    &mut cursor_ctrl,
+                )
+                .expect("shrink hysteresis tick");
+        }
+        assert!(
+            engine.current_shrink_mult < 0.64,
+            "IBeam shrink should hold briefly over line gaps: {}",
+            engine.current_shrink_mult
+        );
+        for _ in 0..13 {
             let _ = engine
                 .tick_with_cursor_overlay(
                     input,
@@ -3657,5 +3777,113 @@ mod tests {
             }
             cursor_ctrl.set_cursor_kind(CursorKind::Arrow);
         }
+    }
+
+    #[test]
+    fn low_power_cadence_keeps_sitting_smoother_than_sleep() {
+        assert_eq!(low_power_interval_ms(PetAction::Sit), 33);
+        assert_eq!(low_power_interval_ms(PetAction::Sleep), 50);
+        assert_eq!(low_power_interval_ms(PetAction::Idle), 16);
+    }
+
+    #[test]
+    fn paused_companion_ticks_skip_cursor_polling_until_resumed() {
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, Vec2::new(400.0, 400.0));
+        let mut overlay = StubOverlay::new();
+        let mut cursor_ctrl = StubCursorController::new(true);
+        let screen = ScreenInfo::default();
+        let input = InputSnapshot {
+            cursor_pos: Vec2::new(500.0, 400.0),
+            ..Default::default()
+        };
+
+        engine
+            .set_paused(true, &mut overlay, &mut cursor_ctrl)
+            .expect("pause");
+        cursor_ctrl.hide_system_cursor().expect("force stub hidden");
+        let before = cursor_ctrl.heartbeat_calls();
+        let _ = engine
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("paused tick");
+        assert_eq!(cursor_ctrl.heartbeat_calls(), before);
+
+        engine
+            .set_paused(false, &mut overlay, &mut cursor_ctrl)
+            .expect("resume");
+        let _ = engine
+            .tick(
+                input,
+                screen,
+                true,
+                1.0 / 60.0,
+                &mut overlay,
+                &mut cursor_ctrl,
+            )
+            .expect("resumed tick");
+        assert!(cursor_ctrl.heartbeat_calls() > before);
+    }
+
+    #[test]
+    fn cursor_kind_release_hysteresis_lasts_180ms_and_config_change_resets_it() {
+        let mut engine = CompanionEngine::new(AppConfig::default(), None, Vec2::new(400.0, 400.0));
+        assert_eq!(
+            engine.effective_cursor_flags(CursorKind::IBeam, 1_000.0),
+            (true, true)
+        );
+        assert_eq!(
+            engine.effective_cursor_flags(CursorKind::Arrow, 1_179.0),
+            (true, true)
+        );
+        assert_eq!(
+            engine.effective_cursor_flags(CursorKind::Arrow, 1_180.0),
+            (false, false)
+        );
+
+        let _ = engine.effective_cursor_flags(CursorKind::IBeam, 2_000.0);
+        let mut cursor_ctrl = StubCursorController::new(false);
+        let mut cfg = engine.config().clone();
+        cfg.text_auto_shrink = !cfg.text_auto_shrink;
+        let _ = engine.apply_config(cfg, None, &mut cursor_ctrl);
+        assert!(engine.last_text_cursor_ms.is_none());
+        assert!(engine.last_interactive_cursor_ms.is_none());
+
+        let _ = engine.effective_cursor_flags(CursorKind::IBeam, 3_000.0);
+        engine.reset_pointer_interaction();
+        assert!(engine.last_text_cursor_ms.is_none());
+        assert!(engine.last_interactive_cursor_ms.is_none());
+    }
+
+    #[test]
+    fn sticky_procedural_origin_requires_content_to_fit_inside_inset() {
+        let root = Vec2::new(500.0, 400.0);
+        let cursor = Vec2::new(900.0, 500.0);
+        let (origin, size) = compute_procedural_canvas_rect(root, cursor, 1.0, false, &[]);
+
+        assert_eq!(size, (256, 256));
+        assert!(procedural_content_fits_origin(
+            origin,
+            size,
+            root + Vec2::new(10.0, 10.0),
+            cursor,
+            1.0,
+            false,
+            &[],
+        ));
+        assert!(!procedural_content_fits_origin(
+            origin,
+            size,
+            root + Vec2::new(40.0, 0.0),
+            cursor,
+            1.0,
+            false,
+            &[],
+        ));
     }
 }

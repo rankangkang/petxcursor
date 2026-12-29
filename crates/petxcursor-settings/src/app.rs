@@ -6,9 +6,9 @@ use crate::theme::{layout, palette};
 use crate::widgets::{
     centered_column, coat_avatar_button, compact_pill_button, draw_cat_logo_mark,
     ghost_circle_button, ghost_circle_button_tinted, hairline_section, header_pill_button,
-    paint_circular_avatar, paint_close_icon, paint_speaker_icon, paint_truncated_text,
-    pill_button, pointer_style_picker, segmented_control, segmented_control_sized, segmented_control_width, studio_slider, studio_text_input,
-    studio_toggle, AvatarRingState,
+    paint_circular_avatar, paint_close_icon, paint_speaker_icon, paint_truncated_text, pill_button,
+    pointer_style_picker, segmented_control, segmented_control_sized, segmented_control_width,
+    studio_slider, studio_text_input, studio_toggle, AvatarRingState,
 };
 use crate::SoundAuditionCallback;
 use egui::{
@@ -21,7 +21,7 @@ use petxcursor_core::config::{
 use petxcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
-    builtin_pack, export_pack_template, format_pack_error, import_pack_to_dir,
+    builtin_pack_light, export_pack_template, format_pack_error, import_pack_to_dir,
     list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack, PackSummary,
     BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID,
     BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
@@ -73,6 +73,7 @@ pub struct SettingsApp {
     hotkey_valid: bool,
     blacklist_draft: String,
     last_title_lang: Option<Lang>,
+    has_unpersisted_config: bool,
 }
 
 impl SettingsApp {
@@ -126,6 +127,7 @@ impl SettingsApp {
             hotkey_valid: true,
             blacklist_draft: String::new(),
             last_title_lang: None,
+            has_unpersisted_config: false,
         }
     }
 
@@ -179,16 +181,22 @@ impl SettingsApp {
         let loaded = load_pack_for_preview(pack_id, self.packs_dir.as_deref());
         self.config.active_pack_id = loaded.id().to_string();
         self.active_pack = loaded;
+        self.preview.invalidate_render_cache();
         self.on_config_changed(true);
     }
 
     fn on_config_changed(&mut self, immediate: bool) {
         self.config.sanitize();
-        self.ipc.queue_config_sync(self.config.clone());
+        self.ipc.queue_config_sync(self.config.clone(), immediate);
         if immediate {
-            if let Some(cfg) = self.ipc.flush_if_due(true) {
-                self.save_config_atomic(&cfg);
+            self.has_unpersisted_config = false;
+            if let Some((cfg, persist)) = self.ipc.flush_if_due(true) {
+                if persist && !self.ipc.is_enabled() {
+                    self.save_config_atomic(&cfg);
+                }
             }
+        } else {
+            self.has_unpersisted_config = true;
         }
     }
 
@@ -213,8 +221,11 @@ impl SettingsApp {
                 info!(pack_id = %pack_id, source = %source.display(), "imported custom PetPack v1");
                 self.refresh_pack_list();
                 self.active_pack = load_pack_for_preview(&pack_id, self.packs_dir.as_deref());
+                self.preview.invalidate_render_cache();
                 self.config.active_pack_id = pack_id.clone();
-                self.save_config_atomic(&self.config);
+                if !self.ipc.is_enabled() {
+                    self.save_config_atomic(&self.config);
+                }
                 self.ipc.send(&SettingsToMain::ReloadPacks {
                     select: Some(pack_id),
                 });
@@ -285,6 +296,7 @@ impl SettingsApp {
                             &self.config.active_pack_id,
                             self.packs_dir.as_deref(),
                         );
+                        self.preview.invalidate_render_cache();
                     }
                 }
                 MainToSettings::StatusUpdate {
@@ -305,6 +317,7 @@ impl SettingsApp {
                             &self.config.active_pack_id,
                             self.packs_dir.as_deref(),
                         );
+                        self.preview.invalidate_render_cache();
                     }
                 }
                 MainToSettings::Shutdown => {
@@ -368,8 +381,12 @@ impl SettingsApp {
         let avatar_gap = 5.0_f32;
         let group_gap = 8.0_f32;
         let coats_count = 6.0_f32;
-        let right_w =
-            btn_d + group_gap + coats_count * btn_d + (coats_count - 1.0) * avatar_gap + group_gap + lang_pill_w;
+        let right_w = btn_d
+            + group_gap
+            + coats_count * btn_d
+            + (coats_count - 1.0) * avatar_gap
+            + group_gap
+            + lang_pill_w;
         let right_start_x = (header_rect.max.x - right_w).max(header_rect.min.x);
 
         // Pre-measure center navigation control width.
@@ -393,9 +410,11 @@ impl SettingsApp {
 
         let wordmark_x = logo_rect.max.x + 6.0;
         let wordmark_font = fonts::semibold_font(19.0);
-        let wordmark_g =
-            ui.painter()
-                .layout_no_wrap("petxcursor".to_owned(), wordmark_font.clone(), palette::INK);
+        let wordmark_g = ui.painter().layout_no_wrap(
+            "petxcursor".to_owned(),
+            wordmark_font.clone(),
+            palette::INK,
+        );
         ui.painter().text(
             egui::pos2(wordmark_x, cy),
             egui::Align2::LEFT_CENTER,
@@ -437,11 +456,8 @@ impl SettingsApp {
                     egui::pos2(left_end_x + 10.0, cy - 12.0),
                     Vec2::new(badge_w, 24.0),
                 );
-                ui.painter().rect_filled(
-                    badge_rect,
-                    CornerRadius::same(12),
-                    palette::AMBER_SOFT,
-                );
+                ui.painter()
+                    .rect_filled(badge_rect, CornerRadius::same(12), palette::AMBER_SOFT);
                 paint_truncated_text(
                     ui.painter(),
                     egui::pos2(badge_rect.center().x, cy),
@@ -456,8 +472,10 @@ impl SettingsApp {
         }
 
         // Center zone: Truly centered segmented navigation (`Stage` | `Settings` | `Packs`).
-        let nav_x = (header_rect.center().x - nav_w * 0.5)
-            .clamp(left_end_x + 12.0, (right_start_x - nav_w - 12.0).max(left_end_x + 12.0));
+        let nav_x = (header_rect.center().x - nav_w * 0.5).clamp(
+            left_end_x + 12.0,
+            (right_start_x - nav_w - 12.0).max(left_end_x + 12.0),
+        );
         let nav_rect =
             egui::Rect::from_min_size(egui::pos2(nav_x, cy - btn_d * 0.5), Vec2::new(nav_w, btn_d));
         let mut nav_ui = ui.new_child(
@@ -1274,6 +1292,7 @@ impl SettingsApp {
                                     &self.config.active_pack_id,
                                     self.packs_dir.as_deref(),
                                 );
+                                self.preview.invalidate_render_cache();
                                 changed_immediate = true;
                             }
 
@@ -1408,10 +1427,12 @@ impl SettingsApp {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(lang.t(
-                                                    "宠物包校验失败",
-                                                    "Pack validation failed",
-                                                ))
+                                                RichText::new(
+                                                    lang.t(
+                                                        "宠物包校验失败",
+                                                        "Pack validation failed",
+                                                    ),
+                                                )
                                                 .strong()
                                                 .color(palette::ERROR_FG),
                                             );
@@ -1543,8 +1564,7 @@ impl SettingsApp {
                                     .size()
                                     .y;
                                 let line_gap = 4.0_f32;
-                                let block_top =
-                                    rect.center().y - (name_h + line_gap + sub_h) * 0.5;
+                                let block_top = rect.center().y - (name_h + line_gap + sub_h) * 0.5;
 
                                 paint_truncated_text(
                                     ui.painter(),
@@ -1600,8 +1620,10 @@ impl eframe::App for SettingsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
-        if let Some(cfg) = self.ipc.flush_if_due(false) {
-            self.save_config_atomic(&cfg);
+        if let Some((cfg, persist)) = self.ipc.flush_if_due(false) {
+            if persist && !self.ipc.is_enabled() {
+                self.save_config_atomic(&cfg);
+            }
         } else if self.ipc.has_pending_config() {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
         }
@@ -1651,8 +1673,13 @@ impl eframe::App for SettingsApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(cfg) = self.ipc.send_closing() {
-            self.save_config_atomic(&cfg);
+        if self.has_unpersisted_config || self.ipc.has_pending_config() {
+            self.on_config_changed(true);
+        }
+        if let Some((cfg, persist)) = self.ipc.send_closing() {
+            if persist && !self.ipc.is_enabled() {
+                self.save_config_atomic(&cfg);
+            }
         }
         info!("petxcursor --settings subprocess exiting cleanly");
     }
@@ -1853,7 +1880,7 @@ fn pack_display_name(summary: &PackSummary, lang: Lang) -> String {
 }
 
 fn load_pack_for_preview(pack_id: &str, packs_dir: Option<&Path>) -> LoadedPetPack {
-    if let Some(pack) = builtin_pack(pack_id) {
+    if let Some(pack) = builtin_pack_light(pack_id) {
         return pack;
     }
     let candidate = packs_dir.map(|dir| {

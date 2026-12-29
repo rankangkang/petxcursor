@@ -116,7 +116,6 @@ pub struct WindowsOverlay {
     dib_bits: *mut u8,
     dib_size: (u32, u32),
     visible: bool,
-    keep_topmost: bool,
     layout: MonitorLayout,
 }
 
@@ -167,21 +166,19 @@ impl WindowsOverlay {
                 dib_bits: std::ptr::null_mut(),
                 dib_size: (0, 0),
                 visible: false,
-                keep_topmost: false,
                 layout: query_monitor_layout(),
             })
         }
     }
 
     pub fn new_cursor_overlay() -> Result<Self, PlatformError> {
-        let mut overlay = Self::new()?;
-        overlay.keep_topmost = true;
-        Ok(overlay)
+        Self::new()
     }
 
     /// Refreshes the cached Per-Monitor DPI layout (e.g. after `WM_DISPLAYCHANGE`).
     pub fn refresh_monitors(&mut self) {
         self.layout = query_monitor_layout();
+        PlatformOverlay::reassert_topmost(self);
     }
 
     fn ensure_dib(&mut self, phys_w: u32, phys_h: u32) -> Result<(), PlatformError> {
@@ -246,17 +243,9 @@ impl PlatformOverlay for WindowsOverlay {
     fn show(&mut self) -> Result<(), PlatformError> {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
         }
         self.visible = true;
+        PlatformOverlay::reassert_topmost(self);
         Ok(())
     }
 
@@ -274,6 +263,26 @@ impl PlatformOverlay for WindowsOverlay {
 
     fn is_on_active_space(&self) -> bool {
         true
+    }
+
+    fn refresh_monitors(&mut self) {
+        WindowsOverlay::refresh_monitors(self);
+    }
+
+    fn reassert_topmost(&mut self) {
+        if self.visible {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
     }
 
     fn present(
@@ -351,17 +360,6 @@ impl PlatformOverlay for WindowsOverlay {
                 ULW_ALPHA,
             )
             .map_err(|e| PlatformError::OsFailure(format!("UpdateLayeredWindow failed: {e}")))?;
-            if self.keep_topmost && self.visible {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
         }
         Ok(())
     }

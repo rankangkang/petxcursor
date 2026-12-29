@@ -18,16 +18,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Queries the Windows foreground window (`GetForegroundWindow`), its executable name,
 /// and whether its window rectangle covers the full monitor bounds (exclusive/borderless fullscreen).
 #[derive(Debug, Default)]
-pub struct WindowsForegroundMonitor;
+pub struct WindowsForegroundMonitor {
+    last_hwnd: isize,
+    last_pid: u32,
+    executable_name: Option<String>,
+    app_name: Option<String>,
+    is_desktop_shell: bool,
+}
 
 impl WindowsForegroundMonitor {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn refresh_monitors(&mut self) {
+        self.last_hwnd = 0;
     }
 }
 
 impl ForegroundMonitor for WindowsForegroundMonitor {
     fn poll_foreground(&mut self) -> ForegroundApp {
+        self.poll_foreground_with_options(true)
+    }
+
+    fn poll_foreground_with_options(&mut self, check_fullscreen: bool) -> ForegroundApp {
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.0.is_null() {
             return ForegroundApp::default();
@@ -41,20 +55,28 @@ impl ForegroundMonitor for WindowsForegroundMonitor {
             let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
 
-        let executable_name = if pid != 0 {
-            query_process_exe_name(pid)
-        } else {
-            None
-        };
-        let app_name = executable_name.as_deref().map(|exe| {
-            Path::new(exe)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(exe)
-                .to_string()
-        });
+        let hwnd_key = hwnd.0 as isize;
+        if self.last_hwnd != hwnd_key || self.last_pid != pid {
+            let executable_name = if pid != 0 {
+                query_process_exe_name(pid)
+            } else {
+                None
+            };
+            let app_name = executable_name.as_deref().map(|exe| {
+                Path::new(exe)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(exe)
+                    .to_string()
+            });
+            self.last_hwnd = hwnd_key;
+            self.last_pid = pid;
+            self.executable_name = executable_name;
+            self.app_name = app_name;
+            self.is_desktop_shell = is_desktop_shell_window(hwnd);
+        }
 
-        let is_fullscreen = if visible && !iconic && !is_desktop_shell_window(hwnd) {
+        let is_fullscreen = if check_fullscreen && visible && !iconic && !self.is_desktop_shell {
             is_window_fullscreen(hwnd)
         } else {
             false
@@ -62,11 +84,15 @@ impl ForegroundMonitor for WindowsForegroundMonitor {
 
         ForegroundApp {
             bundle_id: None,
-            app_name,
-            executable_name,
+            app_name: self.app_name.clone(),
+            executable_name: self.executable_name.clone(),
             is_fullscreen,
             pid: (pid != 0).then_some(pid),
         }
+    }
+
+    fn refresh_monitors(&mut self) {
+        WindowsForegroundMonitor::refresh_monitors(self);
     }
 }
 

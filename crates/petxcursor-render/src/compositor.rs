@@ -398,38 +398,49 @@ fn apply_pet_opacity(pixmap: &mut Pixmap, params: &PetOpacityParams, dpi: f32) {
     }
 
     let width = pixmap.width() as usize;
+    let height = pixmap.height() as usize;
+    let inv_dpi = 1.0 / dpi;
+    let data = pixmap.data_mut();
     if let Some(spotlight) = params.spotlight {
         let min_opacity = spotlight.min_opacity.clamp(0.0, 1.0);
         let inner = spotlight.inner_radius.max(0.0);
         let outer = spotlight.outer_radius.max(inner);
-        for (index, px) in pixmap
-            .data_mut()
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            if px[3] == 0 {
-                continue;
+        let inner_sq = inner * inner;
+        let outer_sq = outer * outer;
+        let inv_span = if outer > inner {
+            1.0 / (outer - inner)
+        } else {
+            0.0
+        };
+        for (y, row) in data.chunks_exact_mut(width * 4).take(height).enumerate() {
+            let ly = (y as f32 + 0.5) * inv_dpi;
+            let dy = ly - spotlight.center_local.y;
+            let dy_sq = dy * dy;
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if px[3] == 0 {
+                    continue;
+                }
+                let lx = (x as f32 + 0.5) * inv_dpi;
+                let dx = lx - spotlight.center_local.x;
+                let dist_sq = dx * dx + dy_sq;
+                let spot_alpha = if dist_sq >= outer_sq {
+                    if opacity >= 0.998 {
+                        continue;
+                    }
+                    1.0
+                } else if dist_sq <= inner_sq {
+                    min_opacity
+                } else {
+                    let dist = dist_sq.sqrt();
+                    let t = ((dist - inner) * inv_span).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    min_opacity + (1.0 - min_opacity) * smooth
+                };
+                scale_premultiplied_pixel(px, opacity * spot_alpha);
             }
-            let x = (index % width) as f32;
-            let y = (index / width) as f32;
-            let lx = (x + 0.5) / dpi;
-            let ly = (y + 0.5) / dpi;
-            let dist = (lx - spotlight.center_local.x).hypot(ly - spotlight.center_local.y);
-            let t = if outer > inner {
-                ((dist - inner) / (outer - inner)).clamp(0.0, 1.0)
-            } else if dist >= outer {
-                1.0
-            } else {
-                0.0
-            };
-            let smooth = t * t * (3.0 - 2.0 * t);
-            let spot_alpha = min_opacity + (1.0 - min_opacity) * smooth;
-            scale_premultiplied_pixel(px, opacity * spot_alpha);
         }
     } else {
-        for px in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut() {
+        for px in data.as_chunks_mut::<4>().0.iter_mut() {
             if px[3] != 0 {
                 scale_premultiplied_pixel(px, opacity);
             }
@@ -439,11 +450,12 @@ fn apply_pet_opacity(pixmap: &mut Pixmap, params: &PetOpacityParams, dpi: f32) {
 
 #[inline]
 fn scale_premultiplied_pixel(px: &mut [u8], factor: f32) {
-    let factor = factor.clamp(0.0, 1.0);
-    let alpha = ((px[3] as f32) * factor).round().clamp(0.0, 255.0) as u8;
-    px[0] = (((px[0] as f32) * factor).round().clamp(0.0, 255.0) as u8).min(alpha);
-    px[1] = (((px[1] as f32) * factor).round().clamp(0.0, 255.0) as u8).min(alpha);
-    px[2] = (((px[2] as f32) * factor).round().clamp(0.0, 255.0) as u8).min(alpha);
+    let f = (factor.clamp(0.0, 1.0) * 256.0).round() as u32;
+    let alpha = ((px[3] as u32 * f + 128) >> 8).min(255) as u8;
+    let alpha_u32 = alpha as u32;
+    px[0] = ((px[0] as u32 * f + 128) >> 8).min(alpha_u32) as u8;
+    px[1] = ((px[1] as u32 * f + 128) >> 8).min(alpha_u32) as u8;
+    px[2] = ((px[2] as u32 * f + 128) >> 8).min(alpha_u32) as u8;
     px[3] = alpha;
 }
 
@@ -976,5 +988,131 @@ mod tests {
             under != baseline,
             "under-pet cursor should remain visible outside the cat silhouette"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_procedural_coats_frame_time() {
+        use petxcursor_core::clips::{eval_clip, ClipId, DEFAULT_PAW_YAW};
+        use std::time::Instant;
+
+        const FRAMES: usize = 60;
+        const WARMUP_FRAMES: usize = 3;
+
+        struct Scenario {
+            name: &'static str,
+            logical_size: (u32, u32),
+            dpi: f32,
+            pet_pos: Vec2,
+            pet_scale: f32,
+            spotlight: Option<SpotlightFade>,
+        }
+
+        let scenarios = [
+            Scenario {
+                name: "desktop-retina",
+                logical_size: (256, 256),
+                dpi: 2.0,
+                pet_pos: Vec2::new(128.0, 170.0),
+                pet_scale: 1.0,
+                spotlight: None,
+            },
+            Scenario {
+                name: "desktop-retina-spotlight",
+                logical_size: (256, 256),
+                dpi: 2.0,
+                pet_pos: Vec2::new(128.0, 170.0),
+                pet_scale: 1.0,
+                spotlight: Some(SpotlightFade {
+                    center_local: Vec2::new(150.0, 145.0),
+                    inner_radius: 28.0,
+                    outer_radius: 86.0,
+                    min_opacity: 0.25,
+                }),
+            },
+            Scenario {
+                name: "settings-preview",
+                logical_size: (440, 340),
+                dpi: 2.0,
+                pet_pos: Vec2::new(220.0, 246.5),
+                pet_scale: 2.15,
+                spotlight: None,
+            },
+        ];
+        let coats = [
+            ProceduralCoat::Black,
+            ProceduralCoat::Orange,
+            ProceduralCoat::Tuxedo,
+            ProceduralCoat::Calico,
+            ProceduralCoat::ShibaYellow,
+            ProceduralCoat::ShibaBlack,
+        ];
+        let walk_duration = ClipId::Walk.spec().duration;
+
+        for scenario in &scenarios {
+            println!(
+                "\n[{}] logical={}x{} dpi={:.1} scale={:.2} spotlight={}",
+                scenario.name,
+                scenario.logical_size.0,
+                scenario.logical_size.1,
+                scenario.dpi,
+                scenario.pet_scale,
+                scenario.spotlight.is_some(),
+            );
+            for coat in coats {
+                let mut compositor = Compositor::new();
+                let req = ProceduralRenderRequest {
+                    logical_size: scenario.logical_size,
+                    dpi_scale: scenario.dpi,
+                    pet_pos: scenario.pet_pos,
+                    pet_scale: scenario.pet_scale,
+                    coat,
+                    outline: true,
+                    rim: true,
+                    shadow: true,
+                    fx: true,
+                    debug_bones: false,
+                    pet_opacity: PetOpacityParams {
+                        opacity: 1.0,
+                        spotlight: scenario.spotlight,
+                    },
+                    under_pet_cursor: None,
+                    cursor_overlay: None,
+                    distant_hotspot: None,
+                    click_ripples: Vec::new(),
+                };
+                let pose_at = |frame: usize| {
+                    let phase = ((frame as f64 / 60.0) % walk_duration) / walk_duration;
+                    let mut pose = eval_clip(ClipId::Walk, phase, DEFAULT_PAW_YAW);
+                    pose.root.yaw = DEFAULT_PAW_YAW;
+                    pose
+                };
+                for frame in 0..WARMUP_FRAMES {
+                    let pose = pose_at(frame);
+                    let rendered = compositor
+                        .render_procedural(&pose, &req)
+                        .expect("warmup procedural render");
+                    std::hint::black_box(rendered.data()[0]);
+                }
+
+                let mut frame_times_ms = Vec::with_capacity(FRAMES);
+                for frame in 0..FRAMES {
+                    let pose = pose_at(frame);
+                    let started = Instant::now();
+                    let rendered = compositor
+                        .render_procedural(&pose, &req)
+                        .expect("benchmark procedural render");
+                    frame_times_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                    std::hint::black_box(rendered.data()[0]);
+                }
+                frame_times_ms.sort_by(f64::total_cmp);
+                let avg_ms = frame_times_ms.iter().sum::<f64>() / FRAMES as f64;
+                let p95_idx = ((FRAMES as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(FRAMES - 1);
+                let p95_ms = frame_times_ms[p95_idx];
+                println!("  {coat:?}: avg {avg_ms:.3} ms, p95 {p95_ms:.3} ms ({FRAMES} frames)");
+            }
+        }
     }
 }

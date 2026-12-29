@@ -25,6 +25,9 @@ pub struct MacInputSampler {
     prev_buttons: MouseButtons,
     global_monitor: Option<Retained<AnyObject>>,
     local_monitor: Option<Retained<AnyObject>>,
+    screens: Vec<ScreenInfo>,
+    primary_height: f64,
+    virtual_bounds: (Vec2, Vec2),
 }
 
 impl MacInputSampler {
@@ -54,21 +57,59 @@ impl MacInputSampler {
         let local_monitor =
             unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_block) };
 
-        Self {
+        let mut sampler = Self {
             mtm,
             pending,
             prev_buttons: MouseButtons::default(),
             global_monitor,
             local_monitor,
-        }
+            screens: Vec::new(),
+            primary_height: 1080.0,
+            virtual_bounds: (Vec2::ZERO, Vec2::new(1920.0, 1080.0)),
+        };
+        sampler.refresh_monitors();
+        sampler
     }
 
-    fn primary_screen_height(&self) -> f64 {
+    /// Refreshes cached screen geometry after a display-parameter change.
+    pub fn refresh_monitors(&mut self) {
         let screens = NSScreen::screens(self.mtm);
         if screens.is_empty() {
-            return 1080.0;
+            self.primary_height = 1080.0;
+            self.screens.clear();
+            let default = ScreenInfo::default();
+            self.virtual_bounds = (default.origin, default.origin + default.size);
+            return;
         }
-        screens.objectAtIndex(0).frame().size.height
+
+        let primary_height = screens.objectAtIndex(0).frame().size.height;
+        let mut cached = Vec::with_capacity(screens.count());
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for idx in 0..screens.count() {
+            let screen = screens.objectAtIndex(idx);
+            let frame = screen.frame();
+            let info = cocoa_screen_to_info(
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+                screen.backingScaleFactor() as f32,
+                idx == 0,
+                primary_height,
+            );
+            min_x = min_x.min(info.origin.x);
+            min_y = min_y.min(info.origin.y);
+            max_x = max_x.max(info.origin.x + info.size.x);
+            max_y = max_y.max(info.origin.y + info.size.y);
+            cached.push(info);
+        }
+
+        self.primary_height = primary_height;
+        self.screens = cached;
+        self.virtual_bounds = (Vec2::new(min_x, min_y), Vec2::new(max_x, max_y));
     }
 }
 
@@ -110,9 +151,8 @@ fn record_event(pending: &Arc<Mutex<PendingEvents>>, event: &NSEvent) {
 
 impl InputSampler for MacInputSampler {
     fn sample(&mut self) -> InputSnapshot {
-        let primary_height = self.primary_screen_height();
         let loc = NSEvent::mouseLocation();
-        let cursor_pos = cocoa_point_to_logical(loc.x, loc.y, primary_height);
+        let cursor_pos = cocoa_point_to_logical(loc.x, loc.y, self.primary_height);
 
         let pressed_mask = NSEvent::pressedMouseButtons();
         let buttons = MouseButtons {
@@ -154,29 +194,14 @@ impl InputSampler for MacInputSampler {
     }
 
     fn screen_at(&self, pos: Vec2) -> ScreenInfo {
-        let screens = NSScreen::screens(self.mtm);
-        if screens.is_empty() {
+        if self.screens.is_empty() {
             return ScreenInfo::default();
         }
-        let primary_height = screens.objectAtIndex(0).frame().size.height;
 
         let mut fallback = ScreenInfo::default();
         let mut best_dist_sq = f32::INFINITY;
 
-        for idx in 0..screens.count() {
-            let screen = screens.objectAtIndex(idx);
-            let frame = screen.frame();
-            let scale = screen.backingScaleFactor() as f32;
-            let info = cocoa_screen_to_info(
-                frame.origin.x,
-                frame.origin.y,
-                frame.size.width,
-                frame.size.height,
-                scale,
-                idx == 0,
-                primary_height,
-            );
-
+        for &info in &self.screens {
             let inside = pos.x >= info.origin.x
                 && pos.x <= info.origin.x + info.size.x
                 && pos.y >= info.origin.y
@@ -197,56 +222,20 @@ impl InputSampler for MacInputSampler {
         fallback
     }
 
+    fn refresh_monitors(&mut self) {
+        MacInputSampler::refresh_monitors(self);
+    }
+
     fn virtual_desktop_bounds(&self) -> (Vec2, Vec2) {
-        let screens = NSScreen::screens(self.mtm);
-        if screens.is_empty() {
-            let def = ScreenInfo::default();
-            return (def.origin, def.origin + def.size);
-        }
-        let primary_height = screens.objectAtIndex(0).frame().size.height;
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for idx in 0..screens.count() {
-            let screen = screens.objectAtIndex(idx);
-            let frame = screen.frame();
-            let info = cocoa_screen_to_info(
-                frame.origin.x,
-                frame.origin.y,
-                frame.size.width,
-                frame.size.height,
-                screen.backingScaleFactor() as f32,
-                idx == 0,
-                primary_height,
-            );
-            min_x = min_x.min(info.origin.x);
-            min_y = min_y.min(info.origin.y);
-            max_x = max_x.max(info.origin.x + info.size.x);
-            max_y = max_y.max(info.origin.y + info.size.y);
-        }
-        (Vec2::new(min_x, min_y), Vec2::new(max_x, max_y))
+        self.virtual_bounds
     }
 
     fn is_point_on_screen(&self, pos: Vec2) -> bool {
-        let screens = NSScreen::screens(self.mtm);
-        if screens.is_empty() {
+        if self.screens.is_empty() {
             return false;
         }
-        let primary_height = screens.objectAtIndex(0).frame().size.height;
         const EDGE_TOL: f32 = 4.0;
-        for idx in 0..screens.count() {
-            let screen = screens.objectAtIndex(idx);
-            let frame = screen.frame();
-            let info = cocoa_screen_to_info(
-                frame.origin.x,
-                frame.origin.y,
-                frame.size.width,
-                frame.size.height,
-                screen.backingScaleFactor() as f32,
-                idx == 0,
-                primary_height,
-            );
+        for &info in &self.screens {
             if pos.x >= info.origin.x - EDGE_TOL
                 && pos.x <= info.origin.x + info.size.x + EDGE_TOL
                 && pos.y >= info.origin.y - EDGE_TOL

@@ -26,14 +26,15 @@ use objc2_app_kit::{
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSNotification, NSNotificationCenter, NSNotificationName, NSPoint,
-    NSRunLoop, NSRunLoopCommonModes, NSTimer,
+    MainThreadMarker, NSActivityOptions, NSDate, NSNotification, NSNotificationCenter,
+    NSNotificationName, NSPoint, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::info;
 
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -255,8 +256,12 @@ where
         );
     }
 
-    let callback: Rc<RefCell<Box<dyn FnMut() -> TickControl>>> =
-        Rc::new(RefCell::new(Box::new(on_tick)));
+    let initial_deadline = Instant::now() + tick_interval(initial_interval_ms);
+    let callback = Rc::new(RefCell::new(TimerLoopState {
+        on_tick,
+        next_deadline: initial_deadline,
+        last_interval_ms: initial_interval_ms,
+    }));
     let app_retained = app.retain();
 
     let cb_clone = Rc::clone(&callback);
@@ -270,34 +275,51 @@ where
             return;
         }
 
-        let tick_start = std::time::Instant::now();
-
-        let control = {
+        let next_remaining = {
             let Ok(mut f) = cb_clone.try_borrow_mut() else {
                 return;
             };
-            (f)()
+            let control = (f.on_tick)();
+            if control.should_exit || EXIT_REQUESTED.load(Ordering::SeqCst) {
+                None
+            } else {
+                let target = tick_interval(control.next_interval_ms);
+                let now = Instant::now();
+                if control.next_interval_ms != f.last_interval_ms {
+                    f.next_deadline = now + target;
+                } else {
+                    f.next_deadline += target;
+                    if now.saturating_duration_since(f.next_deadline) > target * 2 {
+                        f.next_deadline = now + target;
+                    }
+                }
+                f.last_interval_ms = control.next_interval_ms;
+                Some(
+                    f.next_deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1)),
+                )
+            }
         };
 
-        if control.should_exit || EXIT_REQUESTED.load(Ordering::SeqCst) {
+        let Some(remaining) = next_remaining else {
             emergency_restore_system_cursor();
             timer.invalidate();
             stop_ns_app(&app_retained);
             return;
-        }
+        };
 
-        let target =
-            std::time::Duration::from_millis(control.next_interval_ms.clamp(4, 1000) as u64);
-        let remaining = target
-            .saturating_sub(tick_start.elapsed())
-            .max(std::time::Duration::from_millis(1));
         let next_fire = NSDate::dateWithTimeIntervalSinceNow(remaining.as_secs_f64());
         timer.setFireDate(&next_fire);
     });
 
-    let initial_secs = (initial_interval_ms.clamp(4, 1000) as f64) / 1000.0;
+    let initial_secs = initial_deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1))
+        .as_secs_f64();
     // Use a long repeating period because each firing explicitly reschedules `fireDate` dynamically.
     let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(60.0, true, &block) };
+    timer.setTolerance(0.0);
     timer.setFireDate(&NSDate::dateWithTimeIntervalSinceNow(initial_secs));
 
     let run_loop = NSRunLoop::mainRunLoop();
@@ -305,10 +327,31 @@ where
         run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
     }
 
+    let process_info = NSProcessInfo::processInfo();
+    let activity_reason = NSString::from_str("petxcursor real-time cursor companion");
+    let activity = process_info.beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        &activity_reason,
+    );
     app.run();
+    unsafe { process_info.endActivity(&activity) };
     timer.invalidate();
     emergency_restore_system_cursor();
     Ok(())
+}
+
+struct TimerLoopState<F> {
+    on_tick: F,
+    next_deadline: Instant,
+    last_interval_ms: u32,
+}
+
+fn tick_interval(interval_ms: u32) -> Duration {
+    if interval_ms == 16 {
+        Duration::from_micros(16_667)
+    } else {
+        Duration::from_millis(interval_ms.clamp(4, 1000) as u64)
+    }
 }
 
 fn stop_ns_app(app: &NSApplication) {

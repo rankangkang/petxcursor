@@ -728,6 +728,7 @@ pub struct CatController {
     timing: ControllerTiming,
     occlusion_input: OcclusionInput,
     safe_ring_expand: f64,
+    dodge_side: f64,
 
     // Cursor history
     cur_x: f64,
@@ -852,6 +853,7 @@ impl CatController {
             timing: ControllerTiming::default(),
             occlusion_input: OcclusionInput::default(),
             safe_ring_expand: 1.0,
+            dodge_side: 0.0,
             cur_x: cx,
             cur_y: cy,
             cur_t: None,
@@ -1187,7 +1189,7 @@ impl CatController {
     }
 
     fn safe_ring_desired_root_world(
-        &self,
+        &mut self,
         cursor_x: f64,
         cursor_y: f64,
         cursor_vx: f64,
@@ -1204,6 +1206,9 @@ impl CatController {
         let oy = body_y - cursor_y;
         let body_dist_px = ox.hypot(oy);
         let cursor_speed = cursor_vx.hypot(cursor_vy);
+        if body_dist_px > r_safe * 1.45 || cursor_speed < 20.0 {
+            self.dodge_side = 0.0;
+        }
         let margin = (BODY_RADIUS + 10.0) * scale;
         let bound_clearance = |x: f64, y: f64| -> f64 {
             let mut clearance = f64::INFINITY;
@@ -1225,33 +1230,45 @@ impl CatController {
         let (mut ux_s, mut uy_s) = if body_dist_px > 2.0 {
             let mut ux = ox / body_dist_px;
             let mut uy = oy / body_dist_px;
-            if cursor_speed > 40.0 && body_dist_px < r_safe * 1.08 {
+            if cursor_speed > 40.0 && body_dist_px < r_safe * 1.25 {
                 let vcx = cursor_vx / cursor_speed;
                 let vcy = cursor_vy / cursor_speed;
-                if vcx * ux + vcy * uy > 0.85 {
+                let dot = vcx * ux + vcy * uy;
+                if dot > 0.45 {
                     let perp_x = -vcy;
                     let perp_y = vcx;
-                    let plus_x = ux + perp_x * 0.24;
-                    let plus_y = uy + perp_y * 0.24;
-                    let plus_len = plus_x.hypot(plus_y).max(1e-9);
-                    let minus_x = ux - perp_x * 0.24;
-                    let minus_y = uy - perp_y * 0.24;
-                    let minus_len = minus_x.hypot(minus_y).max(1e-9);
-                    let plus_clearance = bound_clearance(
-                        cursor_x + plus_x / plus_len * r_safe,
-                        cursor_y + plus_y / plus_len * r_safe,
-                    );
-                    let minus_clearance = bound_clearance(
-                        cursor_x + minus_x / minus_len * r_safe,
-                        cursor_y + minus_y / minus_len * r_safe,
-                    );
-                    if plus_clearance + 1e-6 >= minus_clearance {
-                        ux = plus_x / plus_len;
-                        uy = plus_y / plus_len;
-                    } else {
-                        ux = minus_x / minus_len;
-                        uy = minus_y / minus_len;
+                    let deflect = smoothstep_f64(0.45, 0.92, dot) * 1.05;
+                    if self.dodge_side == 0.0 {
+                        let side_proj = ux * perp_x + uy * perp_y;
+                        if side_proj.abs() >= 0.12 {
+                            self.dodge_side = side_proj.signum();
+                        } else {
+                            let plus_x = ux + perp_x * deflect;
+                            let plus_y = uy + perp_y * deflect;
+                            let plus_len = plus_x.hypot(plus_y).max(1e-9);
+                            let minus_x = ux - perp_x * deflect;
+                            let minus_y = uy - perp_y * deflect;
+                            let minus_len = minus_x.hypot(minus_y).max(1e-9);
+                            let plus_clearance = bound_clearance(
+                                cursor_x + plus_x / plus_len * r_safe,
+                                cursor_y + plus_y / plus_len * r_safe,
+                            );
+                            let minus_clearance = bound_clearance(
+                                cursor_x + minus_x / minus_len * r_safe,
+                                cursor_y + minus_y / minus_len * r_safe,
+                            );
+                            self.dodge_side = if plus_clearance + 1e-6 >= minus_clearance {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                        }
                     }
+                    ux += perp_x * self.dodge_side * deflect;
+                    uy += perp_y * self.dodge_side * deflect;
+                    let len = ux.hypot(uy).max(1e-9);
+                    ux /= len;
+                    uy /= len;
                 }
             }
             (ux, uy)
@@ -2077,13 +2094,15 @@ impl CatController {
             self.chase_speed = 0.0;
         } else if safe_ring_active {
             if ring_screen_err > 0.25 && ring_edist > 1e-9 {
+                let cursor_screen_v = cur_vx.hypot(cur_vy);
                 let step_px = if body_dist_px < r_safe {
-                    let tau_repel = (0.045 / speed_mult).clamp(0.015, 0.12);
-                    (ring_screen_err * (1.0 - (-dt / tau_repel).exp()))
-                        .min(1200.0 * speed_mult * dt)
+                    let tau_repel = (0.032 / speed_mult).clamp(0.012, 0.10);
+                    let exp_step = ring_screen_err * (1.0 - (-dt / tau_repel).exp());
+                    let lateral_assist = cursor_screen_v * 0.35 * dt;
+                    (exp_step + lateral_assist)
                         .min(ring_screen_err)
+                        .min(1500.0 * speed_mult * dt)
                 } else {
-                    let cursor_screen_v = cur_vx.hypot(cur_vy);
                     let cursor_feedforward =
                         mix_f64(0.25, 1.35, self.follow_responsiveness.clamp(0.0, 1.0));
                     self.follow_step_px(
@@ -4575,6 +4594,69 @@ mod tests {
         assert!(
             max_move < 1.0,
             "cat dodged while Purr360 was active: {max_move:.2}px"
+        );
+    }
+
+    #[test]
+    fn downward_swipe_dodges_laterally_without_overtake_flip() {
+        let start = Vec2::new(500.0, 200.0);
+        let mut ctrl = CatController::new(start, 1.0);
+        ctrl.set_bounds(1600.0, 1200.0);
+        place_body_center(&mut ctrl, Vec2::new(500.0, 280.0));
+        ctrl.pointer_move(start.x as f64, start.y as f64, Some(0.0));
+        face_cursor_for_test(&mut ctrl, start);
+        ctrl.set_occlusion_input(OcclusionInput {
+            dodge_enabled: true,
+            interactive_cursor: true,
+            cursor_in_body: false,
+        });
+
+        let mut t = 0.0;
+        let mut last = ctrl.update(0.016, Some(t));
+        let mut previous_center = last.body_center_screen;
+        let mut previous_yaw = last.pose.root.yaw;
+        let mut previous_target_yaw = ctrl.target_yaw;
+        let mut max_step = 0.0_f32;
+        let mut max_yaw_step = 0.0_f64;
+        let mut max_target_yaw_step = 0.0_f64;
+        let mut min_body_dist = last.body_center_screen.distance(start);
+        let mut max_lateral = 0.0_f32;
+        let mut saw_dodge = false;
+
+        for frame in 1..=80 {
+            t += 16.0;
+            let cursor = Vec2::new(500.0, 200.0 + frame as f32 * 5.0);
+            ctrl.pointer_move(cursor.x as f64, cursor.y as f64, Some(t));
+            last = ctrl.update(0.016, Some(t));
+            saw_dodge |= ctrl.dodge_side != 0.0;
+            min_body_dist = min_body_dist.min(last.body_center_screen.distance(cursor));
+            max_lateral = max_lateral.max((last.body_center_screen.x - start.x).abs());
+            max_step = max_step.max((last.body_center_screen - previous_center).length());
+            previous_center = last.body_center_screen;
+            max_yaw_step = max_yaw_step.max((last.pose.root.yaw - previous_yaw).abs());
+            previous_yaw = last.pose.root.yaw;
+            max_target_yaw_step = max_target_yaw_step
+                .max(wrap_angle_f64(ctrl.target_yaw - previous_target_yaw).abs());
+            previous_target_yaw = ctrl.target_yaw;
+        }
+
+        assert!(saw_dodge, "downward swipe never committed to a dodge side");
+        assert!(
+            max_lateral > last.body_radius_px * 1.5,
+            "cat did not sidestep far enough: lateral={max_lateral:.1}px"
+        );
+        assert!(
+            min_body_dist >= last.body_radius_px - 1.0,
+            "cursor overtook the body radius: min_dist={min_body_dist:.1}px"
+        );
+        assert!(max_step < 30.0, "dodge jumped {max_step:.1}px in a frame");
+        assert!(
+            max_target_yaw_step < 1.2,
+            "dodge target heading snapped by {max_target_yaw_step:.2}rad"
+        );
+        assert!(
+            max_yaw_step < 0.35,
+            "dodge yaw reversed violently by {max_yaw_step:.2}rad"
         );
     }
 

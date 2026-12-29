@@ -2,6 +2,7 @@ use crate::windows::cursor::restore_all_system_cursors;
 use crate::windows::overlay::take_window_lifecycle_events;
 use crate::{PlatformError, PlatformLifecycleEvents, TickControl};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -43,10 +44,12 @@ where
         .map_err(|e| PlatformError::OsFailure(format!("CreateWaitableTimerExW failed: {e}")))?
     };
 
-    let arm_timer = |interval_ms: u32| -> Result<(), PlatformError> {
-        let clamped = interval_ms.clamp(4, 1000) as i64;
+    let arm_timer = |deadline: Instant| -> Result<(), PlatformError> {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
         // Negative due time expresses a relative delay in 100-nanosecond units.
-        let due_time: i64 = -(clamped * 10_000);
+        let due_time = -(remaining.as_nanos() as i64 / 100).max(1);
         unsafe {
             SetWaitableTimer(timer, &due_time, 0, None, None, false)
                 .map_err(|e| PlatformError::OsFailure(format!("SetWaitableTimer failed: {e}")))
@@ -54,7 +57,9 @@ where
     };
 
     let result = (|| -> Result<(), PlatformError> {
-        arm_timer(initial_interval_ms)?;
+        let mut last_interval_ms = initial_interval_ms;
+        let mut next_deadline = Instant::now() + tick_interval(initial_interval_ms);
+        arm_timer(next_deadline)?;
         let handles = [timer];
         let mut pending = PlatformLifecycleEvents::default();
 
@@ -108,8 +113,24 @@ where
                 if ctrl.should_exit {
                     break;
                 }
+                let now_after_tick = Instant::now();
+                let interval_changed = ctrl.next_interval_ms != last_interval_ms;
                 if wait_res == WAIT_OBJECT_0 {
-                    arm_timer(ctrl.next_interval_ms)?;
+                    let target = tick_interval(ctrl.next_interval_ms);
+                    if interval_changed {
+                        next_deadline = now_after_tick + target;
+                    } else {
+                        next_deadline += target;
+                        if now_after_tick.saturating_duration_since(next_deadline) > target * 2 {
+                            next_deadline = now_after_tick + target;
+                        }
+                    }
+                } else if interval_changed {
+                    next_deadline = now_after_tick + tick_interval(ctrl.next_interval_ms);
+                }
+                last_interval_ms = ctrl.next_interval_ms;
+                if wait_res == WAIT_OBJECT_0 || interval_changed {
+                    arm_timer(next_deadline)?;
                 }
             }
         }
@@ -121,4 +142,12 @@ where
         let _ = CloseHandle(timer);
     }
     result
+}
+
+fn tick_interval(interval_ms: u32) -> Duration {
+    if interval_ms == 16 {
+        Duration::from_micros(16_667)
+    } else {
+        Duration::from_millis(interval_ms.clamp(4, 1000) as u64)
+    }
 }

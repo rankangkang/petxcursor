@@ -277,6 +277,17 @@ pub fn builtin_pack(id: &str) -> Option<LoadedPetPack> {
     })
 }
 
+/// Builds manifest-only built-in pack metadata without baking procedural sprite frames.
+pub fn builtin_pack_light(id: &str) -> Option<LoadedPetPack> {
+    Some(LoadedPetPack {
+        manifest: builtin_manifest(id)?,
+        clips: BTreeMap::new(),
+        icon: None,
+        total_pixels: 0,
+        source_path: None,
+    })
+}
+
 /// Renders the full SDF-baked sprite sheet PNG bytes for creator template export.
 pub(crate) fn builtin_sheet_png(id: &str) -> Option<Vec<u8>> {
     let style = style_for_id(id)?;
@@ -521,5 +532,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn light_builtin_packs_skip_sprite_baking() {
+        for &id in builtin_pack_ids() {
+            let pack = builtin_pack_light(id).expect("light builtin pack");
+            assert_eq!(pack.id(), id);
+            assert!(pack.clips.is_empty());
+            assert!(pack.icon.is_none());
+            assert_eq!(pack.total_pixels, 0);
+            assert!(pack.source_path.is_none());
+        }
+        assert!(builtin_pack_light("unknown-pack").is_none());
     }
 }
