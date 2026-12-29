@@ -778,7 +778,9 @@ impl PetPreviewState {
                     (1.35 * config.scale.clamp(0.6, 1.5) * self.current_shrink_mult) as f64;
                 self.controller.set_scale(stage_scale);
 
+                let allow_toy_hold = config.pointer_style.is_custom();
                 let toy_interacting_pre = self.live_hold_active
+                    || (allow_toy_hold && primary_down)
                     || self.live_last_grip_weight > 0.05
                     || self.live_last_stalk_weight > 0.05;
                 let suppress = self.live_petting_or_spinning || toy_interacting_pre;
@@ -791,7 +793,7 @@ impl PetPreviewState {
                 let interactive_hit = live_pointer_hovered
                     && !suppress
                     && config.occlusion_on_interactive_cursor
-                    && (interactive_kind || primary_down);
+                    && (interactive_kind || (!allow_toy_hold && primary_down));
                 self.controller.set_occlusion_input(OcclusionInput {
                     dodge_enabled: matches!(
                         config.occlusion_mode,
@@ -824,29 +826,55 @@ impl PetPreviewState {
                     self.pointer_snapshot = self.pointer_physics.snapshot();
                 }
 
-                let toy_interacting_now =
-                    self.live_hold_active || out.grip_weight > 0.05 || out.stalk_weight > 0.05;
+                let toy_swatting = allow_toy_hold
+                    && matches!(
+                        out.state,
+                        PetAction::PawLeft | PetAction::PawRight | PetAction::PawBoth
+                    );
+                let toy_interacting_now = self.live_hold_active
+                    || (allow_toy_hold && primary_down)
+                    || toy_swatting
+                    || out.grip_weight > 0.05
+                    || out.stalk_weight > 0.05;
                 let suppress_now = out.petting_or_spinning || toy_interacting_now;
                 let cursor_distance = self.sim_cursor_local.distance(out.body_center_screen);
-                let hover_now = live_pointer_hovered
-                    && !suppress_now
-                    && config.occlusion_on_hover
-                    && cursor_distance < out.body_radius_px;
+                let hover_strength =
+                    if live_pointer_hovered && !suppress_now && config.occlusion_on_hover {
+                        smoothstep_range(
+                            out.body_radius_px * 1.45,
+                            out.body_radius_px * 0.85,
+                            cursor_distance,
+                        )
+                    } else {
+                        0.0
+                    };
+                let hover_now = hover_strength > 0.01;
                 let interactive_hit_now = live_pointer_hovered
                     && !suppress_now
                     && config.occlusion_on_interactive_cursor
-                    && (interactive_kind || primary_down);
+                    && (interactive_kind || (!allow_toy_hold && primary_down));
+                let interactive_near_strength = if interactive_hit_now {
+                    smoothstep_range(
+                        out.body_radius_px * 2.55,
+                        out.body_radius_px * 1.65,
+                        cursor_distance,
+                    )
+                } else {
+                    0.0
+                };
                 let rest_hit = config.occlusion_on_rest
                     && matches!(out.state, PetAction::Sit | PetAction::Sleep);
-                let target_opacity = occlusion_target_opacity(
+                let target_opacity = occlusion_target_opacity_smooth(
                     config,
-                    hover_now,
+                    hover_strength,
                     interactive_hit_now,
-                    cursor_distance < out.body_radius_px * 2.15,
+                    interactive_near_strength,
                     rest_hit,
                 );
-                let opacity_tau = if target_opacity < self.current_opacity {
-                    0.08
+                let opacity_tau = if toy_interacting_now {
+                    0.06
+                } else if target_opacity < self.current_opacity {
+                    0.085
                 } else {
                     0.18
                 };
@@ -1635,6 +1663,47 @@ fn damp(current: f32, target: f32, dt: f32, tau: f32) -> f32 {
     current + (target - current) * (1.0 - (-dt / tau).exp())
 }
 
+#[inline]
+fn smoothstep_range(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn occlusion_target_opacity_smooth(
+    config: &AppConfig,
+    hover_strength: f32,
+    interactive_hit: bool,
+    interactive_near_strength: f32,
+    rest_hit: bool,
+) -> f32 {
+    let target = config.occlusion_opacity;
+    let rest_target = if rest_hit { target.max(0.45) } else { 1.0 };
+    match config.occlusion_mode {
+        OcclusionMode::Off | OcclusionMode::Dodge => 1.0,
+        OcclusionMode::Fade => {
+            let strength =
+                hover_strength
+                    .clamp(0.0, 1.0)
+                    .max(if interactive_hit { 1.0 } else { 0.0 });
+            let active_target = 1.0 + (target - 1.0) * strength;
+            active_target.min(rest_target)
+        }
+        OcclusionMode::DodgeAndFade => {
+            let strength = hover_strength.clamp(0.0, 1.0).max(if interactive_hit {
+                interactive_near_strength.clamp(0.0, 1.0)
+            } else {
+                0.0
+            });
+            let active_target = 1.0 + (target - 1.0) * strength;
+            active_target.min(rest_target)
+        }
+    }
+}
+
+#[cfg(test)]
 fn occlusion_target_opacity(
     config: &AppConfig,
     hover_now: bool,
@@ -1642,28 +1711,13 @@ fn occlusion_target_opacity(
     interactive_near: bool,
     rest_hit: bool,
 ) -> f32 {
-    let target = config.occlusion_opacity;
-    match config.occlusion_mode {
-        OcclusionMode::Off | OcclusionMode::Dodge => 1.0,
-        OcclusionMode::Fade => {
-            if hover_now || interactive_hit {
-                target
-            } else if rest_hit {
-                target.max(0.45)
-            } else {
-                1.0
-            }
-        }
-        OcclusionMode::DodgeAndFade => {
-            if hover_now || (interactive_hit && interactive_near) {
-                target
-            } else if rest_hit {
-                target.max(0.45)
-            } else {
-                1.0
-            }
-        }
-    }
+    occlusion_target_opacity_smooth(
+        config,
+        if hover_now { 1.0 } else { 0.0 },
+        interactive_hit,
+        if interactive_near { 1.0 } else { 0.0 },
+        rest_hit,
+    )
 }
 
 fn pet_opacity_params(

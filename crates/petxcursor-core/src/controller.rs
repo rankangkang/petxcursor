@@ -1049,42 +1049,47 @@ impl CatController {
         if !new_scale.is_finite() || new_scale <= 0.0 || (new_scale - self.scale).abs() < 1e-6 {
             return;
         }
-        let old_wx = self.px_to_wx(self.cur_x);
-        let old_wz = self.py_to_wz(self.cur_y);
+        let ratio = self.scale / new_scale;
+        let old_pos_x = self.pos_x;
+        let old_pos_z = self.pos_z;
         self.scale = new_scale;
-        let dx = self.px_to_wx(self.cur_x) - old_wx;
-        let dz = self.py_to_wz(self.cur_y) - old_wz;
-        self.pos_x += dx;
-        self.pos_z += dz;
-        self.tgt_x += dx;
-        self.tgt_z += dz;
-        self.anchor_x += dx;
-        self.anchor_z += dz;
-        self.clip_state.hx += dx;
-        self.clip_state.hz += dz;
+        self.pos_x *= ratio;
+        self.pos_z *= ratio;
+        self.vel_x *= ratio;
+        self.vel_z *= ratio;
+        self.tgt_x *= ratio;
+        self.tgt_z *= ratio;
+        self.anchor_x *= ratio;
+        self.anchor_z *= ratio;
+        self.clip_state.hx *= ratio;
+        self.clip_state.hz *= ratio;
         if let Some(g) = &mut self.grab {
-            g.x += dx;
-            g.z += dz;
+            g.x *= ratio;
+            g.z *= ratio;
         }
         if let Some(o) = &mut self.demo_orbit {
-            o.x += dx;
-            o.z += dz;
+            o.x *= ratio;
+            o.z *= ratio;
         }
         if let Some(p) = &mut self.paw {
-            p.hx += dx;
-            p.hz += dz;
+            p.hx *= ratio;
+            p.hz *= ratio;
         }
+        // Keep planted feet at their exact rig-relative offset from the cat's root so the cat
+        // shrinks/grows gracefully in place around its ground contact without leg hyper-extension.
+        let pos_dx = self.pos_x - old_pos_x;
+        let pos_dz = self.pos_z - old_pos_z;
         for foot in self.feet.iter_mut().flatten() {
-            foot.x += dx;
-            foot.z += dz;
+            foot.x += pos_dx;
+            foot.z += pos_dz;
             if let Some(step) = &mut foot.step {
-                step.x += dx;
-                step.z += dz;
+                step.x += pos_dx;
+                step.z += pos_dz;
                 if let Some(tx) = &mut step.tx {
-                    *tx += dx;
+                    *tx += pos_dx;
                 }
                 if let Some(tz) = &mut step.tz {
-                    *tz += dz;
+                    *tz += pos_dz;
                 }
             }
         }
@@ -4837,6 +4842,27 @@ mod tests {
         assert!(
             max_y_error < 35.0,
             "vertical fast drag diverged by {max_y_error:.1}px"
+        );
+    }
+
+    #[test]
+    fn set_scale_shrinks_cat_in_place_without_sliding_toward_cursor() {
+        let mut ctrl = CatController::new(Vec2::new(620.0, 400.0), 1.0);
+        // Move cursor 140px away so cat and cursor are separated on screen.
+        ctrl.pointer_move(480.0, 400.0, Some(16.0));
+        let before_screen = Vec2::new(
+            ctrl.wx_to_px(ctrl.pos_x) as f32,
+            ctrl.wz_to_py(ctrl.pos_z) as f32,
+        );
+
+        ctrl.set_scale(0.62);
+        let after_screen = Vec2::new(
+            ctrl.wx_to_px(ctrl.pos_x) as f32,
+            ctrl.wz_to_py(ctrl.pos_z) as f32,
+        );
+        assert!(
+            before_screen.distance(after_screen) < 1e-3,
+            "set_scale should preserve cat root screen position: before={before_screen:?} after={after_screen:?}"
         );
     }
 }

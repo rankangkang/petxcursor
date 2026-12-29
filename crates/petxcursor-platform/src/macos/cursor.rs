@@ -21,6 +21,8 @@ use tracing::{debug, info, warn};
 
 const COMPANION_CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(64);
 const REPLACE_CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(32);
+const REHIDE_SETTLE_WINDOW: Duration = Duration::from_millis(80);
+const REHIDE_OVERRIDE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CURSOR_DIM: usize = 64;
 const ALPHA_THRESHOLD: u8 = 96;
 
@@ -163,6 +165,8 @@ fn install_panic_restore_hook() {
 pub struct MacCursorController {
     symbols: Option<PrivateCgsSymbols>,
     hidden: bool,
+    ever_confirmed_hidden: bool,
+    external_cursor_override: bool,
     hidden_since: Option<Instant>,
     rehide_failures: u8,
     last_sample: Option<Instant>,
@@ -204,6 +208,8 @@ impl MacCursorController {
         let mut ctrl = Self {
             symbols,
             hidden: false,
+            ever_confirmed_hidden: false,
+            external_cursor_override: false,
             hidden_since: None,
             rehide_failures: 0,
             last_sample: None,
@@ -506,12 +512,17 @@ impl CursorController for MacCursorController {
 
         MAC_CURSOR_HIDE_COUNT.fetch_add(1, Ordering::SeqCst);
         self.hidden = true;
+        self.external_cursor_override = false;
         self.hidden_since = Some(Instant::now());
         self.rehide_failures = 0;
         self.last_cursor_seed = None;
         self.sample_now();
+        let visible_after_hide = syms.is_cursor_visible();
+        if !visible_after_hide {
+            self.ever_confirmed_hidden = true;
+        }
         info!(
-            cursor_visible_after_hide = syms.is_cursor_visible(),
+            cursor_visible_after_hide = visible_after_hide,
             "enabled macOS system cursor hiding (SetsCursorInBackground=true)"
         );
         Ok(())
@@ -538,6 +549,7 @@ impl CursorController for MacCursorController {
             info!("restored macOS native system cursor");
         }
         self.hidden = false;
+        self.external_cursor_override = false;
         self.hidden_since = None;
         self.rehide_failures = 0;
         self.last_cursor_seed = None;
@@ -548,7 +560,21 @@ impl CursorController for MacCursorController {
         self.hidden
     }
 
+    fn is_native_cursor_showing(&self) -> bool {
+        !self.external_cursor_override
+    }
+
     fn poll_cursor_state(&mut self) {
+        if let Some(seed) = self
+            .symbols
+            .and_then(|symbols| symbols.current_cursor_seed())
+        {
+            if self.last_cursor_seed == Some(seed) {
+                return;
+            }
+            self.sample_now();
+            return;
+        }
         let interval = if self.hidden {
             REPLACE_CURSOR_SAMPLE_INTERVAL
         } else {
@@ -571,17 +597,24 @@ impl CursorController for MacCursorController {
             ));
         };
 
-        // Allow one short window right after hide for WindowServer to settle.
+        // Allow a short settle window after hide (or slower retry while WindowServer is
+        // temporarily overriding cursor visibility, e.g. menu bar / secure text field / Spaces).
+        let retry_interval = if self.external_cursor_override {
+            REHIDE_OVERRIDE_RETRY_INTERVAL
+        } else {
+            REHIDE_SETTLE_WINDOW
+        };
         if self
             .hidden_since
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(80))
+            .is_some_and(|t| t.elapsed() < retry_interval)
         {
             return Ok(());
         }
 
         if syms.is_cursor_visible() {
-            // Another app, menu dismissal, or space transition may have unhid the cursor.
-            // Re-assert background hiding cleanly without leaking our hide balance.
+            // Another app, menu bar dropdown, secure input, or Space transition may have
+            // temporarily revealed the native cursor. Re-assert background hiding cleanly
+            // without letting MAC_CURSOR_HIDE_COUNT grow unboundedly.
             if let Err(err) = syms.set_sets_cursor_in_background(true) {
                 self.rehide_failures = self.rehide_failures.saturating_add(1);
                 if self.rehide_failures >= 3 {
@@ -591,23 +624,42 @@ impl CursorController for MacCursorController {
                 return Ok(());
             }
             let display = CGMainDisplayID();
+            let prev = MAC_CURSOR_HIDE_COUNT.swap(0, Ordering::SeqCst);
+            for _ in 0..prev {
+                let _ = CGDisplayShowCursor(display);
+            }
             let err = CGDisplayHideCursor(display);
             if err == CGError::Success {
                 MAC_CURSOR_HIDE_COUNT.fetch_add(1, Ordering::SeqCst);
                 self.hidden_since = Some(Instant::now());
             }
             if syms.is_cursor_visible() {
-                self.rehide_failures = self.rehide_failures.saturating_add(1);
-                if self.rehide_failures >= 5 {
-                    let _ = self.restore_system_cursor();
-                    return Err(PlatformError::OsFailure(
-                        "macOS WindowServer refused to keep system cursor hidden (CGCursorIsVisible remained true)".into(),
-                    ));
+                if self.ever_confirmed_hidden {
+                    // Background hiding is proven supported on this host; WindowServer is merely
+                    // holding the cursor visible transiently. Pause self-drawn cursor overlay
+                    // instead of permanently degrading Replace mode and overwriting user config.
+                    if !self.external_cursor_override {
+                        debug!("macOS WindowServer temporarily forced native cursor visible; pausing custom pointer until it yields");
+                    }
+                    self.external_cursor_override = true;
+                    self.rehide_failures = 0;
+                } else {
+                    self.rehide_failures = self.rehide_failures.saturating_add(1);
+                    if self.rehide_failures >= 5 {
+                        let _ = self.restore_system_cursor();
+                        return Err(PlatformError::OsFailure(
+                            "macOS WindowServer refused to keep system cursor hidden (CGCursorIsVisible remained true)".into(),
+                        ));
+                    }
                 }
             } else {
+                self.ever_confirmed_hidden = true;
+                self.external_cursor_override = false;
                 self.rehide_failures = 0;
             }
         } else {
+            self.ever_confirmed_hidden = true;
+            self.external_cursor_override = false;
             self.rehide_failures = 0;
         }
 
