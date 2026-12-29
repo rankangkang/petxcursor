@@ -14,7 +14,9 @@ use petxcursor_platform::{
 };
 #[cfg(target_os = "windows")]
 use petxcursor_render::pixmap_to_straight_rgba;
-use petxcursor_render::{render_pack_app_icon_pixmap, render_studio_app_icon_png};
+use petxcursor_render::render_pack_app_icon_pixmap;
+#[cfg(target_os = "macos")]
+use petxcursor_render::render_studio_app_icon_png;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -974,11 +976,7 @@ fn apply_resident_app_icon(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (pack_id, active_pack, packs_dir, tray);
-        let _ = (
-            render_pack_app_icon_pixmap,
-            render_studio_app_icon_png,
-            apply_app_icon_png,
-        );
+        let _ = (render_pack_app_icon_pixmap, apply_app_icon_png);
     }
 }
 
