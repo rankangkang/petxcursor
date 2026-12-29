@@ -143,6 +143,10 @@ pub fn detect_env_language() -> Option<ResolvedLanguage> {
 pub struct AppConfig {
     pub schema_version: u32,
     pub active_pack_id: String,
+    /// Optional pet pack ID used for the app logo icon (Dock / window / Finder / tray badge).
+    /// When `None`, the app logo follows `active_pack_id`.
+    #[serde(default)]
+    pub app_icon_pack_id: Option<String>,
     pub pointer_style: PointerStyle,
     #[serde(default = "default_pointer_scale")]
     pub pointer_scale: f32,
@@ -213,6 +217,7 @@ impl Default for AppConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             active_pack_id: DEFAULT_PACK_ID.to_string(),
+            app_icon_pack_id: None,
             pointer_style: PointerStyle::System,
             pointer_scale: default_pointer_scale(),
             pointer_semantic_morph: true,
@@ -269,6 +274,17 @@ impl AppConfig {
         self.pointer_style.cursor_mode()
     }
 
+    /// Returns the effective pet pack ID to render as the app logo icon.
+    /// Falls back to `active_pack_id` when `app_icon_pack_id` is unset or empty.
+    #[inline]
+    pub fn effective_app_icon_pack_id(&self) -> &str {
+        self.app_icon_pack_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.active_pack_id.as_str())
+    }
+
     /// Clamps numerical settings and normalizes schema version/defaults after deserialization.
     pub fn sanitize(&mut self) {
         if self.schema_version == 0 || self.schema_version > CONFIG_SCHEMA_VERSION {
@@ -277,6 +293,11 @@ impl AppConfig {
         if self.active_pack_id.trim().is_empty() {
             self.active_pack_id = DEFAULT_PACK_ID.to_string();
         }
+        self.app_icon_pack_id = self
+            .app_icon_pack_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self.pointer_scale = sanitize_finite(self.pointer_scale, 1.0, 0.70, 1.60);
         self.scale = sanitize_finite(self.scale, 1.0, 0.4, 3.0);
         self.offset[0] = sanitize_finite(self.offset[0], 0.0, -256.0, 256.0);
@@ -586,5 +607,37 @@ mod tests {
             cfg.sanitize();
             assert_eq!(cfg.follow_responsiveness, 0.85);
         }
+    }
+
+    #[test]
+    fn app_icon_pack_id_follows_active_when_unset_and_sanitizes_blank() {
+        let mut cfg = AppConfig {
+            active_pack_id: "builtin-orange-cat".to_string(),
+            app_icon_pack_id: None,
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_app_icon_pack_id(), "builtin-orange-cat");
+
+        cfg.app_icon_pack_id = Some("   ".to_string());
+        cfg.sanitize();
+        assert_eq!(cfg.app_icon_pack_id, None);
+        assert_eq!(cfg.effective_app_icon_pack_id(), "builtin-orange-cat");
+
+        cfg.app_icon_pack_id = Some("  builtin-shiba-yellow  ".to_string());
+        cfg.sanitize();
+        assert_eq!(
+            cfg.app_icon_pack_id.as_deref(),
+            Some("builtin-shiba-yellow")
+        );
+        assert_eq!(cfg.effective_app_icon_pack_id(), "builtin-shiba-yellow");
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("icon_cfg.toml");
+        cfg.save_atomic(&path).expect("save");
+        let loaded = AppConfig::load_from_path(&path).expect("reload");
+        assert_eq!(
+            loaded.app_icon_pack_id.as_deref(),
+            Some("builtin-shiba-yellow")
+        );
     }
 }

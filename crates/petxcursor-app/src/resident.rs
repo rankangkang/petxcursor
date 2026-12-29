@@ -7,11 +7,14 @@ use directories::ProjectDirs;
 use petxcursor_core::blacklist::AutoPauseReason;
 use petxcursor_core::config::{AppConfig, CursorMode, Language, PointerStyle};
 use petxcursor_core::ipc::SettingsToMain;
-use petxcursor_pack::export_pack_template;
+use petxcursor_pack::{builtin_pack, export_pack_template, load_pack};
 use petxcursor_platform::{
-    detect_system_language_is_zh, CursorController, ForegroundMonitor, InputSampler,
-    PlatformLifecycleEvents, PlatformOverlay, TickControl,
+    apply_app_icon_png, detect_system_language_is_zh, CursorController, ForegroundMonitor,
+    InputSampler, PlatformLifecycleEvents, PlatformOverlay, TickControl,
 };
+#[cfg(target_os = "windows")]
+use petxcursor_render::pixmap_to_straight_rgba;
+use petxcursor_render::{render_pack_app_icon_pixmap, render_studio_app_icon_png};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,6 +46,7 @@ fn foreground_poll_interval(config: &AppConfig) -> Duration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TraySyncKey {
     active_pack_id: String,
+    app_icon_pack_id: Option<String>,
     pointer_style: PointerStyle,
     cursor_mode: CursorMode,
     paused: bool,
@@ -55,6 +59,7 @@ struct TraySyncKey {
 fn tray_sync_key(engine: &CompanionEngine) -> TraySyncKey {
     TraySyncKey {
         active_pack_id: engine.active_pack_id().to_string(),
+        app_icon_pack_id: engine.config().app_icon_pack_id.clone(),
         pointer_style: engine.config().pointer_style,
         cursor_mode: engine.cursor_mode(),
         paused: engine.is_paused(),
@@ -122,6 +127,7 @@ struct ResidentState<
     config_path: Option<PathBuf>,
     packs_dir: Option<PathBuf>,
     logs_dir: PathBuf,
+    last_app_icon_pack_id: String,
     last_tick: Instant,
     last_foreground_poll: Instant,
     last_tray_key: Option<TraySyncKey>,
@@ -293,12 +299,31 @@ impl<
                 TrayCommand::SelectPack(pack_id) => {
                     let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
                     info!(pack_id = %actual, "switched active pet pack");
+                    self.sync_app_icon_if_changed();
                     self.sync_tray();
                     self.sync_settings_subprocess();
                     self.save_config();
                     append_log_entry(
                         &self.logs_dir,
                         &format!("[info] switched active pet pack -> {actual}"),
+                    );
+                }
+                TrayCommand::SelectAppIcon(icon_pack_id) => {
+                    let mut next = self.engine.config().clone();
+                    next.app_icon_pack_id = icon_pack_id.clone();
+                    next.sanitize();
+                    let _ = self.engine.apply_config(
+                        next,
+                        self.packs_dir.as_deref(),
+                        &mut self.cursor_ctrl,
+                    );
+                    self.sync_app_icon_if_changed();
+                    self.sync_tray();
+                    self.sync_settings_subprocess();
+                    self.save_config();
+                    info!(
+                        app_icon = %self.engine.config().effective_app_icon_pack_id(),
+                        "updated app icon from tray menu"
                     );
                 }
                 TrayCommand::ExportTemplate => {
@@ -356,6 +381,7 @@ impl<
                     if prev_hotkey != next_hotkey || prev_language != next_language {
                         self.refresh_tray_menu();
                     }
+                    self.sync_app_icon_if_changed();
                     if degraded {
                         let reason = self
                             .engine
@@ -374,6 +400,7 @@ impl<
                         let actual = self.engine.select_pack(&pack_id, self.packs_dir.as_deref());
                         info!(pack_id = %actual, "reloaded packs and activated imported pack");
                     }
+                    self.sync_app_icon_if_changed();
                     self.refresh_tray_menu();
                     self.save_config();
                 }
@@ -513,6 +540,7 @@ impl<
     fn tray_snapshot(&self) -> TrayStateSnapshot<'_> {
         TrayStateSnapshot {
             active_pack_id: self.engine.active_pack_id(),
+            app_icon_pack_id: self.engine.config().app_icon_pack_id.as_deref(),
             pointer_style: self.engine.config().pointer_style,
             cursor_mode: self.engine.cursor_mode(),
             paused: self.engine.is_paused(),
@@ -548,6 +576,7 @@ impl<
         let key = tray_sync_key(&self.engine);
         let snap = TrayStateSnapshot {
             active_pack_id: self.engine.active_pack_id(),
+            app_icon_pack_id: self.engine.config().app_icon_pack_id.as_deref(),
             pointer_style: self.engine.config().pointer_style,
             cursor_mode: self.engine.cursor_mode(),
             paused: self.engine.is_paused(),
@@ -560,6 +589,24 @@ impl<
             Ok(()) => self.last_tray_key = Some(key),
             Err(err) => warn!(error = %err, "failed to refresh tray menu"),
         }
+    }
+
+    fn sync_app_icon_if_changed(&mut self) {
+        let desired = self
+            .engine
+            .config()
+            .effective_app_icon_pack_id()
+            .to_string();
+        if desired == self.last_app_icon_pack_id {
+            return;
+        }
+        apply_resident_app_icon(
+            &desired,
+            self.engine.active_pack(),
+            self.packs_dir.as_deref(),
+            &self.tray,
+        );
+        self.last_app_icon_pack_id = desired;
     }
 
     fn sync_settings_subprocess(&mut self) {
@@ -687,6 +734,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
+        app_icon_pack_id: engine.config().app_icon_pack_id.as_deref(),
         pointer_style: engine.config().pointer_style,
         cursor_mode: engine.cursor_mode(),
         paused: engine.is_paused(),
@@ -696,6 +744,13 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         language: engine.config().language,
     };
     let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
+    let initial_app_icon_pack_id = engine.config().effective_app_icon_pack_id().to_string();
+    apply_resident_app_icon(
+        &initial_app_icon_pack_id,
+        engine.active_pack(),
+        packs_dir.as_deref(),
+        &tray,
+    );
 
     info!(
         pack = %engine.active_pack_id(),
@@ -736,6 +791,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         config_path,
         packs_dir,
         logs_dir,
+        last_app_icon_pack_id: initial_app_icon_pack_id,
         last_tick: now,
         last_foreground_poll: now,
         last_tray_key: Some(initial_tray_key),
@@ -791,6 +847,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
+        app_icon_pack_id: engine.config().app_icon_pack_id.as_deref(),
         pointer_style: engine.config().pointer_style,
         cursor_mode: engine.cursor_mode(),
         paused: engine.is_paused(),
@@ -800,6 +857,13 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         language: engine.config().language,
     };
     let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
+    let initial_app_icon_pack_id = engine.config().effective_app_icon_pack_id().to_string();
+    apply_resident_app_icon(
+        &initial_app_icon_pack_id,
+        engine.active_pack(),
+        packs_dir.as_deref(),
+        &tray,
+    );
 
     info!(
         pack = %engine.active_pack_id(),
@@ -839,12 +903,83 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         config_path,
         packs_dir,
         logs_dir,
+        last_app_icon_pack_id: initial_app_icon_pack_id,
         last_tick: now,
         last_foreground_poll: now,
         last_tray_key: Some(initial_tray_key),
     };
 
     run_event_loop(16, move |events| state.step(events)).map_err(|e| e.to_string())
+}
+
+fn load_pack_for_app_icon(
+    pack_id: &str,
+    active_pack: Option<&petxcursor_pack::LoadedPetPack>,
+    packs_dir: Option<&Path>,
+) -> Option<petxcursor_pack::LoadedPetPack> {
+    if let Some(active) = active_pack {
+        if active.id() == pack_id {
+            return Some(active.clone());
+        }
+    }
+    if let Some(p) = builtin_pack(pack_id) {
+        return Some(p);
+    }
+    let dir = packs_dir?;
+    for candidate in [
+        dir.join(pack_id),
+        dir.join(format!("{pack_id}.petpack")),
+        dir.join(format!("{pack_id}.zip")),
+    ] {
+        if candidate.exists() {
+            if let Ok(pack) = load_pack(&candidate) {
+                return Some(pack);
+            }
+        }
+    }
+    None
+}
+
+fn apply_resident_app_icon(
+    pack_id: &str,
+    active_pack: Option<&petxcursor_pack::LoadedPetPack>,
+    packs_dir: Option<&Path>,
+    tray: &TrayController,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tray;
+        let png = render_studio_app_icon_png(pack_id, 256).or_else(|| {
+            load_pack_for_app_icon(pack_id, active_pack, packs_dir)
+                .and_then(|p| render_pack_app_icon_pixmap(&p, 256)?.encode_png().ok())
+        });
+        if let Some(bytes) = png {
+            if let Err(err) = apply_app_icon_png(&bytes) {
+                warn!(pack_id = %pack_id, error = %err, "failed to apply macOS app icon");
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = apply_app_icon_png;
+        let pm = load_pack_for_app_icon(pack_id, active_pack, packs_dir)
+            .and_then(|p| render_pack_app_icon_pixmap(&p, 64));
+        if let Some(pm) = pm {
+            let rgba = pixmap_to_straight_rgba(&pm);
+            if let Err(err) = tray.set_custom_icon_rgba(rgba, pm.width(), pm.height()) {
+                warn!(pack_id = %pack_id, error = %err, "failed to apply Windows tray icon");
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (pack_id, active_pack, packs_dir, tray);
+        let _ = (
+            render_pack_app_icon_pixmap,
+            render_studio_app_icon_png,
+            apply_app_icon_png,
+        );
+    }
 }
 
 #[cfg(test)]

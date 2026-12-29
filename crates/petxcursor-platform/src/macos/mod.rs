@@ -14,19 +14,20 @@ use crate::{PlatformError, PlatformLifecycleEvents, TickControl};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::AnyThread;
 use objc2::Message;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
     NSApplicationDidChangeScreenParametersNotification, NSApplicationWillHideNotification,
-    NSApplicationWillTerminateNotification, NSEvent, NSEventModifierFlags, NSEventType,
+    NSApplicationWillTerminateNotification, NSEvent, NSEventModifierFlags, NSEventType, NSImage,
     NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
-    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
-    NSWorkspaceWillSleepNotification,
+    NSWorkspaceIconCreationOptions, NSWorkspaceScreensDidSleepNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
+    NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSActivityOptions, NSDate, NSNotification, NSNotificationCenter,
+    MainThreadMarker, NSActivityOptions, NSData, NSDate, NSNotification, NSNotificationCenter,
     NSNotificationName, NSPoint, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
 use std::cell::RefCell;
@@ -232,6 +233,60 @@ pub fn init_accessory_app() -> Result<(MainThreadMarker, Retained<NSApplication>
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     Ok((mtm, app))
+}
+
+/// Applies a PNG image as the running macOS application icon (Dock / Cmd+Tab)
+/// and, when executing inside a `*.app` bundle, sets the bundle's Finder/Launchpad
+/// custom icon via `NSWorkspace.setIcon` without modifying signed bundle contents.
+pub fn set_macos_app_icon_png(png_bytes: &[u8]) -> Result<(), PlatformError> {
+    if png_bytes.is_empty() {
+        return Err(PlatformError::OsFailure("empty PNG icon buffer".into()));
+    }
+    let mtm = MainThreadMarker::new().ok_or_else(|| {
+        PlatformError::OsFailure("set_macos_app_icon_png must run on the main thread".into())
+    })?;
+
+    let data = NSData::with_bytes(png_bytes);
+    let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or_else(|| {
+        PlatformError::OsFailure("failed to decode NSImage from PNG bytes".into())
+    })?;
+
+    let app = NSApplication::sharedApplication(mtm);
+    unsafe {
+        app.setApplicationIconImage(Some(&image));
+    }
+
+    if let Some(bundle_path) = current_macos_app_bundle_path() {
+        let path_str = NSString::from_str(&bundle_path.to_string_lossy());
+        let ok = NSWorkspace::sharedWorkspace().setIcon_forFile_options(
+            Some(&image),
+            &path_str,
+            NSWorkspaceIconCreationOptions::empty(),
+        );
+        if !ok {
+            tracing::warn!(bundle = %bundle_path.display(), "NSWorkspace setIcon returned false");
+        }
+    }
+
+    Ok(())
+}
+
+fn current_macos_app_bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension()?.to_str()? == "app" {
+        Some(bundle_dir.to_path_buf())
+    } else {
+        None
+    }
 }
 
 /// Runs the AppKit main event loop with an adaptive-interval timer in `NSRunLoopCommonModes`.

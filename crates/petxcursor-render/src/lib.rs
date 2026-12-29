@@ -1,3 +1,4 @@
+pub mod app_icon;
 pub mod compositor;
 pub mod cursor_draw;
 pub mod effects;
@@ -5,6 +6,11 @@ pub mod rig3d;
 pub mod rig3d_fx;
 pub mod skeleton3d;
 
+pub use app_icon::{
+    pixmap_to_straight_rgba, render_pack_app_icon_ico, render_pack_app_icon_pixmap,
+    render_pack_app_icon_png, render_paw_mark_pixmap, render_sprite_app_icon_pixmap,
+    render_studio_app_icon_ico, render_studio_app_icon_pixmap, render_studio_app_icon_png,
+};
 pub use compositor::{
     rgba_to_bgra_in_place, Compositor, PetOpacityParams, ProceduralRenderRequest, RenderError,
     RenderRequest, SpotlightFade, MAX_LOGICAL_CANVAS_SIZE,
