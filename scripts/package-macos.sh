@@ -13,7 +13,16 @@ if [[ ! "${VERSION_CORE}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "error: Cargo.toml version '${VERSION}' must start with MAJOR.MINOR.PATCH" >&2
   exit 1
 fi
-ARCH="$(uname -m)"
+HOST_TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
+TARGET="${1:-${HOST_TARGET}}"
+case "${TARGET}" in
+  aarch64-apple-darwin) ARCH="arm64" ;;
+  x86_64-apple-darwin) ARCH="x86_64" ;;
+  *)
+    echo "error: unsupported macOS target '${TARGET}'" >&2
+    exit 1
+    ;;
+esac
 
 OUT_DIR="${REPO_ROOT}/dist/macos"
 APP_NAME="petxcursor.app"
@@ -25,12 +34,21 @@ ZIP_NAME="petxcursor-${VERSION}-macos-${ARCH}.zip"
 ZIP_PATH="${OUT_DIR}/${ZIP_NAME}"
 SHA_PATH="${ZIP_PATH}.sha256"
 
-echo "==> Building release binary (petxcursor v${VERSION}, ${ARCH})..."
-cargo build --release -p petxcursor-app
-
-BIN_SRC="${REPO_ROOT}/target/release/petxcursor"
+if [[ "${TARGET}" == "${HOST_TARGET}" ]]; then
+  echo "==> Building release binary (petxcursor v${VERSION}, ${ARCH})..."
+  cargo build --release -p petxcursor-app
+  BIN_SRC="${REPO_ROOT}/target/release/petxcursor"
+else
+  echo "==> Building release binary (petxcursor v${VERSION}, ${ARCH}, target ${TARGET})..."
+  cargo build --release --target "${TARGET}" -p petxcursor-app
+  BIN_SRC="${REPO_ROOT}/target/${TARGET}/release/petxcursor"
+fi
 if [[ ! -x "${BIN_SRC}" ]]; then
   echo "error: release binary not found at ${BIN_SRC}" >&2
+  exit 1
+fi
+if ! lipo -archs "${BIN_SRC}" | grep -qw "${ARCH}"; then
+  echo "error: built binary does not contain ${ARCH}" >&2
   exit 1
 fi
 
@@ -41,6 +59,13 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_SRC}" "${MACOS_DIR}/petxcursor"
 chmod +x "${MACOS_DIR}/petxcursor"
 
+ICON_BIN="${MACOS_DIR}/petxcursor"
+if [[ "${TARGET}" != "${HOST_TARGET}" ]]; then
+  echo "==> Building host helper binary for icon rendering..."
+  cargo build --release -p petxcursor-app
+  ICON_BIN="${REPO_ROOT}/target/release/petxcursor"
+fi
+
 # Generate high-resolution .icns icon directly from built-in SDF cat artwork.
 WORK_TMP="$(mktemp -d)"
 trap 'rm -rf "${WORK_TMP}"' EXIT
@@ -50,7 +75,7 @@ ICONSET_DIR="${WORK_TMP}/petxcursor.iconset"
 mkdir -p "${ICONSET_DIR}"
 
 echo "==> Rendering 1024x1024 built-in cat app icon..."
-"${MACOS_DIR}/petxcursor" --export-icon "${ICON_1024}" --pack builtin-black-cat --size 1024
+"${ICON_BIN}" --export-icon "${ICON_1024}" --pack builtin-black-cat --size 1024
 
 for sz in 16 32 128 256 512; do
   sips -z "${sz}" "${sz}" "${ICON_1024}" --out "${ICONSET_DIR}/icon_${sz}x${sz}.png" >/dev/null

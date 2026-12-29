@@ -118,13 +118,19 @@ pwsh -File scripts/package-windows.ps1
 
 ### Releasing
 
-Push a tag matching the workspace version in `Cargo.toml`:
+GitHub Actions builds and verifies the Windows x64 package on tag push. macOS packages are built locally to avoid depending on GitHub-hosted macOS runner capacity; the local publisher downloads the Windows artifact, verifies all checksums, and publishes the combined GitHub Release.
+
+Update `Cargo.toml` to the release version, commit, tag, and push:
 
 ```bash
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-For an alpha, beta, or release candidate, update `Cargo.toml` to the same SemVer version before tagging, for example `0.2.0-beta.1` and `v0.2.0-beta.1`. Tags with a prerelease suffix are published as GitHub prereleases and do not replace the latest stable release.
+Then run from the tagged commit on macOS:
 
-The `Release` workflow runs tests and Clippy, builds macOS Apple Silicon / Intel and Windows x64 archives, verifies their SHA-256 checksums, and publishes them to a GitHub Release.
+```bash
+bash scripts/publish-release.sh v0.1.0
+```
+
+For an alpha, beta, or release candidate, set both `Cargo.toml` and the tag to the same SemVer version, for example `0.2.0-beta.1` and `v0.2.0-beta.1`. The publisher builds Apple Silicon and Intel macOS archives and marks suffixed releases as GitHub prereleases without replacing the latest stable release.
