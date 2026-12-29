@@ -21,11 +21,15 @@ struct ActiveSettingsChild {
 #[derive(Default)]
 pub struct SettingsProcessManager {
     active: Option<ActiveSettingsChild>,
+    closing_children: Vec<Child>,
 }
 
 impl SettingsProcessManager {
     pub fn new() -> Self {
-        Self { active: None }
+        Self {
+            active: None,
+            closing_children: Vec::new(),
+        }
     }
 
     /// Returns the active `--settings` subprocess PID if it is still running.
@@ -192,41 +196,55 @@ impl SettingsProcessManager {
 
         if saw_closing {
             self.finish_closing_child();
-        } else {
-            self.reap_if_exited();
         }
+        self.reap_if_exited();
 
         out
     }
 
     /// Gracefully terminates the `--settings` subprocess when the resident app exits.
     pub fn shutdown(&mut self) {
-        let Some(mut active) = self.active.take() else {
-            return;
-        };
-        Self::send_to(&mut active, &MainToSettings::Shutdown);
-        drop(active.stdin.take());
+        let mut children = std::mem::take(&mut self.closing_children);
+        if let Some(mut active) = self.active.take() {
+            Self::send_to(&mut active, &MainToSettings::Shutdown);
+            drop(active.stdin.take());
+            children.push(active.child);
+        }
 
         let deadline = Instant::now() + Duration::from_millis(1500);
-        loop {
-            match active.child.try_wait() {
-                Ok(Some(status)) => {
-                    info!(pid = active.pid, status = %status, "--settings subprocess exited cleanly");
-                    return;
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                _ => {
-                    warn!(
-                        pid = active.pid,
-                        "terminating unresponsive --settings subprocess"
-                    );
-                    let _ = active.child.kill();
-                    let _ = active.child.wait();
-                    return;
+        while !children.is_empty() {
+            let mut still_running = Vec::with_capacity(children.len());
+            for mut child in children {
+                let pid = child.id();
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let _ = child.wait();
+                        info!(pid, status = %status, "--settings subprocess exited cleanly");
+                    }
+                    Ok(None) => still_running.push(child),
+                    Err(err) => {
+                        warn!(pid, error = %err, "failed checking settings child status during shutdown");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                 }
             }
+            children = still_running;
+            if children.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                for mut child in children {
+                    warn!(
+                        pid = child.id(),
+                        "terminating unresponsive --settings subprocess"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -235,25 +253,26 @@ impl SettingsProcessManager {
             return;
         };
         drop(active.stdin.take());
-        let deadline = Instant::now() + Duration::from_millis(1000);
-        loop {
-            match active.child.try_wait() {
-                Ok(Some(status)) => {
-                    info!(
-                        pid = active.pid,
-                        status = %status,
-                        "--settings subprocess exited cleanly after window close"
-                    );
-                    return;
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(15));
-                }
-                _ => {
-                    // Leave child waitable if still shutting down GL context; re-store so next tick reaps it.
-                    self.active = Some(active);
-                    return;
-                }
+        let pid = active.pid;
+        match active.child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = active.child.wait();
+                info!(
+                    pid,
+                    status = %status,
+                    "--settings subprocess exited cleanly after window close"
+                );
+            }
+            Ok(None) => {
+                self.closing_children.push(active.child);
+            }
+            Err(err) => {
+                warn!(
+                    pid,
+                    error = %err,
+                    "failed checking closing --settings subprocess; deferring reap"
+                );
+                self.closing_children.push(active.child);
             }
         }
     }
@@ -262,6 +281,7 @@ impl SettingsProcessManager {
         let exited = if let Some(active) = self.active.as_mut() {
             match active.child.try_wait() {
                 Ok(Some(status)) => {
+                    let _ = active.child.wait();
                     info!(
                         pid = active.pid,
                         status = %status,
@@ -280,6 +300,31 @@ impl SettingsProcessManager {
         };
         if exited {
             self.active = None;
+        }
+        self.reap_closing_children();
+    }
+
+    fn reap_closing_children(&mut self) {
+        let mut idx = 0;
+        while idx < self.closing_children.len() {
+            let pid = self.closing_children[idx].id();
+            match self.closing_children[idx].try_wait() {
+                Ok(Some(status)) => {
+                    info!(
+                        pid,
+                        status = %status,
+                        "reaped closing --settings subprocess"
+                    );
+                    let mut child = self.closing_children.swap_remove(idx);
+                    let _ = child.wait();
+                }
+                Ok(None) => idx += 1,
+                Err(err) => {
+                    warn!(pid, error = %err, "failed checking closing --settings child status; dropping handle");
+                    let mut child = self.closing_children.swap_remove(idx);
+                    let _ = child.wait();
+                }
+            }
         }
     }
 
@@ -371,7 +416,7 @@ mod tests {
 
         assert!(received.iter().any(|m| matches!(
             m,
-            SettingsToMain::ApplyConfig { config } if config.active_pack_id == "builtin-orange-cat" && (config.scale - 1.5).abs() < 1e-6
+            SettingsToMain::ApplyConfig { config, .. } if config.active_pack_id == "builtin-orange-cat" && (config.scale - 1.5).abs() < 1e-6
         )));
         assert!(received
             .iter()

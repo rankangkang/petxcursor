@@ -1,5 +1,5 @@
 use crate::i18n::{clip_label, direction_short_label, Lang};
-use crate::theme::palette;
+use crate::theme::{layout, palette};
 use crate::widgets::{
     icon_circle_button, paint_chevron_icon, paint_direction_arrow_icon, paint_play_pause_icon,
     pill_button, pointer_style_picker, segmented_control, studio_slider,
@@ -13,7 +13,7 @@ use petxcursor_core::config::{AppConfig, OcclusionFadeStyle, OcclusionMode, Poin
 use petxcursor_core::controller::{CatController, OcclusionInput, PawSide, COS_ELEV, SIN_ELEV};
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
 use petxcursor_core::pointer_physics::{PointerPhysics, PointerPhysicsSnapshot};
-use petxcursor_core::pose::wrap_angle_f64;
+use petxcursor_core::pose::{wrap_angle_f64, CatPose};
 use petxcursor_core::state_machine::{OverlayEffect, PetAction};
 use petxcursor_core::{Direction8, Vec2};
 use petxcursor_pack::LoadedPetPack;
@@ -41,6 +41,34 @@ pub enum StageMode {
 pub struct StageEvents {
     pub action: Option<PetAction>,
     pub config_changed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StageRenderKey {
+    mode: StageMode,
+    pack_hash: u64,
+    clip: ClipId,
+    direction: Direction8,
+    manual_frame: Option<usize>,
+    phase_bucket: u32,
+    elapsed_bucket: u32,
+    display_yaw_milli: i32,
+    show_bones: bool,
+    config_scale_bits: u32,
+    shadow_enabled: bool,
+    effects_enabled: bool,
+    pointer_style: PointerStyle,
+    pointer_scale_bits: u32,
+    occlusion_mode: OcclusionMode,
+    occlusion_opacity_bits: u32,
+    occlusion_fade_style: OcclusionFadeStyle,
+    occlusion_on_hover: bool,
+    occlusion_on_interactive_cursor: bool,
+    occlusion_on_rest: bool,
+    logical_size: (u32, u32),
+    dpi_bits: u32,
+    live_pose_hash: u64,
+    request_hash: u64,
 }
 
 /// Interactive real-time studio stage backed directly by `petxcursor-render::Compositor`
@@ -82,6 +110,7 @@ pub struct PetPreviewState {
     pointer_physics: PointerPhysics,
     pointer_snapshot: PointerPhysicsSnapshot,
     texture: Option<TextureHandle>,
+    last_render_key: Option<StageRenderKey>,
 }
 
 impl Default for PetPreviewState {
@@ -137,7 +166,12 @@ impl PetPreviewState {
             pointer_physics,
             pointer_snapshot: PointerPhysicsSnapshot::default(),
             texture: None,
+            last_render_key: None,
         }
+    }
+
+    pub(crate) fn invalidate_render_cache(&mut self) {
+        self.last_render_key = None;
     }
 
     fn reset_live_hold(&mut self) {
@@ -245,6 +279,46 @@ impl PetPreviewState {
     pub fn set_direction(&mut self, dir: Direction8) {
         self.direction = dir;
         self.target_yaw = direction_to_yaw(dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_render_key(
+        &self,
+        pack: &LoadedPetPack,
+        config: &AppConfig,
+        logical_size: (u32, u32),
+        dpi_scale: f32,
+        phase_bucket: u32,
+        elapsed_bucket: u32,
+        live_pose_hash: u64,
+        request_hash: u64,
+    ) -> StageRenderKey {
+        StageRenderKey {
+            mode: self.mode,
+            pack_hash: hash_stage_bytes(pack.id().as_bytes()),
+            clip: self.clip,
+            direction: self.direction,
+            manual_frame: self.manual_frame,
+            phase_bucket,
+            elapsed_bucket,
+            display_yaw_milli: (wrap_angle_f64(self.display_yaw) * 1000.0).round() as i32,
+            show_bones: self.show_bones,
+            config_scale_bits: config.scale.to_bits(),
+            shadow_enabled: config.shadow_enabled,
+            effects_enabled: config.effects_enabled,
+            pointer_style: config.pointer_style,
+            pointer_scale_bits: config.pointer_scale.to_bits(),
+            occlusion_mode: config.occlusion_mode,
+            occlusion_opacity_bits: config.occlusion_opacity.to_bits(),
+            occlusion_fade_style: config.occlusion_fade_style,
+            occlusion_on_hover: config.occlusion_on_hover,
+            occlusion_on_interactive_cursor: config.occlusion_on_interactive_cursor,
+            occlusion_on_rest: config.occlusion_on_rest,
+            logical_size,
+            dpi_bits: dpi_scale.to_bits(),
+            live_pose_hash,
+            request_hash,
+        }
     }
 
     pub fn trigger_simulated(&mut self, action: PetAction, duration_secs: f32) {
@@ -373,8 +447,8 @@ impl PetPreviewState {
             }
         }
 
-        // Request smooth 60 FPS animation while playing, orbiting, or in Live interactive mode.
-        if self.playing || self.mode == StageMode::Live || yaw_diff.abs() >= 0.002 {
+        // Inspect mode only needs a continuous repaint while animating or orbiting.
+        if self.mode == StageMode::Inspect && (self.playing || yaw_diff.abs() >= 0.002) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -387,16 +461,20 @@ impl PetPreviewState {
 
         let avail = ui.available_size();
         let right_w = 408.0_f32.min((avail.x * 0.44).max(340.0));
-        let col_gap = 34.0_f32;
+        let col_gap = 32.0_f32;
         let left_w = (avail.x - right_w - col_gap).max(340.0);
+        let stage_col_h = avail.y.max(440.0);
 
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
             // LEFT COLUMN: Hero 22° Turntable Stage
             ui.allocate_ui_with_layout(
-                EguiVec2::new(left_w, avail.y.max(460.0)),
-                egui::Layout::top_down(egui::Align::Center),
+                EguiVec2::new(left_w, stage_col_h),
+                egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    let stage_events = self.render_hero_stage(ui, pack, config, lang, dt, left_w);
+                    let stage_events =
+                        self.render_hero_stage(ui, pack, config, lang, dt, left_w, stage_col_h);
                     events.action = stage_events.action;
                     events.config_changed = stage_events.config_changed;
                 },
@@ -406,9 +484,15 @@ impl PetPreviewState {
 
             // RIGHT COLUMN: 16 Action Pills, Transport, Scrubber, 8-Dir Compass, Speed & Show Bones
             ui.allocate_ui_with_layout(
-                EguiVec2::new(right_w, avail.y.max(460.0)),
+                EguiVec2::new(right_w, stage_col_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
+                    // Optically center the inspector controls beside the turntable stage.
+                    let est_inspector_h = 398.0_f32;
+                    let top_pad = ((stage_col_h - est_inspector_h) * 0.42).max(0.0);
+                    if top_pad > 0.0 {
+                        ui.add_space(top_pad);
+                    }
                     if let Some(act) = self.render_inspector_panel(ui, pack, lang, right_w) {
                         events.action = Some(act);
                     }
@@ -424,6 +508,7 @@ impl PetPreviewState {
         events
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_hero_stage(
         &mut self,
         ui: &mut Ui,
@@ -432,6 +517,7 @@ impl PetPreviewState {
         lang: Lang,
         dt: f32,
         col_w: f32,
+        col_h: f32,
     ) -> StageEvents {
         let mut events = StageEvents::default();
         let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
@@ -439,69 +525,89 @@ impl PetPreviewState {
             self.reset_occlusion_feedback();
         }
 
-        // Top-left subtle stage mode switch: Inspect | Live (only procedural supports full Live CatController).
-        ui.horizontal(|ui| {
-            if is_procedural {
-                let mut mode = self.mode;
-                if segmented_control(
-                    ui,
-                    &mut mode,
-                    &[
-                        (StageMode::Inspect, lang.t("检视", "Inspect")),
-                        (StageMode::Live, lang.t("互动舞台", "Live stage")),
-                    ],
-                    34.0,
-                ) {
-                    self.mode = mode;
-                    if mode == StageMode::Live {
-                        self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
-                        self.controller.set_bounds(440.0, 340.0);
+        let top_start_y = ui.cursor().min.y;
+
+        // Top control header: left-aligned `Inspect | Live` & pointer picker, right-aligned pet name.
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            ui.spacing_mut().item_spacing = EguiVec2::new(8.0, 6.0);
+
+            ui.horizontal(|ui| {
+                ui.set_min_height(layout::CONTROL_H);
+                if is_procedural {
+                    let mut mode = self.mode;
+                    if segmented_control(
+                        ui,
+                        &mut mode,
+                        &[
+                            (StageMode::Inspect, lang.t("检视", "Inspect")),
+                            (StageMode::Live, lang.t("互动舞台", "Live stage")),
+                        ],
+                        layout::CONTROL_H,
+                    ) {
+                        self.mode = mode;
+                        if mode == StageMode::Live {
+                            self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
+                            self.controller.set_bounds(440.0, 340.0);
+                        }
+                        self.reset_occlusion_feedback();
                     }
-                    self.reset_occlusion_feedback();
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let coat_name = if lang.is_zh() {
-                    pack.manifest
-                        .meta
-                        .name_zh
-                        .as_deref()
-                        .unwrap_or(&pack.manifest.meta.name)
-                } else {
-                    &pack.manifest.meta.name
-                };
-                ui.label(
-                    egui::RichText::new(coat_name)
-                        .size(13.0)
-                        .color(palette::INK_MUTED),
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let coat_name = if lang.is_zh() {
+                        pack.manifest
+                            .meta
+                            .name_zh
+                            .as_deref()
+                            .unwrap_or(&pack.manifest.meta.name)
+                    } else {
+                        &pack.manifest.meta.name
+                    };
+                    ui.label(
+                        egui::RichText::new(coat_name)
+                            .size(13.0)
+                            .color(palette::INK_MUTED),
+                    );
+                });
             });
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(lang.t("指针样式", "Pointer style"))
+                    .size(12.0)
+                    .color(palette::INK_MUTED),
+            );
+            if pointer_style_picker(ui, &mut config.pointer_style, lang, true) {
+                events.config_changed = true;
+                self.reset_live_hold();
+                self.pointer_physics.reset(self.sim_cursor_local);
+                self.pointer_snapshot = PointerPhysicsSnapshot::default();
+                self.cursor_morph.set_progress(0.0);
+            }
         });
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(lang.t("指针样式", "Pointer style"))
-                .size(12.0)
-                .color(palette::INK_MUTED),
-        );
-        if pointer_style_picker(ui, &mut config.pointer_style, lang, true) {
-            events.config_changed = true;
-            self.reset_live_hold();
-            self.pointer_physics.reset(self.sim_cursor_local);
-            self.pointer_snapshot = PointerPhysicsSnapshot::default();
-            self.cursor_morph.set_progress(0.0);
-        }
         let live_active = self.mode == StageMode::Live && is_procedural;
 
-        ui.add_space(4.0);
-
+        let chrome_used_h = (ui.cursor().min.y - top_start_y).max(0.0);
+        let hint_reserve_h = 28.0_f32;
         let stage_logical = (440u32, 340u32);
         let stage_dpi = 2.0f32;
-        let stage_w = col_w.clamp(320.0, 560.0);
-        let stage_h =
-            (stage_w * (stage_logical.1 as f32 / stage_logical.0 as f32)).clamp(260.0, 430.0);
+        let aspect = stage_logical.1 as f32 / stage_logical.0 as f32;
+        let max_stage_h = (col_h - chrome_used_h - hint_reserve_h).max(220.0);
+        let stage_w = (max_stage_h / aspect).min(col_w).clamp(280.0, 560.0);
+        let stage_h = stage_w * aspect;
+        let stage_gap_top = ((max_stage_h - stage_h) * 0.42).max(4.0);
+        ui.add_space(stage_gap_top);
 
-        let (rect, response) =
-            ui.allocate_exact_size(EguiVec2::new(stage_w, stage_h), Sense::click_and_drag());
+        let stage_pad_x = ((col_w - stage_w) * 0.5).max(0.0);
+        let (rect, response) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if stage_pad_x > 0.0 {
+                    ui.add_space(stage_pad_x);
+                }
+                ui.allocate_exact_size(EguiVec2::new(stage_w, stage_h), Sense::click_and_drag())
+            })
+            .inner;
 
         // Map screen pointer to logical stage coordinates.
         let to_logical = |pos: Pos2| -> Vec2 {
@@ -654,12 +760,14 @@ impl PetPreviewState {
             || self
                 .sim_left_until_ms
                 .is_some_and(|until| self.sim_time_ms < until);
-        if self.update_stage_pointer_physics(config, pointer_left_down, dt) {
+        let physics_active = self.update_stage_pointer_physics(config, pointer_left_down, dt);
+        if physics_active {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
 
         // Render the 3D procedural cat (or custom sprite-sheet pack) into our reusable HiDPI Pixmap.
+        let mut next_render_key: Option<StageRenderKey> = None;
         let rendered = if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
             if live_active {
                 let primary_down = pointer_left_down;
@@ -772,7 +880,31 @@ impl PetPreviewState {
                     distant_hotspot: None,
                     click_ripples: out.click_ripples,
                 };
-                self.compositor.render_procedural(&out.pose, &proc_req)
+                let key = self.stage_render_key(
+                    pack,
+                    config,
+                    stage_logical,
+                    stage_dpi,
+                    0,
+                    0,
+                    hash_stage_pose(&out.pose),
+                    hash_procedural_render_request(&proc_req),
+                );
+                let settling_done = (target_opacity - self.current_opacity).abs() <= 0.005
+                    && (1.0 - self.current_shrink_mult).abs() <= 0.005;
+                let cadence_ms = if out.is_low_power && !physics_active && settling_done {
+                    33
+                } else {
+                    16
+                };
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(cadence_ms));
+                if self.texture.is_some() && self.last_render_key.as_ref() == Some(&key) {
+                    None
+                } else {
+                    next_render_key = Some(key);
+                    Some(self.compositor.render_procedural(&out.pose, &proc_req))
+                }
             } else {
                 let dur = self.clip.spec().duration.max(0.2);
                 let phase = if let Some(idx) = self.manual_frame {
@@ -807,7 +939,22 @@ impl PetPreviewState {
                     distant_hotspot: None,
                     click_ripples: Vec::new(),
                 };
-                self.compositor.render_procedural(&pose, &proc_req)
+                let key = self.stage_render_key(
+                    pack,
+                    config,
+                    stage_logical,
+                    stage_dpi,
+                    (phase.clamp(0.0, 1.0) * 4096.0).round() as u32,
+                    0,
+                    hash_stage_pose(&pose),
+                    hash_procedural_render_request(&proc_req),
+                );
+                if self.texture.is_some() && self.last_render_key.as_ref() == Some(&key) {
+                    None
+                } else {
+                    next_render_key = Some(key);
+                    Some(self.compositor.render_procedural(&pose, &proc_req))
+                }
             }
         } else {
             // Custom user-imported PetPack v1 sprite-sheet fallback.
@@ -850,10 +997,30 @@ impl PetPreviewState {
                 cursor_overlay: None,
                 effects,
             };
-            self.compositor.render(sprite_frame, &req)
+            let elapsed_bucket = if config.effects_enabled {
+                (self.elapsed.max(0.0) * 1000.0).round() as u32
+            } else {
+                0
+            };
+            let key = self.stage_render_key(
+                pack,
+                config,
+                stage_logical,
+                stage_dpi,
+                frame_idx as u32,
+                elapsed_bucket,
+                0,
+                hash_render_request(&req),
+            );
+            if self.texture.is_some() && self.last_render_key.as_ref() == Some(&key) {
+                None
+            } else {
+                next_render_key = Some(key);
+                Some(self.compositor.render(sprite_frame, &req))
+            }
         };
 
-        if let Ok(pixmap) = rendered {
+        if let Some(Ok(pixmap)) = rendered {
             let color_image = ColorImage::from_rgba_premultiplied(
                 [pixmap.width() as usize, pixmap.height() as usize],
                 pixmap.data(),
@@ -868,6 +1035,9 @@ impl PetPreviewState {
                     ));
                 }
             }
+            if let Some(key) = next_render_key {
+                self.last_render_key = Some(key);
+            }
         }
 
         if let Some(tex) = &self.texture {
@@ -879,7 +1049,7 @@ impl PetPreviewState {
             );
         }
 
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let hint = if self.mode == StageMode::Live {
             lang.t(
                 "移动跟随 · 点击三连拍爪 · 拖拽伸懒腰 · 摇晃呼噜/摔倒 · 滚轮翻滚",
@@ -891,10 +1061,16 @@ impl PetPreviewState {
                 "Drag to orbit 360° · Click to paw · Explore all 16 actions & bones",
             )
         };
-        ui.label(
-            egui::RichText::new(hint)
-                .size(12.0)
-                .color(palette::INK_MUTED),
+        ui.allocate_ui_with_layout(
+            EguiVec2::new(col_w, 20.0),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(hint)
+                        .size(12.0)
+                        .color(palette::INK_MUTED),
+                );
+            },
         );
 
         events
@@ -910,9 +1086,12 @@ impl PetPreviewState {
         let mut emitted = None;
         let is_procedural = ProceduralCoat::from_pack_id(pack.id()).is_some();
 
+        // Keep explicit vertical gaps predictable by zeroing outer item_spacing.y.
+        ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+
         // 1. All 16 Action Pills in a clean wrapping cloud (matching `06-spritesheet-player.png`).
-        ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 6.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 6.0);
             for clip in STUDIO_CLIPS {
                 let selected = self.clip == clip;
                 let label = clip_label(clip, lang);
@@ -923,13 +1102,15 @@ impl PetPreviewState {
             }
         });
 
-        ui.add_space(18.0);
+        ui.add_space(20.0);
 
-        // 2. Transport row: Circular `<`, `Play/Pause`, `>` buttons + tabular Frame X of N.
+        // 2. Transport row: Circular `<`, `Play/Pause`, `>` left + flush-right tabular Frame X of N.
         let count = self.frame_count(pack).max(1);
         let current_idx = self.current_frame_index(pack);
 
         ui.horizontal(|ui| {
+            ui.set_width(panel_w);
+            ui.set_min_height(38.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             if icon_circle_button(ui, 38.0, false, |p, c, r, col| {
                 paint_chevron_icon(p, c, r, col, false);
@@ -968,36 +1149,40 @@ impl PetPreviewState {
                 self.step_frame(pack, 1);
             }
 
-            ui.add_space(8.0);
             let counter = if lang.is_zh() {
                 format!("第 {} / {} 帧", current_idx + 1, count)
             } else {
                 format!("Frame {} of {}", current_idx + 1, count)
             };
-            ui.label(
-                egui::RichText::new(counter)
-                    .size(13.5)
-                    .color(palette::INK_MUTED),
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(counter)
+                        .size(13.0)
+                        .color(palette::INK_MUTED),
+                );
+            });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
-        // 3. Slim studio frame scrubber (`#CFCFCC` 6px track, `#050505` thumb with `#F6F6F3` ring).
+        // 3. Slim studio frame scrubber spanning the exact inspector width.
         let mut frame_f = current_idx as f32;
         let max_f = (count.saturating_sub(1)).max(1) as f32;
-        if studio_slider(ui, &mut frame_f, 0.0..=max_f, 1.0, panel_w - 4.0, false).changed() {
+        if studio_slider(ui, &mut frame_f, 0.0..=max_f, 1.0, panel_w, false).changed() {
             self.mode = StageMode::Inspect;
             self.set_manual_frame(pack, frame_f.round() as usize);
         }
 
-        ui.add_space(18.0);
+        ui.add_space(22.0);
 
-        // 4. Bottom control cluster: 3×3 Circular 8-Direction Vector Compass + Speed & Show Bones.
+        // 4. Bottom control cluster: 3×3 Circular 8-Direction Vector Compass + vertically centered Speed & Show Bones.
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
             // Left: 3×3 Circular Vector Arrow Compass (`#dirs`)
             let cell = 38.0_f32;
             let gap = 6.0_f32;
+            let compass_h = cell * 3.0 + gap * 2.0;
             let grid_dirs: [[Option<(Direction8, f32)>; 3]; 3] = [
                 [
                     Some((Direction8::NorthWest, -3.0 * FRAC_PI_4)),
@@ -1047,9 +1232,18 @@ impl PetPreviewState {
 
             ui.add_space(24.0);
 
-            // Right: Speed pills (`0.25x`, `0.5x`, `1x`) + `Show bones` amber toggle pill.
+            // Right: Speed pills (`0.25x`, `0.5x`, `1x`) + `Show bones` amber toggle pill,
+            // optically centered against the 126px-tall 3×3 compass.
+            let right_stack_h = if is_procedural {
+                layout::CONTROL_H * 2.0 + 10.0
+            } else {
+                layout::CONTROL_H
+            };
+            let right_top_pad = ((compass_h - right_stack_h) * 0.5).max(0.0);
+
             ui.vertical(|ui| {
-                ui.add_space(14.0);
+                ui.spacing_mut().item_spacing = EguiVec2::new(6.0, 0.0);
+                ui.add_space(right_top_pad);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (preset, label) in [(0.25_f32, "0.25x"), (0.5, "0.5x"), (1.0, "1x")] {
@@ -1060,9 +1254,8 @@ impl PetPreviewState {
                     }
                 });
 
-                ui.add_space(10.0);
-
                 if is_procedural {
+                    ui.add_space(10.0);
                     let bones_label = lang.t("显示骨骼", "Show bones");
                     if pill_button(ui, bones_label, self.show_bones).clicked() {
                         self.show_bones = !self.show_bones;
@@ -1146,6 +1339,129 @@ pub fn render_coat_avatar_image(coat: ProceduralCoat, size_px: u32) -> Option<Co
     }
 
     Some(ColorImage::from_rgba_premultiplied([w, h], &out))
+}
+
+const STAGE_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+fn hash_stage_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(STAGE_HASH_SEED, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+#[inline]
+fn hash_stage_u64(mut hash: u64, value: u64) -> u64 {
+    hash ^= value;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+#[inline]
+fn hash_stage_bool(hash: u64, value: bool) -> u64 {
+    hash_stage_u64(hash, u64::from(value))
+}
+
+#[inline]
+fn hash_stage_f32(hash: u64, value: f32) -> u64 {
+    hash_stage_u64(hash, u64::from(value.to_bits()))
+}
+
+#[inline]
+fn hash_stage_f64(hash: u64, value: f64) -> u64 {
+    hash_stage_u64(hash, value.to_bits())
+}
+
+fn hash_stage_pose(pose: &CatPose) -> u64 {
+    pose.to_array()
+        .into_iter()
+        .fold(STAGE_HASH_SEED, hash_stage_f64)
+}
+
+fn hash_pet_opacity(mut hash: u64, opacity: &PetOpacityParams) -> u64 {
+    hash = hash_stage_f32(hash, opacity.opacity);
+    if let Some(spotlight) = &opacity.spotlight {
+        hash = hash_stage_u64(hash, 1);
+        hash = hash_stage_f32(hash, spotlight.center_local.x);
+        hash = hash_stage_f32(hash, spotlight.center_local.y);
+        hash = hash_stage_f32(hash, spotlight.inner_radius);
+        hash = hash_stage_f32(hash, spotlight.outer_radius);
+        hash_stage_f32(hash, spotlight.min_opacity)
+    } else {
+        hash_stage_u64(hash, 0)
+    }
+}
+
+fn hash_procedural_render_request(req: &ProceduralRenderRequest) -> u64 {
+    let mut hash = STAGE_HASH_SEED;
+    hash = hash_stage_u64(hash, u64::from(req.logical_size.0));
+    hash = hash_stage_u64(hash, u64::from(req.logical_size.1));
+    hash = hash_stage_f32(hash, req.dpi_scale);
+    hash = hash_stage_f32(hash, req.pet_pos.x);
+    hash = hash_stage_f32(hash, req.pet_pos.y);
+    hash = hash_stage_f32(hash, req.pet_scale);
+    hash = hash_stage_u64(hash, req.coat as u64);
+    hash = hash_stage_bool(hash, req.outline);
+    hash = hash_stage_bool(hash, req.rim);
+    hash = hash_stage_bool(hash, req.shadow);
+    hash = hash_stage_bool(hash, req.fx);
+    hash = hash_stage_bool(hash, req.debug_bones);
+    hash = hash_pet_opacity(hash, &req.pet_opacity);
+    hash = hash_stage_bool(hash, req.under_pet_cursor.is_some());
+    hash = hash_stage_bool(hash, req.cursor_overlay.is_some());
+    if let Some((pos, alpha)) = req.distant_hotspot {
+        hash = hash_stage_u64(hash, 1);
+        hash = hash_stage_f32(hash, pos.x);
+        hash = hash_stage_f32(hash, pos.y);
+        hash = hash_stage_f32(hash, alpha);
+    } else {
+        hash = hash_stage_u64(hash, 0);
+    }
+    hash = hash_stage_u64(hash, req.click_ripples.len() as u64);
+    for ripple in &req.click_ripples {
+        hash = hash_stage_f32(hash, ripple.screen_pos.x);
+        hash = hash_stage_f32(hash, ripple.screen_pos.y);
+        hash = hash_stage_f32(hash, ripple.progress);
+    }
+    hash
+}
+
+fn hash_render_request(req: &RenderRequest) -> u64 {
+    let mut hash = STAGE_HASH_SEED;
+    hash = hash_stage_u64(hash, u64::from(req.logical_size.0));
+    hash = hash_stage_u64(hash, u64::from(req.logical_size.1));
+    hash = hash_stage_f32(hash, req.dpi_scale);
+    hash = hash_stage_f32(hash, req.pet_pos.x);
+    hash = hash_stage_f32(hash, req.pet_pos.y);
+    hash = hash_stage_f32(hash, req.pet_scale);
+    hash = hash_stage_bool(hash, req.flip_x);
+    hash = hash_stage_bool(
+        hash,
+        matches!(req.filter, petxcursor_pack::FilterMode::Nearest),
+    );
+    hash = hash_stage_f32(hash, req.anchor[0]);
+    hash = hash_stage_f32(hash, req.anchor[1]);
+    hash = hash_stage_bool(hash, req.shadow.enabled);
+    hash = hash_stage_f32(hash, req.shadow.radius_x);
+    hash = hash_stage_f32(hash, req.shadow.radius_y);
+    hash = hash_stage_f32(hash, req.shadow.offset_y);
+    hash = hash_stage_f32(hash, req.shadow.alpha);
+    hash = hash_pet_opacity(hash, &req.pet_opacity);
+    hash = hash_stage_bool(hash, req.cursor_overlay.is_some());
+    hash = hash_stage_u64(hash, req.effects.len() as u64);
+    for item in &req.effects {
+        hash = hash_stage_f32(hash, item.origin.x);
+        hash = hash_stage_f32(hash, item.origin.y);
+        let (tag, phase) = match item.effect {
+            OverlayEffect::SleepZzz { phase } => (1, phase),
+            OverlayEffect::PurrHearts { phase } => (2, phase),
+            OverlayEffect::DizzyStars { phase } => (3, phase),
+            OverlayEffect::PawImpact { phase } => (4, phase),
+            OverlayEffect::MeowBubble { phase } => (5, phase),
+        };
+        hash = hash_stage_u64(hash, tag);
+        hash = hash_stage_f32(hash, phase);
+    }
+    hash
 }
 
 const ALL_DIRECTIONS: [Direction8; 8] = [
@@ -1389,7 +1705,7 @@ fn pet_opacity_params(
 mod tests {
     use super::*;
     use petxcursor_core::config::PointerStyle;
-    use petxcursor_pack::{builtin_pack, BUILTIN_BLACK_CAT_ID};
+    use petxcursor_pack::{builtin_pack, builtin_pack_light, BUILTIN_BLACK_CAT_ID};
 
     #[test]
     fn studio_stage_supports_all_16_clips_compass_and_frame_stepping() {
@@ -1566,5 +1882,26 @@ mod tests {
         system.update_live_hold_interaction(&AppConfig::default());
         assert!(!system.controller.is_grabbing());
         assert!(!system.controller.is_laser_stalking());
+    }
+
+    #[test]
+    fn stage_render_key_tracks_pose_phase_and_visual_config() {
+        let pack = builtin_pack_light(BUILTIN_BLACK_CAT_ID).expect("light black cat");
+        let config = AppConfig::default();
+        let state = PetPreviewState::new();
+        let base = state.stage_render_key(&pack, &config, (440, 340), 2.0, 120, 0, 7, 11);
+        let same = state.stage_render_key(&pack, &config, (440, 340), 2.0, 120, 0, 7, 11);
+        assert_eq!(base, same);
+
+        let phase_changed = state.stage_render_key(&pack, &config, (440, 340), 2.0, 121, 0, 7, 11);
+        assert_ne!(base, phase_changed);
+
+        let pose_changed = state.stage_render_key(&pack, &config, (440, 340), 2.0, 120, 0, 8, 11);
+        assert_ne!(base, pose_changed);
+
+        let mut scaled = config.clone();
+        scaled.scale = 1.5;
+        let scale_changed = state.stage_render_key(&pack, &scaled, (440, 340), 2.0, 120, 0, 7, 11);
+        assert_ne!(base, scale_changed);
     }
 }

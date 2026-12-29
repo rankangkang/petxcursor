@@ -40,6 +40,30 @@ pub mod palette {
     /// Restrained warm error toast fill & ink.
     pub const ERROR_BG: Color32 = Color32::from_rgb(0xF5, 0xDF, 0xDD);
     pub const ERROR_FG: Color32 = Color32::from_rgb(0x94, 0x29, 0x29);
+    /// Idle pack tile fill on `#EAEAEA` ground.
+    pub const TILE_IDLE: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xEC);
+}
+
+/// Shared layout geometry tokens keeping header, Stage, Settings, and Packs on one grid.
+pub mod layout {
+    /// Consistent horizontal outer page padding (header + central workspace).
+    pub const PAGE_PAD_X: f32 = 28.0;
+    /// Uniform height of interactive controls in the header bar.
+    pub const HEADER_CONTROL_H: f32 = 36.0;
+    /// Minimum header bar height.
+    pub const HEADER_H: f32 = 40.0;
+    /// Standard pill button / segmented control / text input height.
+    pub const CONTROL_H: f32 = 34.0;
+    /// Compact secondary pill button height.
+    pub const COMPACT_CONTROL_H: f32 = 30.0;
+    /// Standard Settings form row height.
+    pub const ROW_H: f32 = 34.0;
+    /// Fixed label column width in Settings slider/input rows (fits ZH & EN without clipping).
+    pub const SETTINGS_LABEL_W: f32 = 180.0;
+    /// Fixed right-aligned readout width in Settings slider rows (prevents jitter).
+    pub const SETTINGS_READOUT_W: f32 = 62.0;
+    /// Left indent for nested conditional sub-options in Settings.
+    pub const SETTINGS_INDENT_X: f32 = 16.0;
 }
 
 /// Applies the borderless warm minimalist studio theme to `egui`.

@@ -73,6 +73,9 @@ pub trait PlatformOverlay {
     fn hide(&mut self) -> Result<(), PlatformError>;
     fn is_visible(&self) -> bool;
     fn is_on_active_space(&self) -> bool;
+    fn refresh_monitors(&mut self) {}
+    fn refresh_active_space(&mut self) {}
+    fn reassert_topmost(&mut self) {}
 
     /// Atomically moves, resizes, and uploads a premultiplied RGBA8 frame at `screen_origin`.
     fn present(
@@ -113,6 +116,12 @@ impl PlatformLifecycleEvents {
 /// Samples the currently active foreground application and its fullscreen status.
 pub trait ForegroundMonitor {
     fn poll_foreground(&mut self) -> ForegroundApp;
+
+    fn poll_foreground_with_options(&mut self, _check_fullscreen: bool) -> ForegroundApp {
+        self.poll_foreground()
+    }
+
+    fn refresh_monitors(&mut self) {}
 }
 
 /// Controls hiding/restoring the OS cursor and querying the active system cursor shape (M2).
@@ -146,6 +155,7 @@ pub trait CursorController {
 pub trait InputSampler {
     fn sample(&mut self) -> InputSnapshot;
     fn screen_at(&self, pos: Vec2) -> ScreenInfo;
+    fn refresh_monitors(&mut self) {}
 
     /// Logical bounding rectangle `(min, max)` enclosing all connected displays,
     /// supporting negative origins on monitors placed left of or above the primary display.

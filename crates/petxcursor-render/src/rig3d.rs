@@ -31,6 +31,7 @@ pub const INK_RGBA: [u8; 4] = [0x05, 0x05, 0x05, 0xFF];
 pub const AMBER_RGBA: [u8; 4] = [0xEA, 0xB7, 0x3C, 0xFF];
 
 const MAX_ELLIPSOIDS: usize = 160;
+const MAX_SPANS: usize = 24;
 const SUPPORT_DIRS: usize = 48;
 const SDF_PAD: f64 = 7.0;
 const SDF_INF: f32 = 30.0;
@@ -271,6 +272,16 @@ struct PartSpan {
     rim: u8,
 }
 
+#[derive(Clone, Copy)]
+struct SdfGridParams {
+    gx0: f64,
+    gy0: f64,
+    inv_gstep: f64,
+    gw: usize,
+    max_gx: f64,
+    max_gy: f64,
+}
+
 /// Pre-allocated reusable 3D ellipsoid + SDF + Marching Squares rendering engine.
 /// Zero large heap allocations in steady-state 60 FPS rendering.
 pub struct Rig3dRenderer {
@@ -295,6 +306,7 @@ pub struct Rig3dRenderer {
     grad_y: [f64; MAX_ELLIPSOIDS],
     depth_var: [f64; MAX_ELLIPSOIDS],
     rad_sq: [f64; MAX_ELLIPSOIDS],
+    rad_sq_3: [f64; MAX_ELLIPSOIDS],
     rad_mean: [f64; MAX_ELLIPSOIDS],
 
     // Ground shadow ellipsoid buffers
@@ -328,6 +340,15 @@ pub struct Rig3dRenderer {
     saved_sdf: Vec<f32>,
     blur_tmp: Vec<f32>,
     ms_edges: Vec<i32>,
+
+    // Reusable contour extraction & internal crease scratch buffers
+    contour_pts: Vec<f32>,
+    contour_ranges: Vec<(usize, usize)>,
+    contour_smooth_tmp: Vec<f32>,
+    crease_w: Vec<f32>,
+    crease_nx: Vec<f32>,
+    crease_ny: Vec<f32>,
+    crease_tmp: Vec<f32>,
 
     // Reusable fur clip mask
     clip_mask: Option<Mask>,
@@ -367,6 +388,7 @@ impl Rig3dRenderer {
             grad_y: [0.0; MAX_ELLIPSOIDS],
             depth_var: [0.0; MAX_ELLIPSOIDS],
             rad_sq: [0.0; MAX_ELLIPSOIDS],
+            rad_sq_3: [0.0; MAX_ELLIPSOIDS],
             rad_mean: [0.0; MAX_ELLIPSOIDS],
             sh_x: [0.0; MAX_ELLIPSOIDS],
             sh_z: [0.0; MAX_ELLIPSOIDS],
@@ -393,6 +415,13 @@ impl Rig3dRenderer {
             saved_sdf: Vec::new(),
             blur_tmp: Vec::new(),
             ms_edges: Vec::new(),
+            contour_pts: Vec::new(),
+            contour_ranges: Vec::new(),
+            contour_smooth_tmp: Vec::new(),
+            crease_w: Vec::new(),
+            crease_nx: Vec::new(),
+            crease_ny: Vec::new(),
+            crease_tmp: Vec::new(),
             clip_mask: None,
         }
     }
@@ -494,6 +523,7 @@ impl Rig3dRenderer {
         self.grad_y[idx] = gy;
         self.depth_var[idx] = (p_dd - (gx * p_xd + gy * p_yd)).max(0.0);
         self.rad_sq[idx] = p_xx + p_yy;
+        self.rad_sq_3[idx] = self.rad_sq[idx] * 3.0;
         self.rad_mean[idx] = ((p_xx + p_yy) * 0.5).max(0.0).sqrt();
 
         // Ground-plane shadow ellipsoid
@@ -1063,123 +1093,129 @@ impl Rig3dRenderer {
         let dir_sin = &self.dir_sin;
         let pair_d = &self.pair_d;
         let grid = &mut self.part_sdf[part];
+        let lim_max = bound_r + SDF_PAD;
 
         for iy in y0..=y1 {
             let py = gy0 + iy as f64 * gstep;
-            let dy2 = (py - mid_y) * (py - mid_y);
+            let dy = py - mid_y;
+            let dy2 = dy * dy;
+            if lim_max < 0.0 || dy2 > lim_max * lim_max {
+                continue;
+            }
             let row = iy * gw;
+            let mut px = gx0 + x0 as f64 * gstep;
+            let mut dx_mid = px - mid_x;
             for ix in x0..=x1 {
-                let px = gx0 + ix as f64 * gstep;
                 let cell = row + ix;
                 let cur = grid[cell] as f64;
-                if cur < -7.0 {
-                    continue;
-                }
-                let lim = bound_r + (cur + smin_k).min(SDF_PAD);
-                if lim < 0.0 || (px - mid_x) * (px - mid_x) + dy2 > lim * lim {
-                    continue;
-                }
-                let diag_p = (px + py) * FRAC_1_SQRT_2;
-                let diag_m = (py - px) * FRAC_1_SQRT_2;
+                if cur >= -7.0 {
+                    let lim = bound_r + (cur + smin_k).min(SDF_PAD);
+                    if lim >= 0.0 && dx_mid * dx_mid + dy2 <= lim * lim {
+                        let diag_p = (px + py) * FRAC_1_SQRT_2;
+                        let diag_m = (py - px) * FRAC_1_SQRT_2;
 
-                let mut best = px - d0;
-                let mut best_idx = 0usize;
-                let mut c = diag_p - d1;
-                if c > best {
-                    best = c;
-                    best_idx = OCT;
-                }
-                c = py - d2;
-                if c > best {
-                    best = c;
-                    best_idx = 2 * OCT;
-                }
-                c = diag_m - d3;
-                if c > best {
-                    best = c;
-                    best_idx = 3 * OCT;
-                }
-                c = -px - d4;
-                if c > best {
-                    best = c;
-                    best_idx = 4 * OCT;
-                }
-                c = -diag_p - d5;
-                if c > best {
-                    best = c;
-                    best_idx = 5 * OCT;
-                }
-                c = -py - d6;
-                if c > best {
-                    best = c;
-                    best_idx = 6 * OCT;
-                }
-                c = -diag_m - d7;
-                if c > best {
-                    best = c;
-                    best_idx = 7 * OCT;
-                }
-                if best > cur + smin_k || best > SDF_PAD {
-                    continue;
-                }
+                        let mut best = px - d0;
+                        let mut best_idx = 0usize;
+                        let mut c = diag_p - d1;
+                        if c > best {
+                            best = c;
+                            best_idx = OCT;
+                        }
+                        c = py - d2;
+                        if c > best {
+                            best = c;
+                            best_idx = 2 * OCT;
+                        }
+                        c = diag_m - d3;
+                        if c > best {
+                            best = c;
+                            best_idx = 3 * OCT;
+                        }
+                        c = -px - d4;
+                        if c > best {
+                            best = c;
+                            best_idx = 4 * OCT;
+                        }
+                        c = -diag_p - d5;
+                        if c > best {
+                            best = c;
+                            best_idx = 5 * OCT;
+                        }
+                        c = -py - d6;
+                        if c > best {
+                            best = c;
+                            best_idx = 6 * OCT;
+                        }
+                        c = -diag_m - d7;
+                        if c > best {
+                            best = c;
+                            best_idx = 7 * OCT;
+                        }
+                        if best <= cur + smin_k && best <= SDF_PAD {
+                            let mut next_i = best_idx + dir_step;
+                            if next_i == SUPPORT_DIRS {
+                                next_i = 0;
+                            }
+                            let mut v_next =
+                                px * dir_cos[next_i] + py * dir_sin[next_i] - pair_d[next_i];
+                            let prev_i = if best_idx == 0 {
+                                SUPPORT_DIRS - dir_step
+                            } else {
+                                best_idx - dir_step
+                            };
+                            let mut v_prev =
+                                px * dir_cos[prev_i] + py * dir_sin[prev_i] - pair_d[prev_i];
 
-                let mut next_i = best_idx + dir_step;
-                if next_i == SUPPORT_DIRS {
-                    next_i = 0;
-                }
-                let mut v_next = px * dir_cos[next_i] + py * dir_sin[next_i] - pair_d[next_i];
-                let prev_i = if best_idx == 0 {
-                    SUPPORT_DIRS - dir_step
-                } else {
-                    best_idx - dir_step
-                };
-                let mut v_prev = px * dir_cos[prev_i] + py * dir_sin[prev_i] - pair_d[prev_i];
+                            if v_next > best {
+                                while v_next > best {
+                                    v_prev = best;
+                                    best = v_next;
+                                    best_idx = if best_idx + dir_step == SUPPORT_DIRS {
+                                        0
+                                    } else {
+                                        best_idx + dir_step
+                                    };
+                                    let ni = if best_idx + dir_step == SUPPORT_DIRS {
+                                        0
+                                    } else {
+                                        best_idx + dir_step
+                                    };
+                                    v_next = px * dir_cos[ni] + py * dir_sin[ni] - pair_d[ni];
+                                }
+                            } else {
+                                while v_prev > best {
+                                    v_next = best;
+                                    best = v_prev;
+                                    best_idx = if best_idx == 0 {
+                                        SUPPORT_DIRS - dir_step
+                                    } else {
+                                        best_idx - dir_step
+                                    };
+                                    let pi = if best_idx == 0 {
+                                        SUPPORT_DIRS - dir_step
+                                    } else {
+                                        best_idx - dir_step
+                                    };
+                                    v_prev = px * dir_cos[pi] + py * dir_sin[pi] - pair_d[pi];
+                                }
+                            }
 
-                if v_next > best {
-                    while v_next > best {
-                        v_prev = best;
-                        best = v_next;
-                        best_idx = if best_idx + dir_step == SUPPORT_DIRS {
-                            0
-                        } else {
-                            best_idx + dir_step
-                        };
-                        let ni = if best_idx + dir_step == SUPPORT_DIRS {
-                            0
-                        } else {
-                            best_idx + dir_step
-                        };
-                        v_next = px * dir_cos[ni] + py * dir_sin[ni] - pair_d[ni];
+                            let denom = 2.0 * best - v_prev - v_next;
+                            if denom > 1e-6 {
+                                best += (v_next - v_prev) * (v_next - v_prev) / (8.0 * denom);
+                            }
+
+                            if smin_k > 0.0 {
+                                let h = (smin_k - (best - cur).abs()).max(0.0) / smin_k;
+                                grid[cell] = (best.min(cur) - h * h * smin_k * 0.25) as f32;
+                            } else if best < cur {
+                                grid[cell] = best as f32;
+                            }
+                        }
                     }
-                } else {
-                    while v_prev > best {
-                        v_next = best;
-                        best = v_prev;
-                        best_idx = if best_idx == 0 {
-                            SUPPORT_DIRS - dir_step
-                        } else {
-                            best_idx - dir_step
-                        };
-                        let pi = if best_idx == 0 {
-                            SUPPORT_DIRS - dir_step
-                        } else {
-                            best_idx - dir_step
-                        };
-                        v_prev = px * dir_cos[pi] + py * dir_sin[pi] - pair_d[pi];
-                    }
                 }
-
-                let denom = 2.0 * best - v_prev - v_next;
-                if denom > 1e-6 {
-                    best += (v_next - v_prev) * (v_next - v_prev) / (8.0 * denom);
-                }
-
-                if smin_k > 0.0 {
-                    let h = (smin_k - (best - cur).abs()).max(0.0) / smin_k;
-                    grid[cell] = (best.min(cur) - h * h * smin_k * 0.25) as f32;
-                } else if best < cur {
-                    grid[cell] = best as f32;
-                }
+                px += gstep;
+                dx_mid += gstep;
             }
         }
     }
@@ -1233,11 +1269,19 @@ impl Rig3dRenderer {
         let n_cells = self.gw * self.gh;
         let mut touched = [false; PART_COUNT];
 
-        let spans_snapshot: Vec<PartSpan> = self.spans.clone();
+        let mut spans_buf = [PartSpan {
+            part: 0,
+            a: 0,
+            b: 0,
+            rim: 0,
+        }; MAX_SPANS];
+        let n_spans = self.spans.len().min(MAX_SPANS);
+        debug_assert_eq!(n_spans, self.spans.len());
+        spans_buf[..n_spans].copy_from_slice(&self.spans[..n_spans]);
         for arr in &mut self.ear_pure_sdf {
             arr[..n_cells].fill(SDF_INF);
         }
-        for sp in &spans_snapshot {
+        for sp in &spans_buf[..n_spans] {
             let p = sp.part as usize;
             if !touched[p] {
                 touched[p] = true;
@@ -1265,7 +1309,7 @@ impl Rig3dRenderer {
         if crouch > 0.02 {
             let mut paw_info: [(usize, f64); 4] = [(0, 0.0); 4];
             let mut pi = 0usize;
-            for sp in &spans_snapshot {
+            for sp in &spans_buf[..n_spans] {
                 if sp.rim == 1 && sp.part != PART_TAIL && pi < 4 {
                     paw_info[pi] = (sp.b, (self.world_y[sp.b] - root_y - 5.0).max(0.0));
                     pi += 1;
@@ -1406,7 +1450,13 @@ impl Rig3dRenderer {
         iso: f32,
         smooth_iters: usize,
         bounds: [usize; 4],
-    ) -> Vec<Vec<f32>> {
+        out_pts: &mut Vec<f32>,
+        out_ranges: &mut Vec<(usize, usize)>,
+        smooth_tmp: &mut Vec<f32>,
+    ) {
+        out_pts.clear();
+        out_ranges.clear();
+        smooth_tmp.clear();
         let total = gw * gh;
         ms_edges[..total * 2].fill(-1);
         let [x0, y0, x1, y1] = bounds;
@@ -1452,14 +1502,13 @@ impl Rig3dRenderer {
             }
         }
 
-        let mut contours = Vec::new();
         let start_e = y0 * gw * 2;
         let end_e = total.min((y1 + 1) * gw) * 2;
         for s in start_e..end_e {
             if ms_edges[s] < 0 {
                 continue;
             }
-            let mut poly = Vec::with_capacity(64);
+            let start = out_pts.len();
             let mut w = s as i32;
             while w >= 0 && ms_edges[w as usize] >= 0 {
                 let wu = w as usize;
@@ -1470,39 +1519,43 @@ impl Rig3dRenderer {
                 let frac = ((iso - a) / (b - a)).clamp(0.0, 1.0) as f64;
                 let cx = cell % gw;
                 let cy = cell / gw;
-                poly.push((gx0 + (cx as f64 + if vert { 0.0 } else { frac }) * gstep) as f32);
-                poly.push((gy0 + (cy as f64 + if vert { frac } else { 0.0 }) * gstep) as f32);
+                out_pts.push((gx0 + (cx as f64 + if vert { 0.0 } else { frac }) * gstep) as f32);
+                out_pts.push((gy0 + (cy as f64 + if vert { frac } else { 0.0 }) * gstep) as f32);
                 let next = ms_edges[wu];
                 ms_edges[wu] = -1;
                 w = next;
             }
-            if poly.len() < 12 {
+            let len = out_pts.len() - start;
+            if len < 12 {
+                out_pts.truncate(start);
                 continue;
             }
-            let len = poly.len();
             if smooth_iters > 0 {
-                let mut tmp = vec![0.0f32; len];
+                smooth_tmp.resize(len, 0.0);
                 for _ in 0..smooth_iters {
-                    for k in 0..len {
-                        let prev = (k + len - 2) % len;
-                        let next = (k + 2) % len;
-                        tmp[k] = (poly[prev] + 2.0 * poly[k] + poly[next]) * 0.25;
+                    {
+                        let poly = &out_pts[start..start + len];
+                        for (k, dst) in smooth_tmp.iter_mut().enumerate().take(len) {
+                            let prev = (k + len - 2) % len;
+                            let next = (k + 2) % len;
+                            *dst = (poly[prev] + 2.0 * poly[k] + poly[next]) * 0.25;
+                        }
                     }
-                    poly.copy_from_slice(&tmp);
+                    out_pts[start..start + len].copy_from_slice(&smooth_tmp[..len]);
                 }
             }
-            contours.push(poly);
+            out_ranges.push((start / 2, len / 2));
         }
-        contours
     }
 
-    fn contours_to_path(contours: &[Vec<f32>]) -> Option<Path> {
+    fn contours_to_path(contours: &[f32], ranges: &[(usize, usize)]) -> Option<Path> {
         let mut pb = PathBuilder::new();
-        for poly in contours {
-            let n = poly.len();
+        for &(start, count) in ranges {
+            let n = count * 2;
             if n < 6 {
                 continue;
             }
+            let poly = &contours[start * 2..start * 2 + n];
             pb.move_to((poly[n - 2] + poly[0]) * 0.5, (poly[n - 1] + poly[1]) * 0.5);
             let mut k = 0;
             while k < n {
@@ -1531,9 +1584,17 @@ impl Rig3dRenderer {
     ) {
         let width = (1.0 / eff_scale.max(0.25)).max(0.85);
         let mut pb = PathBuilder::new();
-        let spans_snapshot: Vec<PartSpan> = self.spans.clone();
+        let mut spans_buf = [PartSpan {
+            part: 0,
+            a: 0,
+            b: 0,
+            rim: 0,
+        }; MAX_SPANS];
+        let n_spans = self.spans.len().min(MAX_SPANS);
+        debug_assert_eq!(n_spans, self.spans.len());
+        spans_buf[..n_spans].copy_from_slice(&self.spans[..n_spans]);
 
-        for sp in &spans_snapshot {
+        for sp in &spans_buf[..n_spans] {
             if sp.rim == 0 {
                 continue;
             }
@@ -1560,24 +1621,42 @@ impl Rig3dRenderer {
             };
 
             let bounds = self.part_bounds(sp.part);
-            let contours = Self::extract_contours(
-                &mut self.ms_edges,
-                &self.part_sdf[sp.part as usize],
-                self.gw,
-                self.gh,
-                self.gx0,
-                self.gy0,
-                self.gstep,
-                0.0,
-                3,
-                bounds,
-            );
+            let (gw, gh, gx0, gy0, gstep) = (self.gw, self.gh, self.gx0, self.gy0, self.gstep);
+            {
+                let Self {
+                    ms_edges,
+                    part_sdf,
+                    contour_pts,
+                    contour_ranges,
+                    contour_smooth_tmp,
+                    ..
+                } = self;
+                Self::extract_contours(
+                    ms_edges,
+                    &part_sdf[sp.part as usize],
+                    gw,
+                    gh,
+                    gx0,
+                    gy0,
+                    gstep,
+                    0.0,
+                    3,
+                    bounds,
+                    contour_pts,
+                    contour_ranges,
+                    contour_smooth_tmp,
+                );
+            }
 
-            for poly in contours {
-                let m = poly.len() / 2;
-                let mut w = vec![0.0f32; m];
-                let mut nx = vec![0.0f32; m];
-                let mut ny = vec![0.0f32; m];
+            for range_idx in 0..self.contour_ranges.len() {
+                let (start_idx, m) = self.contour_ranges[range_idx];
+                let poly = &self.contour_pts[start_idx * 2..(start_idx + m) * 2];
+                self.crease_w.clear();
+                self.crease_w.resize(m, 0.0);
+                self.crease_nx.clear();
+                self.crease_nx.resize(m, 0.0);
+                self.crease_ny.clear();
+                self.crease_ny.resize(m, 0.0);
                 let mut any = false;
 
                 for q in 0..m {
@@ -1588,8 +1667,8 @@ impl Rig3dRenderer {
                     let tlen = tx.hypot(ty).max(1e-6);
                     let nqx = ty / tlen;
                     let nqy = -tx / tlen;
-                    nx[q] = nqx as f32;
-                    ny[q] = nqy as f32;
+                    self.crease_nx[q] = nqx as f32;
+                    self.crease_ny[q] = nqy as f32;
 
                     let ux = poly[q * 2] as f64;
                     let uy = poly[q * 2 + 1] as f64;
@@ -1629,7 +1708,7 @@ impl Rig3dRenderer {
                             val *= 1.0 - smoothstep_f64(7.0, 15.0, (ux - et.x).hypot(uy - et.y));
                         }
                         if val > 0.0 {
-                            w[q] = val as f32;
+                            self.crease_w[q] = val as f32;
                             any = true;
                         }
                     }
@@ -1640,33 +1719,38 @@ impl Rig3dRenderer {
 
                 // Morphological close + open + 2x box blur
                 let rad = ((2.6 / self.gstep).round() as isize).max(1);
-                let mut tmp = vec![0.0f32; m];
+                self.crease_tmp.clear();
+                self.crease_tmp.resize(m, 0.0);
                 for op in [true, false, false, true] {
                     for p in 0..m {
-                        let mut acc = w[p];
+                        let mut acc = self.crease_w[p];
                         for o in -rad..=rad {
                             let idx = (p as isize + o).rem_euclid(m as isize) as usize;
-                            acc = if op { acc.max(w[idx]) } else { acc.min(w[idx]) };
+                            acc = if op {
+                                acc.max(self.crease_w[idx])
+                            } else {
+                                acc.min(self.crease_w[idx])
+                            };
                         }
-                        tmp[p] = acc;
+                        self.crease_tmp[p] = acc;
                     }
-                    w.copy_from_slice(&tmp);
+                    self.crease_w[..m].copy_from_slice(&self.crease_tmp[..m]);
                 }
                 let denom = (2 * rad + 1) as f32;
                 for _ in 0..2 {
-                    for (p, dst) in tmp.iter_mut().enumerate().take(m) {
+                    for p in 0..m {
                         let mut acc = 0.0f32;
                         for o in -rad..=rad {
                             let idx = (p as isize + o).rem_euclid(m as isize) as usize;
-                            acc += w[idx];
+                            acc += self.crease_w[idx];
                         }
-                        *dst = acc / denom;
+                        self.crease_tmp[p] = acc / denom;
                     }
-                    w.copy_from_slice(&tmp);
+                    self.crease_w[..m].copy_from_slice(&self.crease_tmp[..m]);
                 }
 
                 let mut start = 0usize;
-                while start < m && w[start] > 0.04 {
+                while start < m && self.crease_w[start] > 0.04 {
                     start += 1;
                 }
                 if start == m {
@@ -1675,19 +1759,19 @@ impl Rig3dRenderer {
 
                 let mut q = 0usize;
                 while q < m {
-                    if w[(start + q) % m] <= 0.04 {
+                    if self.crease_w[(start + q) % m] <= 0.04 {
                         q += 1;
                         continue;
                     }
                     let mut end = q;
                     let mut arc_len = 0.0f64;
                     let mut peak = 0.0f32;
-                    while end < m && w[(start + end) % m] > 0.04 {
+                    while end < m && self.crease_w[(start + end) % m] > 0.04 {
                         let u = (start + end) % m;
                         let u2 = (u + 1) % m;
                         arc_len += ((poly[u2 * 2] - poly[u * 2]) as f64)
                             .hypot((poly[u2 * 2 + 1] - poly[u * 2 + 1]) as f64);
-                        peak = peak.max(w[u]);
+                        peak = peak.max(self.crease_w[u]);
                         end += 1;
                     }
                     if arc_len > 9.0 && peak > 0.45 {
@@ -1701,10 +1785,10 @@ impl Rig3dRenderer {
                         }
                         for u in (q..end).rev() {
                             let d = (start + u) % m;
-                            let thick = w[d] * width as f32;
+                            let thick = self.crease_w[d] * width as f32;
                             pb.line_to(
-                                poly[d * 2] - nx[d] * thick,
-                                poly[d * 2 + 1] - ny[d] * thick,
+                                poly[d * 2] - self.crease_nx[d] * thick,
+                                poly[d * 2 + 1] - self.crease_ny[d] * thick,
                             );
                         }
                         pb.close();
@@ -2211,17 +2295,21 @@ impl Rig3dRenderer {
 
     /// Bilinearly samples a 2D SDF grid at rig-space point `(ux, uy)` for smooth 1-pixel AA.
     #[inline]
-    fn sample_sdf_bilinear(&self, grid: &[f32], ux: f64, uy: f64) -> f64 {
-        let fx = ((ux - self.gx0) / self.gstep).clamp(0.0, (self.gw - 2) as f64);
-        let fy = ((uy - self.gy0) / self.gstep).clamp(0.0, (self.gh - 2) as f64);
+    fn sample_sdf_bilinear(grid: &[f32], ux: f64, uy: f64, params: SdfGridParams) -> f64 {
+        let fx = ((ux - params.gx0) * params.inv_gstep).clamp(0.0, params.max_gx);
+        let fy = ((uy - params.gy0) * params.inv_gstep).clamp(0.0, params.max_gy);
         let x0 = fx.floor() as usize;
         let y0 = fy.floor() as usize;
         let tx = fx - x0 as f64;
         let ty = fy - y0 as f64;
-        let r0 = y0 * self.gw + x0;
-        let r1 = r0 + self.gw;
-        let a = grid[r0] as f64 + (grid[r0 + 1] as f64 - grid[r0] as f64) * tx;
-        let b = grid[r1] as f64 + (grid[r1 + 1] as f64 - grid[r1] as f64) * tx;
+        let r0 = y0 * params.gw + x0;
+        let r1 = r0 + params.gw;
+        let v00 = grid[r0] as f64;
+        let v01 = grid[r0 + 1] as f64;
+        let v10 = grid[r1] as f64;
+        let v11 = grid[r1 + 1] as f64;
+        let a = v00 + (v01 - v00) * tx;
+        let b = v10 + (v11 - v10) * tx;
         a + (b - a) * ty
     }
 
@@ -2242,7 +2330,7 @@ impl Rig3dRenderer {
                 let dx = ux - self.px[i];
                 let dy = uy - self.py[i];
                 let dist2 = dx * dx + dy * dy;
-                if dist2 > self.rad_sq[i] * 3.0 {
+                if dist2 > self.rad_sq_3[i] {
                     continue;
                 }
                 let q = dx * dx * self.inv_xx[i]
@@ -2272,7 +2360,7 @@ impl Rig3dRenderer {
             for i in a..=b {
                 let dx = ux - self.px[i];
                 let dy = uy - self.py[i];
-                if dx * dx + dy * dy > self.rad_sq[i] * 3.0 {
+                if dx * dx + dy * dy > self.rad_sq_3[i] {
                     continue;
                 }
                 let q = dx * dx * self.inv_xx[i]
@@ -2301,6 +2389,7 @@ impl Rig3dRenderer {
         &self,
         pixmap: &mut Pixmap,
         skel: &SolvedSkeleton,
+        pose: &CatPose,
         coat: ProceduralCoat,
         palette: &CoatPalette,
         opts: &Rig3dOptions,
@@ -2343,20 +2432,27 @@ impl Rig3dRenderer {
 
         // Collect exact ellipsoid index ranges for each of the 9 logical groups:
         // 0=BODY, 1..4=LEGS, 5=TAIL, 6=HEAD(SKULL+MUZZLE), 7=EAR_L(pure), 8=EAR_R(pure).
-        let mut grp_ranges: [Vec<(usize, usize)>; 9] = std::array::from_fn(|_| Vec::new());
+        let mut grp_ranges = [[(0usize, 0usize); 4]; 9];
+        let mut grp_lens = [0usize; 9];
+        let mut push_group = |g: usize, range: (usize, usize)| {
+            let slot = grp_lens[g];
+            debug_assert!(slot < grp_ranges[g].len());
+            grp_ranges[g][slot] = range;
+            grp_lens[g] = slot + 1;
+        };
         let mut has_muzzle = false;
         for sp in &self.spans {
             match sp.part {
-                PART_BODY => grp_ranges[0].push((sp.a, sp.b)),
-                1..=4 => grp_ranges[sp.part as usize].push((sp.a, sp.b)),
-                PART_TAIL => grp_ranges[5].push((sp.a, sp.b)),
-                PART_SKULL => grp_ranges[6].push((sp.a, sp.b)),
+                PART_BODY => push_group(0, (sp.a, sp.b)),
+                1..=4 => push_group(sp.part as usize, (sp.a, sp.b)),
+                PART_TAIL => push_group(5, (sp.a, sp.b)),
+                PART_SKULL => push_group(6, (sp.a, sp.b)),
                 PART_MUZZLE => {
-                    grp_ranges[6].push((sp.a, sp.b));
+                    push_group(6, (sp.a, sp.b));
                     has_muzzle = true;
                 }
-                PART_EAR_L if sp.rim != 0 => grp_ranges[7].push((sp.a, sp.b)),
-                PART_EAR_R if sp.rim != 0 => grp_ranges[8].push((sp.a, sp.b)),
+                PART_EAR_L if sp.rim != 0 => push_group(7, (sp.a, sp.b)),
+                PART_EAR_R if sp.rim != 0 => push_group(8, (sp.a, sp.b)),
                 _ => {}
             }
         }
@@ -2398,10 +2494,35 @@ impl Rig3dRenderer {
             let t = i as f64 / SPINE_SAMPLES as f64;
             *slot = Vec3::quad_bezier(skel.pelvis, skel.mid, skel.chest, t);
         }
+        let mut spine_segs = [(Vec3::default(), Vec3::default(), 0.0_f64); SPINE_SAMPLES];
+        for (i, slot) in spine_segs.iter_mut().enumerate() {
+            let a = spine_pts[i];
+            let ab = spine_pts[i + 1].sub(a);
+            *slot = (a, ab, 1.0 / ab.dot(ab).max(1e-6));
+        }
+        let spine_info_at = |w: Vec3| -> (f64, Vec3) {
+            let mut best_d2 = f64::INFINITY;
+            let mut best_u = 0.0;
+            let mut best_c = skel.pelvis;
+            for (i, &(a, ab, inv_l2)) in spine_segs.iter().enumerate() {
+                let t = clamp_f64(w.sub(a).dot(ab) * inv_l2, 0.0, 1.0);
+                let c = a.add_scaled(ab, t);
+                let off = w.sub(c);
+                let d2 = off.dot(off);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_u = (i as f64 + t) / SPINE_SAMPLES as f64;
+                    best_c = c;
+                }
+            }
+            (best_u, best_c)
+        };
 
         // Smooth continuous bone height for leg socks (0=hip -> 1=toe tip).
-        let leg_sock_u = |li: usize, w: Vec3| -> f64 {
-            let leg = &skel.legs[li];
+        let mut leg_segs = [[(Vec3::default(), Vec3::default(), 0.0_f64, 0.0_f64, 0.0_f64); 4]; 4];
+        let mut leg_top_y = [0.0_f64; 4];
+        let mut leg_inv_span_y = [1.0_f64; 4];
+        for (li, leg) in skel.legs.iter().enumerate() {
             let anchor = leg
                 .hip
                 .lerp(if leg.front { skel.chest } else { skel.pelvis }, 0.22);
@@ -2411,24 +2532,31 @@ impl Rig3dRenderer {
                 (leg.paw, leg.foot, 0.78, 0.90),
                 (leg.foot, leg.toe, 0.90, 1.0),
             ];
+            for (slot, (a, b, u0, u1)) in leg_segs[li].iter_mut().zip(segs) {
+                let ab = b.sub(a);
+                let l2 = ab.dot(ab).max(1e-6);
+                *slot = (a, ab, 1.0 / l2, u0, u1);
+            }
+            let top_y = leg.hip.y;
+            let bot_y = leg.foot.y.min(root_y + 4.5);
+            leg_top_y[li] = top_y;
+            leg_inv_span_y[li] = 1.0 / (top_y - bot_y).max(4.0);
+        }
+        let leg_sock_u = |li: usize, w: Vec3| -> f64 {
             // Inverse-distance blend of all bone segments: a nearest-segment switch would step the sock line.
             let mut w_sum = 0.0;
             let mut u_sum = 0.0;
-            for (a, b, u0, u1) in segs {
-                let ab = b.sub(a);
-                let l2 = ab.dot(ab).max(1e-6);
-                let t = clamp_f64(w.sub(a).dot(ab) / l2, 0.0, 1.0);
+            for &(a, ab, inv_l2, u0, u1) in &leg_segs[li] {
+                let t = clamp_f64(w.sub(a).dot(ab) * inv_l2, 0.0, 1.0);
                 let c = a.add_scaled(ab, t);
-                let d2 = w.sub(c).dot(w.sub(c));
+                let off = w.sub(c);
+                let d2 = off.dot(off);
                 let wt = 1.0 / (d2 * d2 * d2 + 1e-3);
                 w_sum += wt;
                 u_sum += wt * mix_f64(u0, u1, t);
             }
             let best_u = u_sum / w_sum;
-            let top_y = leg.hip.y;
-            let bot_y = leg.foot.y.min(root_y + 4.5);
-            let span_y = (top_y - bot_y).max(4.0);
-            let height_u = clamp_f64((top_y - w.y) / span_y, 0.0, 1.0);
+            let height_u = clamp_f64((leg_top_y[li] - w.y) * leg_inv_span_y[li], 0.0, 1.0);
             mix_f64(best_u, height_u, 0.45)
         };
 
@@ -2436,7 +2564,8 @@ impl Rig3dRenderer {
         // the 12-chord polyline leaves a wedge at every joint, which notches any pattern that follows
         // the tail.
         const TAIL_SUB: usize = 4;
-        let mut tail_curve = [Vec3::default(); TAIL_SEGMENTS * TAIL_SUB + 1];
+        const TAIL_CHORD_COUNT: usize = TAIL_SEGMENTS * TAIL_SUB;
+        let mut tail_curve = [Vec3::default(); TAIL_CHORD_COUNT + 1];
         for i in 0..TAIL_SEGMENTS {
             let p0 = skel.tail[i.saturating_sub(1)];
             let p1 = skel.tail[i];
@@ -2455,27 +2584,66 @@ impl Rig3dRenderer {
                     .add_scaled(m2, t3 - t2);
             }
         }
-        tail_curve[TAIL_SEGMENTS * TAIL_SUB] = skel.tail[TAIL_SEGMENTS];
+        tail_curve[TAIL_CHORD_COUNT] = skel.tail[TAIL_SEGMENTS];
+
+        let mut tail_coarse = [(Vec3::default(), Vec3::default(), 0.0_f64); TAIL_SEGMENTS];
+        for (i, slot) in tail_coarse.iter_mut().enumerate() {
+            let a = skel.tail[i];
+            let ab = skel.tail[i + 1].sub(a);
+            *slot = (a, ab, 1.0 / ab.dot(ab).max(1e-6));
+        }
+        let mut tail_chords =
+            [(Vec3::default(), Vec3::default(), 0.0_f64, Vec3::default()); TAIL_CHORD_COUNT];
+        for (i, slot) in tail_chords.iter_mut().enumerate() {
+            let a = tail_curve[i];
+            let ab = tail_curve[i + 1].sub(a);
+            let l2 = ab.dot(ab).max(1e-6);
+            *slot = (a, ab, 1.0 / l2, ab.scale(1.0 / l2.sqrt()));
+        }
 
         // Smooth continuous tail parameter (0=base -> 1=tip) + closest centreline point + tangent there.
         let tail_info_at = |w: Vec3| -> (f64, Vec3, Vec3) {
+            let mut best_coarse_d2 = f64::INFINITY;
+            let mut best_coarse_seg = 0usize;
+            let mut coarse_d2 = [0.0_f64; TAIL_SEGMENTS];
+            for (i, &(a, ab, inv_l2)) in tail_coarse.iter().enumerate() {
+                let t = clamp_f64(w.sub(a).dot(ab) * inv_l2, 0.0, 1.0);
+                let c = a.add_scaled(ab, t);
+                let off = w.sub(c);
+                let d2 = off.dot(off);
+                coarse_d2[i] = d2;
+                if d2 < best_coarse_d2 {
+                    best_coarse_d2 = d2;
+                    best_coarse_seg = i;
+                }
+            }
+            let near_limit = best_coarse_d2 * 1.5 + 16.0;
+            let mut search_seg = [false; TAIL_SEGMENTS];
+            search_seg[best_coarse_seg.saturating_sub(1)..(best_coarse_seg + 2).min(TAIL_SEGMENTS)]
+                .fill(true);
+            for (i, &d2) in coarse_d2.iter().enumerate() {
+                if i != best_coarse_seg && d2 <= near_limit {
+                    search_seg[i.saturating_sub(1)..(i + 2).min(TAIL_SEGMENTS)].fill(true);
+                }
+            }
+
             let mut best_d2 = f64::INFINITY;
             let mut best_u = 0.0;
             let mut best_c = tail_curve[0];
             let mut best_t = Vec3::new(0.0, 1.0, 0.0);
-            for i in 0..TAIL_SEGMENTS * TAIL_SUB {
-                let a = tail_curve[i];
-                let b = tail_curve[i + 1];
-                let ab = b.sub(a);
-                let l2 = ab.dot(ab).max(1e-6);
-                let t = clamp_f64(w.sub(a).dot(ab) / l2, 0.0, 1.0);
+            for (i, &(a, ab, inv_l2, tangent)) in tail_chords.iter().enumerate() {
+                if !search_seg[i / TAIL_SUB] {
+                    continue;
+                }
+                let t = clamp_f64(w.sub(a).dot(ab) * inv_l2, 0.0, 1.0);
                 let c = a.add_scaled(ab, t);
-                let d2 = w.sub(c).dot(w.sub(c));
+                let off = w.sub(c);
+                let d2 = off.dot(off);
                 if d2 < best_d2 {
                     best_d2 = d2;
-                    best_u = (i as f64 + t) / (TAIL_SEGMENTS * TAIL_SUB) as f64;
+                    best_u = (i as f64 + t) / TAIL_CHORD_COUNT as f64;
                     best_c = c;
-                    best_t = ab.scale(1.0 / l2.sqrt());
+                    best_t = tangent;
                 }
             }
             (best_u, best_c, best_t)
@@ -2538,22 +2706,7 @@ impl Rig3dRenderer {
             if is_sit {
                 return 0.0;
             }
-            let mut best_d2 = f64::INFINITY;
-            let mut best_u = 0.0;
-            let mut best_c = skel.pelvis;
-            for i in 0..SPINE_SAMPLES {
-                let a = spine_pts[i];
-                let b = spine_pts[i + 1];
-                let ab = b.sub(a);
-                let t = clamp_f64(w.sub(a).dot(ab) / ab.dot(ab).max(1e-6), 0.0, 1.0);
-                let c = a.add_scaled(ab, t);
-                let d2 = w.sub(c).dot(w.sub(c));
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_u = (i as f64 + t) / SPINE_SAMPLES as f64;
-                    best_c = c;
-                }
-            }
+            let (best_u, best_c) = spine_info_at(w);
             let off = w.sub(best_c);
             let rr = off.len().max(1e-4);
             let down_c = (-off.dot(torso_up)).max(0.0);
@@ -2580,60 +2733,113 @@ impl Rig3dRenderer {
 
         // Exact 1-pixel SDF anti-aliasing half-width in rig units.
         let aa_rig = (0.78 / sc).max(0.28);
+        let cull_body = aa_rig.max(3.6);
+        let cull_other = aa_rig * 1.4;
+        let crouch = (1.0 - smoothstep_f64(17.0, 24.0, skel.pelvis.y - pose.root.y))
+            * (1.0 - smoothstep_f64(0.2, 0.6, pose.root.roll.abs()));
+        let mut gboxes = [[0.0_f64; 4]; 9];
+        for (g, slot) in gboxes.iter_mut().enumerate() {
+            if grp_lens[g] == 0 {
+                continue;
+            }
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut include_ranges = |ranges: &[(usize, usize)]| {
+                for &(a, b) in ranges {
+                    for i in a..=b {
+                        let rx = self.cxx[i].max(0.0).sqrt();
+                        let ry = self.cyy[i].max(0.0).sqrt();
+                        min_x = min_x.min(self.px[i] - rx);
+                        max_x = max_x.max(self.px[i] + rx);
+                        min_y = min_y.min(self.py[i] - ry);
+                        max_y = max_y.max(self.py[i] + ry);
+                    }
+                }
+            };
+            include_ranges(&grp_ranges[g][..grp_lens[g]]);
+            if g == 0 && crouch > 0.02 {
+                for leg_g in 1..=4 {
+                    include_ranges(&grp_ranges[leg_g][..grp_lens[leg_g]]);
+                }
+            }
+            let pad = (if g == 0 { cull_body } else { cull_other }) + 1.0;
+            *slot = [min_x - pad, max_x + pad, min_y - pad, max_y + pad];
+        }
+        let inv_sc = 1.0 / sc;
+        let inv_255 = 1.0_f32 / 255.0;
+        let sdf_grid = SdfGridParams {
+            gx0: self.gx0,
+            gy0: self.gy0,
+            inv_gstep: 1.0 / self.gstep,
+            gw: self.gw,
+            max_gx: (self.gw - 2) as f64,
+            max_gy: (self.gh - 2) as f64,
+        };
+        let head_fwd = skel.head_axes.z.y * SIN_ELEV + skel.head_axes.z.z * COS_ELEV;
         let mask_data = mask.data();
         let pix_data = pixmap.data_mut();
 
         for iy in y0..y1 {
-            let uy = (iy as f64 + 0.5 - oy) / sc;
+            let uy = (iy as f64 + 0.5 - oy) * inv_sc;
             let row_m = iy * pw;
             for ix in x0..x1 {
                 let ma = mask_data[row_m + ix];
                 if ma == 0 {
                     continue;
                 }
-                let ux = (ix as f64 + 0.5 - ox) / sc;
+                let ux = (ix as f64 + 0.5 - ox) * inv_sc;
 
                 // Gather all overlapping 3D part groups at (ux, uy) using smooth bilinear SDFs.
                 let mut entries: [(u8, f64, f64); 9] = [(0, 0.0, 0.0); 9];
                 let mut n_entries = 0usize;
 
                 for g in 0u8..9 {
-                    if grp_ranges[g as usize].is_empty() {
+                    let gi = g as usize;
+                    if grp_lens[gi] == 0 {
                         continue;
                     }
+                    let gb = gboxes[gi];
+                    if ux < gb[0] || ux > gb[1] || uy < gb[2] || uy > gb[3] {
+                        continue;
+                    }
+                    let cull_limit = if g == 0 {
+                        // Extend body coat smoothly through the `body_blur` + `leg_melt` fillet band
+                        // so belly urajiro reaches right to the clean silhouette edge with zero raw-fur sliver.
+                        cull_body
+                    } else {
+                        cull_other
+                    };
                     let sdf_g = match g {
-                        0..=5 => self.sample_sdf_bilinear(&self.part_sdf[g as usize], ux, uy),
+                        0..=5 => Self::sample_sdf_bilinear(&self.part_sdf[gi], ux, uy, sdf_grid),
                         6 => {
-                            let s_sk = self.sample_sdf_bilinear(
+                            let s_sk = Self::sample_sdf_bilinear(
                                 &self.part_sdf[PART_SKULL as usize],
                                 ux,
                                 uy,
+                                sdf_grid,
                             );
                             if has_muzzle {
-                                let s_mz = self.sample_sdf_bilinear(
+                                let s_mz = Self::sample_sdf_bilinear(
                                     &self.part_sdf[PART_MUZZLE as usize],
                                     ux,
                                     uy,
+                                    sdf_grid,
                                 );
                                 Self::smin_f32(s_sk as f32, s_mz as f32, 4.2) as f64
                             } else {
                                 s_sk
                             }
                         }
-                        7 => self.sample_sdf_bilinear(&self.ear_pure_sdf[0], ux, uy),
-                        _ => self.sample_sdf_bilinear(&self.ear_pure_sdf[1], ux, uy),
-                    };
-                    let cull_limit = if g == 0 {
-                        // Extend body coat smoothly through the `body_blur` + `leg_melt` fillet band
-                        // so belly urajiro reaches right to the clean silhouette edge with zero raw-fur sliver.
-                        aa_rig.max(3.6)
-                    } else {
-                        aa_rig * 1.4
+                        7 => Self::sample_sdf_bilinear(&self.ear_pure_sdf[0], ux, uy, sdf_grid),
+                        _ => Self::sample_sdf_bilinear(&self.ear_pure_sdf[1], ux, uy, sdf_grid),
                     };
                     if sdf_g > cull_limit {
                         continue;
                     }
-                    if let Some(d_g) = self.group_depth_at(&grp_ranges[g as usize], ux, uy) {
+                    if let Some(d_g) = self.group_depth_at(&grp_ranges[gi][..grp_lens[gi]], ux, uy)
+                    {
                         entries[n_entries] = (g, sdf_g, d_g);
                         n_entries += 1;
                     }
@@ -2655,7 +2861,6 @@ impl Rig3dRenderer {
                         body_idx = Some(idx);
                     }
                 }
-                let head_fwd = skel.head_axes.z.y * SIN_ELEV + skel.head_axes.z.z * COS_ELEV;
                 if let (Some(hi), Some(bi)) = (head_idx, body_idx) {
                     let dh = entries[hi].2;
                     let db = entries[bi].2;
@@ -2695,11 +2900,22 @@ impl Rig3dRenderer {
                         continue;
                     }
                     // Exact orthogonal inverse of `project_22` for this part's true 3D surface!
-                    let w = Vec3::new(
-                        ux,
-                        -uy * COS_ELEV + depth_g * SIN_ELEV,
-                        uy * SIN_ELEV + depth_g * COS_ELEV,
-                    );
+                    let needs_w = match coat {
+                        ProceduralCoat::ShibaBlack
+                        | ProceduralCoat::ShibaYellow
+                        | ProceduralCoat::Tuxedo => g != 7 && g != 8,
+                        ProceduralCoat::Calico => matches!(g, 0 | 5 | 6),
+                        _ => false,
+                    };
+                    let w = if needs_w {
+                        Vec3::new(
+                            ux,
+                            -uy * COS_ELEV + depth_g * SIN_ELEV,
+                            uy * SIN_ELEV + depth_g * COS_ELEV,
+                        )
+                    } else {
+                        Vec3::default()
+                    };
 
                     // Evaluate this part's smooth 3D coat color and whether it should composite.
                     let mut part_col = fur_f;
@@ -2935,26 +3151,7 @@ impl Rig3dRenderer {
                                 }
                                 0 => {
                                     // Smooth 3D surface-wrapped calico patches on torso (zero hard neck notch!).
-                                    let mut best_d2 = f64::INFINITY;
-                                    let mut best_u = 0.0;
-                                    let mut best_c = skel.pelvis;
-                                    for i in 0..SPINE_SAMPLES {
-                                        let a = spine_pts[i];
-                                        let b = spine_pts[i + 1];
-                                        let ab = b.sub(a);
-                                        let t = clamp_f64(
-                                            w.sub(a).dot(ab) / ab.dot(ab).max(1e-6),
-                                            0.0,
-                                            1.0,
-                                        );
-                                        let c = a.add_scaled(ab, t);
-                                        let d2 = w.sub(c).dot(w.sub(c));
-                                        if d2 < best_d2 {
-                                            best_d2 = d2;
-                                            best_u = (i as f64 + t) / SPINE_SAMPLES as f64;
-                                            best_c = c;
-                                        }
-                                    }
+                                    let (best_u, best_c) = spine_info_at(w);
                                     let off = w.sub(best_c);
                                     let dorsal = off.dot(torso_up);
                                     let side_s = off.dot(torso_side);
@@ -2998,7 +3195,7 @@ impl Rig3dRenderer {
 
                 // Write final composited color into `pixmap` strictly weighted by `clip_mask`
                 // while preserving strict premultiplied alpha invariant `rgb <= a`!
-                let mask_f = ma as f32 / 255.0;
+                let mask_f = ma as f32 * inv_255;
                 let inv_m = 1.0 - mask_f;
                 let dst = (row_m + ix) * 4;
                 let out_a = (pix_data[dst + 3] as f32 * inv_m + 255.0 * mask_f)
@@ -3106,22 +3303,36 @@ impl Rig3dRenderer {
         self.build_sdf(eff_scale, dir_step, &skel, pose);
 
         let full = [0, 0, self.gw - 1, self.gh - 1];
+        let (gw, gh, gx0, gy0, gstep) = (self.gw, self.gh, self.gx0, self.gy0, self.gstep);
 
         // Sticker outline (`#F6F6F3`, iso = +3.1, 6 smoothing passes)
         if opts.outline {
-            let outline_c = Self::extract_contours(
-                &mut self.ms_edges,
-                &self.fused_sdf,
-                self.gw,
-                self.gh,
-                self.gx0,
-                self.gy0,
-                self.gstep,
-                OUTLINE_OFFSET as f32,
-                6,
-                full,
-            );
-            if let Some(path) = Self::contours_to_path(&outline_c) {
+            {
+                let Self {
+                    ms_edges,
+                    fused_sdf,
+                    contour_pts,
+                    contour_ranges,
+                    contour_smooth_tmp,
+                    ..
+                } = self;
+                Self::extract_contours(
+                    ms_edges,
+                    fused_sdf,
+                    gw,
+                    gh,
+                    gx0,
+                    gy0,
+                    gstep,
+                    OUTLINE_OFFSET as f32,
+                    6,
+                    full,
+                    contour_pts,
+                    contour_ranges,
+                    contour_smooth_tmp,
+                );
+            }
+            if let Some(path) = Self::contours_to_path(&self.contour_pts, &self.contour_ranges) {
                 let mut paint = Paint::default();
                 paint.set_color(rgba(STICKER_RGBA));
                 paint.anti_alias = true;
@@ -3130,19 +3341,32 @@ impl Rig3dRenderer {
         }
 
         // Fur silhouette (`iso = 0.0`, 1 smoothing pass)
-        let fur_c = Self::extract_contours(
-            &mut self.ms_edges,
-            &self.fused_sdf,
-            self.gw,
-            self.gh,
-            self.gx0,
-            self.gy0,
-            self.gstep,
-            0.0,
-            1,
-            full,
-        );
-        let fur_path = Self::contours_to_path(&fur_c);
+        {
+            let Self {
+                ms_edges,
+                fused_sdf,
+                contour_pts,
+                contour_ranges,
+                contour_smooth_tmp,
+                ..
+            } = self;
+            Self::extract_contours(
+                ms_edges,
+                fused_sdf,
+                gw,
+                gh,
+                gx0,
+                gy0,
+                gstep,
+                0.0,
+                1,
+                full,
+                contour_pts,
+                contour_ranges,
+                contour_smooth_tmp,
+            );
+        }
+        let fur_path = Self::contours_to_path(&self.contour_pts, &self.contour_ranges);
         if let Some(path) = &fur_path {
             let mut paint = Paint::default();
             paint.set_color(rgba(palette.fur));
@@ -3174,7 +3398,7 @@ impl Rig3dRenderer {
                         );
                     } else {
                         self.draw_3d_coat_composited(
-                            pixmap, &skel, opts.coat, &palette, opts, xf, mask,
+                            pixmap, &skel, pose, opts.coat, &palette, opts, xf, mask,
                         );
                     }
                 }

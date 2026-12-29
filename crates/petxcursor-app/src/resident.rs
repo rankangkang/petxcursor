@@ -4,7 +4,8 @@ use crate::hotkey::HotkeyController;
 use crate::settings_proc::SettingsProcessManager;
 use crate::tray::{TrayCommand, TrayController, TrayStateSnapshot};
 use directories::ProjectDirs;
-use petxcursor_core::config::{AppConfig, CursorMode, PointerStyle};
+use petxcursor_core::blacklist::AutoPauseReason;
+use petxcursor_core::config::{AppConfig, CursorMode, Language, PointerStyle};
 use petxcursor_core::ipc::SettingsToMain;
 use petxcursor_pack::export_pack_template;
 use petxcursor_platform::{
@@ -18,8 +19,51 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
-/// Polling cadence for foreground application & fullscreen checks (immediate on app-switch notifications).
-const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(160);
+const FULLSCREEN_FALLBACK_INTERVAL: Duration = Duration::from_millis(1000);
+#[cfg(target_os = "windows")]
+const BLACKLIST_FALLBACK_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(not(target_os = "windows"))]
+const BLACKLIST_FALLBACK_INTERVAL: Duration = Duration::from_millis(2000);
+
+fn needs_foreground_monitoring(
+    config: &AppConfig,
+    auto_paused_reason: Option<&AutoPauseReason>,
+) -> bool {
+    config.pause_on_fullscreen || !config.blacklist_apps.is_empty() || auto_paused_reason.is_some()
+}
+
+fn foreground_poll_interval(config: &AppConfig) -> Duration {
+    if config.pause_on_fullscreen {
+        FULLSCREEN_FALLBACK_INTERVAL
+    } else {
+        BLACKLIST_FALLBACK_INTERVAL
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TraySyncKey {
+    active_pack_id: String,
+    pointer_style: PointerStyle,
+    cursor_mode: CursorMode,
+    paused: bool,
+    auto_paused_reason: Option<AutoPauseReason>,
+    sound_enabled: bool,
+    pause_hotkey: String,
+    language: Language,
+}
+
+fn tray_sync_key(engine: &CompanionEngine) -> TraySyncKey {
+    TraySyncKey {
+        active_pack_id: engine.active_pack_id().to_string(),
+        pointer_style: engine.config().pointer_style,
+        cursor_mode: engine.cursor_mode(),
+        paused: engine.is_paused(),
+        auto_paused_reason: engine.auto_paused_reason().cloned(),
+        sound_enabled: engine.config().sound_enabled,
+        pause_hotkey: engine.config().pause_hotkey.clone(),
+        language: engine.config().language,
+    }
+}
 
 /// Optional CLI overrides for launching the resident companion/replace runtime.
 #[derive(Debug, Clone, Default)]
@@ -80,6 +124,7 @@ struct ResidentState<
     logs_dir: PathBuf,
     last_tick: Instant,
     last_foreground_poll: Instant,
+    last_tray_key: Option<TraySyncKey>,
 }
 
 impl<
@@ -91,6 +136,19 @@ impl<
     > ResidentState<O, O2, S, C, F>
 {
     fn step(&mut self, lifecycle: PlatformLifecycleEvents) -> TickControl {
+        if lifecycle.display_changed {
+            self.overlay.refresh_monitors();
+            self.cursor_overlay.refresh_monitors();
+            self.sampler.refresh_monitors();
+            self.foreground.refresh_monitors();
+        }
+        if lifecycle.active_space_changed || lifecycle.did_wake || lifecycle.session_became_active {
+            self.overlay.refresh_active_space();
+            self.cursor_overlay.refresh_active_space();
+            self.overlay.reassert_topmost();
+            self.cursor_overlay.reassert_topmost();
+        }
+
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_tick)
@@ -275,7 +333,7 @@ impl<
             lifecycle.foreground_app_changed || lifecycle.active_space_changed;
         for msg in self.settings_proc.poll_messages() {
             match msg {
-                SettingsToMain::ApplyConfig { config } => {
+                SettingsToMain::ApplyConfig { config, persist } => {
                     let prev_hotkey = self.engine.config().pause_hotkey.clone();
                     let prev_language = self.engine.config().language;
                     let next_hotkey = config.pause_hotkey.clone();
@@ -307,7 +365,9 @@ impl<
                         self.sync_settings_subprocess();
                     }
                     self.sync_tray();
-                    self.save_config();
+                    if persist || degraded {
+                        self.save_config();
+                    }
                 }
                 SettingsToMain::ReloadPacks { select } => {
                     if let Some(pack_id) = select {
@@ -335,47 +395,55 @@ impl<
         }
 
         // 2.75. Poll foreground application & fullscreen state for blacklist/fullscreen auto-pause.
-        if force_foreground_recheck
-            || now.saturating_duration_since(self.last_foreground_poll) >= FOREGROUND_POLL_INTERVAL
-        {
-            self.last_foreground_poll = now;
-            let fg = self.foreground.poll_foreground();
-            if self.engine.update_foreground_app_with_cursor_overlay(
-                &fg,
-                &mut self.overlay,
-                Some(&mut self.cursor_overlay),
-                &mut self.cursor_ctrl,
-            ) {
-                if let Some(reason) = self.engine.auto_paused_reason() {
-                    info!(
-                        reason = ?reason,
-                        app = %fg.display_label(),
-                        bundle_id = ?fg.bundle_id,
-                        fullscreen = fg.is_fullscreen,
-                        "auto-paused pet overlay and restored native cursor"
-                    );
-                    append_log_entry(
-                        &self.logs_dir,
-                        &format!(
-                            "[info] auto-paused: {reason:?} (app={})",
-                            fg.display_label()
-                        ),
-                    );
-                } else {
-                    info!(
-                        app = %fg.display_label(),
-                        "resumed pet overlay after leaving auto-paused app"
-                    );
-                    append_log_entry(
-                        &self.logs_dir,
-                        &format!(
-                            "[info] resumed after leaving auto-paused app (focus={})",
-                            fg.display_label()
-                        ),
-                    );
+        let need_foreground =
+            needs_foreground_monitoring(self.engine.config(), self.engine.auto_paused_reason());
+        if need_foreground {
+            let interval = foreground_poll_interval(self.engine.config());
+            if force_foreground_recheck
+                || now.saturating_duration_since(self.last_foreground_poll) >= interval
+            {
+                self.last_foreground_poll = now;
+                let check_fullscreen = self.engine.config().pause_on_fullscreen;
+                let fg = self
+                    .foreground
+                    .poll_foreground_with_options(check_fullscreen);
+                if self.engine.update_foreground_app_with_cursor_overlay(
+                    &fg,
+                    &mut self.overlay,
+                    Some(&mut self.cursor_overlay),
+                    &mut self.cursor_ctrl,
+                ) {
+                    if let Some(reason) = self.engine.auto_paused_reason() {
+                        info!(
+                            reason = ?reason,
+                            app = %fg.display_label(),
+                            bundle_id = ?fg.bundle_id,
+                            fullscreen = fg.is_fullscreen,
+                            "auto-paused pet overlay and restored native cursor"
+                        );
+                        append_log_entry(
+                            &self.logs_dir,
+                            &format!(
+                                "[info] auto-paused: {reason:?} (app={})",
+                                fg.display_label()
+                            ),
+                        );
+                    } else {
+                        info!(
+                            app = %fg.display_label(),
+                            "resumed pet overlay after leaving auto-paused app"
+                        );
+                        append_log_entry(
+                            &self.logs_dir,
+                            &format!(
+                                "[info] resumed after leaving auto-paused app (focus={})",
+                                fg.display_label()
+                            ),
+                        );
+                    }
+                    self.sync_tray();
+                    self.sync_settings_subprocess();
                 }
-                self.sync_tray();
-                self.sync_settings_subprocess();
             }
         }
 
@@ -466,12 +534,18 @@ impl<
             .map(|r| r.format_localized(lang.is_zh()))
     }
 
-    fn sync_tray(&self) {
+    fn sync_tray(&mut self) {
+        let key = tray_sync_key(&self.engine);
+        if self.last_tray_key.as_ref() == Some(&key) {
+            return;
+        }
         let snap = self.tray_snapshot();
         self.tray.sync_state(&snap);
+        self.last_tray_key = Some(key);
     }
 
     fn refresh_tray_menu(&mut self) {
+        let key = tray_sync_key(&self.engine);
         let snap = TrayStateSnapshot {
             active_pack_id: self.engine.active_pack_id(),
             pointer_style: self.engine.config().pointer_style,
@@ -482,8 +556,9 @@ impl<
             hotkey_label: self.hotkey.label(),
             language: self.engine.config().language,
         };
-        if let Err(err) = self.tray.refresh_menu(&snap, self.packs_dir.as_deref()) {
-            warn!(error = %err, "failed to refresh tray menu");
+        match self.tray.refresh_menu(&snap, self.packs_dir.as_deref()) {
+            Ok(()) => self.last_tray_key = Some(key),
+            Err(err) => warn!(error = %err, "failed to refresh tray menu"),
         }
     }
 
@@ -598,14 +673,17 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         }
     }
 
-    // Evaluate initial foreground app immediately on startup.
-    let initial_fg = foreground.poll_foreground();
-    engine.update_foreground_app_with_cursor_overlay(
-        &initial_fg,
-        &mut overlay,
-        Some(&mut cursor_overlay),
-        &mut cursor_ctrl,
-    );
+    // Evaluate initial foreground app immediately only when a pause policy needs it.
+    let check_fullscreen = engine.config().pause_on_fullscreen;
+    if check_fullscreen || !engine.config().blacklist_apps.is_empty() {
+        let initial_fg = foreground.poll_foreground_with_options(check_fullscreen);
+        engine.update_foreground_app_with_cursor_overlay(
+            &initial_fg,
+            &mut overlay,
+            Some(&mut cursor_overlay),
+            &mut cursor_ctrl,
+        );
+    }
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
@@ -643,6 +721,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     );
 
     let now = Instant::now();
+    let initial_tray_key = tray_sync_key(&engine);
     let mut state = ResidentState {
         overlay,
         cursor_overlay,
@@ -659,6 +738,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         logs_dir,
         last_tick: now,
         last_foreground_poll: now,
+        last_tray_key: Some(initial_tray_key),
     };
 
     run_event_loop(&app, 16, move || {
@@ -698,13 +778,16 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         }
     }
 
-    let initial_fg = foreground.poll_foreground();
-    engine.update_foreground_app_with_cursor_overlay(
-        &initial_fg,
-        &mut overlay,
-        Some(&mut cursor_overlay),
-        &mut cursor_ctrl,
-    );
+    let check_fullscreen = engine.config().pause_on_fullscreen;
+    if check_fullscreen || !engine.config().blacklist_apps.is_empty() {
+        let initial_fg = foreground.poll_foreground_with_options(check_fullscreen);
+        engine.update_foreground_app_with_cursor_overlay(
+            &initial_fg,
+            &mut overlay,
+            Some(&mut cursor_overlay),
+            &mut cursor_ctrl,
+        );
+    }
 
     let initial_tray_state = TrayStateSnapshot {
         active_pack_id: engine.active_pack_id(),
@@ -741,6 +824,7 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
     );
 
     let now = Instant::now();
+    let initial_tray_key = tray_sync_key(&engine);
     let mut state = ResidentState {
         overlay,
         cursor_overlay,
@@ -757,15 +841,39 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         logs_dir,
         last_tick: now,
         last_foreground_poll: now,
+        last_tray_key: Some(initial_tray_key),
     };
 
-    run_event_loop(16, move |events| {
-        if events.display_changed {
-            state.overlay.refresh_monitors();
-            state.cursor_overlay.refresh_monitors();
-            state.sampler.refresh_monitors();
-        }
-        state.step(events)
-    })
-    .map_err(|e| e.to_string())
+    run_event_loop(16, move |events| state.step(events)).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_polling_is_disabled_without_policies_and_uses_adaptive_fallbacks() {
+        let mut config = AppConfig {
+            pause_on_fullscreen: false,
+            blacklist_apps: Vec::new(),
+            ..Default::default()
+        };
+        assert!(!needs_foreground_monitoring(&config, None));
+
+        let reason = AutoPauseReason::FullscreenApp("Game".to_string());
+        assert!(needs_foreground_monitoring(&config, Some(&reason)));
+
+        config.blacklist_apps.push("Blender".to_string());
+        assert!(needs_foreground_monitoring(&config, None));
+        assert_eq!(
+            foreground_poll_interval(&config),
+            BLACKLIST_FALLBACK_INTERVAL
+        );
+
+        config.pause_on_fullscreen = true;
+        assert_eq!(
+            foreground_poll_interval(&config),
+            FULLSCREEN_FALLBACK_INTERVAL
+        );
+    }
 }
