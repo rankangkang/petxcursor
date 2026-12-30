@@ -35,6 +35,7 @@ pub enum EarShape {
     Shiba,
     Round,
     Long,
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +64,134 @@ pub enum RigVoice {
     Cat,
     Dog,
     Squeak,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoseStyle {
+    #[default]
+    Default,
+    None,
+    Button,
+    Beak,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RigFaceSpec {
+    #[serde(default)]
+    pub eye_az: Option<f32>,
+    #[serde(default)]
+    pub eye_el: Option<f32>,
+    #[serde(default)]
+    pub nose_style: Option<NoseStyle>,
+    #[serde(default)]
+    pub nose_scale: Option<f32>,
+    #[serde(default)]
+    pub mouth_el: Option<f32>,
+    #[serde(default)]
+    pub whiskers: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RigBone {
+    Head,
+    Chest,
+    Pelvis,
+    Tail,
+    LegFl,
+    LegFr,
+    LegBl,
+    LegBr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartBlendMode {
+    #[default]
+    Fused,
+    Solid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartShape {
+    #[default]
+    Ellipsoid,
+    CapsuleChain,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RigPartSpec {
+    pub bone: RigBone,
+    #[serde(default)]
+    pub mode: PartBlendMode,
+    #[serde(default)]
+    pub shape: PartShape,
+    pub pos: [f32; 3],
+    pub radii: [f32; 3],
+    #[serde(default)]
+    pub end: Option<[f32; 3]>,
+    #[serde(default)]
+    pub end_scale: Option<f32>,
+    #[serde(default)]
+    pub segments: Option<u8>,
+    #[serde(default)]
+    pub melt: Option<f32>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub rim: Option<String>,
+    #[serde(default)]
+    pub mirror_x: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkingTarget {
+    Head,
+    Body,
+    Tail,
+    Legs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkingShape {
+    #[default]
+    Ellipsoid,
+    Band,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkingAxis {
+    X,
+    #[default]
+    Y,
+    Z,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RigMarkingSpec {
+    pub target: MarkingTarget,
+    #[serde(default)]
+    pub shape: MarkingShape,
+    pub color: String,
+    #[serde(default)]
+    pub pos: [f32; 3],
+    #[serde(default)]
+    pub radii: [f32; 3],
+    #[serde(default)]
+    pub axis: Option<MarkingAxis>,
+    #[serde(default)]
+    pub min: Option<f32>,
+    #[serde(default)]
+    pub max: Option<f32>,
+    #[serde(default)]
+    pub softness: Option<f32>,
+    #[serde(default)]
+    pub mirror_x: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -135,6 +264,14 @@ pub struct RigSpec {
     pub torso_pear: Option<f32>,
     #[serde(default)]
     pub leg_scale: Option<f32>,
+    #[serde(default)]
+    pub hide_front_limbs: Option<bool>,
+    #[serde(default)]
+    pub face: Option<RigFaceSpec>,
+    #[serde(default)]
+    pub parts: Vec<RigPartSpec>,
+    #[serde(default)]
+    pub markings: Vec<RigMarkingSpec>,
 }
 
 /// Parses `#RRGGBB` (opaque) or `#RRGGBBAA` hex colors with case-insensitive digits.
@@ -447,6 +584,243 @@ fn validate_rig_color(issues: &mut Vec<ValidationIssue>, field: &str, value: Opt
     }
 }
 
+fn validate_v2_rig_face(issues: &mut Vec<ValidationIssue>, rig: &RigSpec) {
+    let Some(face) = &rig.face else {
+        return;
+    };
+    for (field, value, min, max) in [
+        ("rig.face.eye_az", face.eye_az, 0.15, 0.90),
+        ("rig.face.eye_el", face.eye_el, -0.35, 0.55),
+        ("rig.face.nose_scale", face.nose_scale, 0.4, 2.2),
+        ("rig.face.mouth_el", face.mouth_el, -0.55, 0.15),
+    ] {
+        validate_rig_number(issues, field, value, min, max);
+    }
+}
+
+fn validate_v2_rig_parts(issues: &mut Vec<ValidationIssue>, rig: &RigSpec) {
+    if rig.parts.len() > 16 {
+        issues.push(ValidationIssue::new(
+            "rig.parts",
+            format!(
+                "rig.parts supports at most 16 entries (got {})",
+                rig.parts.len()
+            ),
+            format!("rig.parts 最多支持 16 项（当前 {} 项）", rig.parts.len()),
+        ));
+    }
+
+    let mut expanded_parts = 0usize;
+    let mut expanded_ellipsoids = 0usize;
+    for (idx, part) in rig.parts.iter().enumerate() {
+        let copies = if part.mirror_x { 2 } else { 1 };
+        expanded_parts = expanded_parts.saturating_add(copies);
+        let part_ellipsoids = if part.shape == PartShape::CapsuleChain {
+            usize::from(part.segments.unwrap_or(4))
+        } else {
+            1
+        };
+        expanded_ellipsoids =
+            expanded_ellipsoids.saturating_add(copies.saturating_mul(part_ellipsoids));
+
+        for (axis, value) in part.pos.iter().enumerate() {
+            validate_rig_number(
+                issues,
+                &format!("rig.parts[{idx}].pos[{axis}]"),
+                Some(*value),
+                -45.0,
+                45.0,
+            );
+        }
+        for (axis, value) in part.radii.iter().enumerate() {
+            validate_rig_number(
+                issues,
+                &format!("rig.parts[{idx}].radii[{axis}]"),
+                Some(*value),
+                0.5,
+                28.0,
+            );
+        }
+        if let Some(end) = part.end {
+            for (axis, value) in end.iter().enumerate() {
+                validate_rig_number(
+                    issues,
+                    &format!("rig.parts[{idx}].end[{axis}]"),
+                    Some(*value),
+                    -45.0,
+                    45.0,
+                );
+            }
+        } else if part.shape == PartShape::CapsuleChain {
+            issues.push(ValidationIssue::new(
+                format!("rig.parts[{idx}].end"),
+                "CapsuleChain parts require end coordinates",
+                "CapsuleChain 部件必须提供 end 终点坐标",
+            ));
+        }
+        if let Some(segments) = part.segments {
+            if !(2..=6).contains(&segments) {
+                issues.push(ValidationIssue::new(
+                    format!("rig.parts[{idx}].segments"),
+                    "segments must be within [2, 6]",
+                    "segments 必须在 [2, 6] 范围内",
+                ));
+            }
+        }
+        validate_rig_number(
+            issues,
+            &format!("rig.parts[{idx}].end_scale"),
+            part.end_scale,
+            0.15,
+            2.0,
+        );
+        validate_rig_number(
+            issues,
+            &format!("rig.parts[{idx}].melt"),
+            part.melt,
+            0.0,
+            10.0,
+        );
+        match (&part.mode, part.color.as_deref()) {
+            (PartBlendMode::Solid, None) => {
+                issues.push(ValidationIssue::new(
+                    format!("rig.parts[{idx}].color"),
+                    "Solid parts require a #RRGGBB or #RRGGBBAA color",
+                    "Solid 部件必须提供 #RRGGBB 或 #RRGGBBAA 颜色",
+                ));
+            }
+            (_, Some(color)) => {
+                validate_rig_color(issues, &format!("rig.parts[{idx}].color"), Some(color))
+            }
+            _ => {}
+        }
+        validate_rig_color(
+            issues,
+            &format!("rig.parts[{idx}].rim"),
+            part.rim.as_deref(),
+        );
+    }
+
+    if expanded_parts > 24 {
+        issues.push(ValidationIssue::new(
+            "rig.parts",
+            format!("expanded part count {expanded_parts} exceeds limit 24"),
+            format!("镜像展开后的部件数量 {expanded_parts} 超出上限 24"),
+        ));
+    }
+    if expanded_ellipsoids > 64 {
+        issues.push(ValidationIssue::new(
+            "rig.parts",
+            format!("expanded extra ellipsoid count {expanded_ellipsoids} exceeds limit 64"),
+            format!("镜像展开后的附加椭球数量 {expanded_ellipsoids} 超出上限 64"),
+        ));
+    }
+}
+
+fn validate_v2_rig_markings(issues: &mut Vec<ValidationIssue>, rig: &RigSpec) {
+    if rig.markings.len() > 16 {
+        issues.push(ValidationIssue::new(
+            "rig.markings",
+            format!(
+                "rig.markings supports at most 16 entries (got {})",
+                rig.markings.len()
+            ),
+            format!(
+                "rig.markings 最多支持 16 项（当前 {} 项）",
+                rig.markings.len()
+            ),
+        ));
+    }
+    let expanded: usize = rig
+        .markings
+        .iter()
+        .map(|marking| if marking.mirror_x { 2 } else { 1 })
+        .fold(0usize, usize::saturating_add);
+    if expanded > 24 {
+        issues.push(ValidationIssue::new(
+            "rig.markings",
+            format!("expanded marking count {expanded} exceeds limit 24"),
+            format!("镜像展开后的纹饰数量 {expanded} 超出上限 24"),
+        ));
+    }
+
+    for (idx, marking) in rig.markings.iter().enumerate() {
+        validate_rig_color(
+            issues,
+            &format!("rig.markings[{idx}].color"),
+            Some(marking.color.as_str()),
+        );
+        validate_rig_number(
+            issues,
+            &format!("rig.markings[{idx}].softness"),
+            marking.softness,
+            0.02,
+            0.6,
+        );
+        match marking.shape {
+            MarkingShape::Ellipsoid => {
+                for (axis, value) in marking.pos.iter().enumerate() {
+                    validate_rig_number(
+                        issues,
+                        &format!("rig.markings[{idx}].pos[{axis}]"),
+                        Some(*value),
+                        -2.5,
+                        2.5,
+                    );
+                }
+                for (axis, value) in marking.radii.iter().enumerate() {
+                    validate_rig_number(
+                        issues,
+                        &format!("rig.markings[{idx}].radii[{axis}]"),
+                        Some(*value),
+                        0.05,
+                        3.0,
+                    );
+                }
+            }
+            MarkingShape::Band => {
+                if marking.min.is_none() {
+                    issues.push(ValidationIssue::new(
+                        format!("rig.markings[{idx}].min"),
+                        "Band markings require min",
+                        "Band 纹饰必须提供 min",
+                    ));
+                }
+                if marking.max.is_none() {
+                    issues.push(ValidationIssue::new(
+                        format!("rig.markings[{idx}].max"),
+                        "Band markings require max",
+                        "Band 纹饰必须提供 max",
+                    ));
+                }
+                validate_rig_number(
+                    issues,
+                    &format!("rig.markings[{idx}].min"),
+                    marking.min,
+                    -2.0,
+                    2.0,
+                );
+                validate_rig_number(
+                    issues,
+                    &format!("rig.markings[{idx}].max"),
+                    marking.max,
+                    -2.0,
+                    2.0,
+                );
+                if let (Some(min), Some(max)) = (marking.min, marking.max) {
+                    if min.is_finite() && max.is_finite() && min >= max {
+                        issues.push(ValidationIssue::new(
+                            format!("rig.markings[{idx}].min"),
+                            "Band markings require min < max",
+                            "Band 纹饰必须满足 min < max",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Validates the logical structure and fields of a `PackManifest` (before image dimensions are checked).
 pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
@@ -577,6 +951,11 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
                 ("rig.cheek_puff", rig.cheek_puff.is_some()),
                 ("rig.torso_pear", rig.torso_pear.is_some()),
                 ("rig.leg_scale", rig.leg_scale.is_some()),
+                ("rig.hide_front_limbs", rig.hide_front_limbs.is_some()),
+                ("rig.ear_shape", rig.ear_shape == Some(EarShape::None)),
+                ("rig.face", rig.face.is_some()),
+                ("rig.parts", !rig.parts.is_empty()),
+                ("rig.markings", !rig.markings.is_empty()),
             ] {
                 if present {
                     issues.push(ValidationIssue::new(
@@ -619,6 +998,9 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
             ] {
                 validate_rig_number(&mut issues, field, value, min, max);
             }
+            validate_v2_rig_face(&mut issues, rig);
+            validate_v2_rig_parts(&mut issues, rig);
+            validate_v2_rig_markings(&mut issues, rig);
         }
         for (field, value) in [
             ("rig.fur", rig.fur.as_deref()),
@@ -1004,5 +1386,326 @@ mod tests {
             .expect("unsupported schema issue");
         assert!(schema_issue.message.contains("1 or 2"));
         assert!(schema_issue.message_zh.contains("1 或 2"));
+    }
+
+    #[test]
+    fn hide_front_limbs_is_v2_only_and_roundtrips() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.rig = Some(RigSpec {
+            hide_front_limbs: Some(true),
+            ..RigSpec::default()
+        });
+
+        let issues = validate_manifest(&manifest);
+        let issue = issues
+            .iter()
+            .find(|issue| issue.field == "rig.hide_front_limbs")
+            .expect("v1 should reject hide_front_limbs");
+        assert!(issue.message.contains("schema_version = 2"));
+        assert!(issue.message_zh.contains("schema_version = 2"));
+
+        manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        assert!(validate_manifest(&manifest).is_empty());
+
+        let parsed: PackManifest = toml::from_str(
+            r##"
+schema_version = 2
+
+[meta]
+id = "test-hide-front-limbs"
+name = "Hide Front Limbs"
+
+[rig]
+hide_front_limbs = true
+"##,
+        )
+        .expect("parse hide_front_limbs");
+        assert_eq!(parsed.rig.expect("rig").hide_front_limbs, Some(true));
+    }
+
+    fn valid_v2_phase2_rig() -> RigSpec {
+        RigSpec {
+            ear_shape: Some(EarShape::None),
+            face: Some(RigFaceSpec {
+                eye_az: Some(0.5),
+                eye_el: Some(0.1),
+                nose_style: Some(NoseStyle::Beak),
+                nose_scale: Some(1.2),
+                mouth_el: Some(-0.2),
+                whiskers: Some(true),
+            }),
+            parts: vec![
+                RigPartSpec {
+                    bone: RigBone::Head,
+                    mode: PartBlendMode::Fused,
+                    shape: PartShape::Ellipsoid,
+                    pos: [4.0, 6.0, 2.0],
+                    radii: [3.0, 4.0, 2.5],
+                    end: None,
+                    end_scale: None,
+                    segments: None,
+                    melt: Some(2.5),
+                    color: None,
+                    rim: None,
+                    mirror_x: true,
+                },
+                RigPartSpec {
+                    bone: RigBone::LegFl,
+                    mode: PartBlendMode::Solid,
+                    shape: PartShape::CapsuleChain,
+                    pos: [0.0, 0.0, 0.0],
+                    radii: [2.0, 2.0, 2.0],
+                    end: Some([0.0, 0.0, 12.0]),
+                    end_scale: Some(0.7),
+                    segments: Some(4),
+                    melt: None,
+                    color: Some("#D94A3A".to_string()),
+                    rim: Some("#7A1F1A".to_string()),
+                    mirror_x: true,
+                },
+            ],
+            markings: vec![
+                RigMarkingSpec {
+                    target: MarkingTarget::Head,
+                    shape: MarkingShape::Ellipsoid,
+                    color: "#202020".to_string(),
+                    pos: [0.5, 0.2, 0.8],
+                    radii: [0.3, 0.25, 0.2],
+                    axis: None,
+                    min: None,
+                    max: None,
+                    softness: Some(0.1),
+                    mirror_x: true,
+                },
+                RigMarkingSpec {
+                    target: MarkingTarget::Body,
+                    shape: MarkingShape::Band,
+                    color: "#202020AA".to_string(),
+                    pos: [0.0, 0.0, 0.0],
+                    radii: [0.0, 0.0, 0.0],
+                    axis: Some(MarkingAxis::Z),
+                    min: Some(0.2),
+                    max: Some(0.8),
+                    softness: Some(0.12),
+                    mirror_x: false,
+                },
+            ],
+            ..RigSpec::default()
+        }
+    }
+
+    #[test]
+    fn v1_rejects_phase2_rig_fields_with_schema_upgrade_hint() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.rig = Some(valid_v2_phase2_rig());
+
+        let issues = validate_manifest(&manifest);
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        for expected in ["rig.ear_shape", "rig.face", "rig.parts", "rig.markings"] {
+            assert!(fields.contains(&expected), "missing issue for {expected}");
+        }
+        assert!(issues.iter().all(|issue| {
+            issue.message.contains("schema_version = 2")
+                && issue.message_zh.contains("schema_version = 2")
+        }));
+    }
+
+    #[test]
+    fn v2_accepts_valid_face_parts_and_markings() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        manifest.rig = Some(valid_v2_phase2_rig());
+        assert_eq!(validate_manifest(&manifest), Vec::new());
+    }
+
+    #[test]
+    fn v2_phase2_toml_roundtrip_uses_snake_case() {
+        let manifest: PackManifest = toml::from_str(
+            r##"
+schema_version = 2
+
+[meta]
+id = "test-phase2"
+name = "Phase 2"
+
+[rig]
+ear_shape = "none"
+
+[rig.face]
+nose_style = "beak"
+nose_scale = 1.25
+whiskers = true
+
+[[rig.parts]]
+bone = "leg_fl"
+mode = "solid"
+shape = "capsule_chain"
+pos = [0.0, 0.0, 0.0]
+radii = [2.0, 2.0, 2.0]
+end = [0.0, 0.0, 10.0]
+segments = 4
+end_scale = 0.7
+color = "#D94A3A"
+mirror_x = true
+
+[[rig.markings]]
+target = "body"
+shape = "band"
+color = "#202020"
+axis = "z"
+min = 0.25
+max = 0.75
+"##,
+        )
+        .expect("parse phase2 manifest");
+        assert_eq!(validate_manifest(&manifest), Vec::new());
+        let rig = manifest.rig.expect("rig");
+        assert_eq!(rig.ear_shape, Some(EarShape::None));
+        let face = rig.face.expect("face");
+        assert_eq!(face.nose_style, Some(NoseStyle::Beak));
+        assert_eq!(face.nose_scale, Some(1.25));
+        assert_eq!(face.whiskers, Some(true));
+        assert_eq!(rig.parts[0].bone, RigBone::LegFl);
+        assert_eq!(rig.parts[0].mode, PartBlendMode::Solid);
+        assert_eq!(rig.parts[0].shape, PartShape::CapsuleChain);
+        assert_eq!(rig.parts[0].end_scale, Some(0.7));
+        assert!(rig.parts[0].mirror_x);
+        assert_eq!(rig.markings[0].target, MarkingTarget::Body);
+        assert_eq!(rig.markings[0].shape, MarkingShape::Band);
+        assert_eq!(rig.markings[0].axis, Some(MarkingAxis::Z));
+        assert_eq!(rig.markings[0].min, Some(0.25));
+        assert_eq!(rig.markings[0].max, Some(0.75));
+    }
+
+    #[test]
+    fn v2_rejects_invalid_phase2_face_parts_and_markings() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        let mut rig = valid_v2_phase2_rig();
+        let face = rig.face.as_mut().expect("face");
+        face.eye_az = Some(0.14);
+        face.eye_el = Some(0.56);
+        face.nose_scale = Some(0.39);
+        face.mouth_el = Some(0.16);
+
+        let part = &mut rig.parts[0];
+        part.pos = [46.0, -46.0, 0.0];
+        part.radii = [0.49, 28.1, 2.0];
+        part.segments = Some(1);
+        part.end_scale = Some(0.14);
+        part.melt = Some(10.1);
+
+        let part = &mut rig.parts[1];
+        part.end = None;
+        part.color = None;
+        part.rim = Some("#XYZ".to_string());
+
+        rig.markings[0].color = "#GG0000".to_string();
+        rig.markings[0].pos = [2.6, -2.6, 0.0];
+        rig.markings[0].radii = [0.04, 3.1, 0.2];
+        rig.markings[0].softness = Some(0.61);
+
+        rig.markings[1].min = Some(0.8);
+        rig.markings[1].max = Some(0.2);
+        rig.markings[1].softness = Some(0.01);
+
+        manifest.rig = Some(rig);
+        let issues = validate_manifest(&manifest);
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        for expected in [
+            "rig.face.eye_az",
+            "rig.face.eye_el",
+            "rig.face.nose_scale",
+            "rig.face.mouth_el",
+            "rig.parts[0].pos[0]",
+            "rig.parts[0].pos[1]",
+            "rig.parts[0].radii[0]",
+            "rig.parts[0].radii[1]",
+            "rig.parts[0].segments",
+            "rig.parts[0].end_scale",
+            "rig.parts[0].melt",
+            "rig.parts[1].end",
+            "rig.parts[1].color",
+            "rig.parts[1].rim",
+            "rig.markings[0].color",
+            "rig.markings[0].pos[0]",
+            "rig.markings[0].pos[1]",
+            "rig.markings[0].radii[0]",
+            "rig.markings[0].radii[1]",
+            "rig.markings[0].softness",
+            "rig.markings[1].min",
+            "rig.markings[1].softness",
+        ] {
+            assert!(fields.contains(&expected), "missing issue for {expected}");
+        }
+        assert!(issues.iter().any(
+            |issue| issue.field == "rig.markings[1].min" && issue.message.contains("min < max")
+        ));
+        assert!(issues.iter().all(|issue| {
+            !issue.message.is_empty()
+                && !issue.message_zh.is_empty()
+                && issue.message != issue.message_zh
+        }));
+    }
+
+    #[test]
+    fn v2_enforces_phase2_part_and_marking_count_limits() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        let mut rig = valid_v2_phase2_rig();
+
+        let mut fused = rig.parts[0].clone();
+        fused.shape = PartShape::Ellipsoid;
+        fused.mirror_x = false;
+        rig.parts = vec![fused.clone(); 17];
+        manifest.rig = Some(rig.clone());
+        let issues = validate_manifest(&manifest);
+        assert!(issues
+            .iter()
+            .any(|issue| issue.field == "rig.parts" && issue.message.contains("16")));
+
+        rig.parts = vec![fused.clone(); 13];
+        for part in &mut rig.parts {
+            part.mirror_x = true;
+        }
+        manifest.rig = Some(rig.clone());
+        let issues = validate_manifest(&manifest);
+        assert!(issues.iter().any(
+            |issue| issue.field == "rig.parts" && issue.message.contains("expanded part count")
+        ));
+
+        rig.parts = vec![
+            RigPartSpec {
+                shape: PartShape::CapsuleChain,
+                end: Some([0.0, 0.0, 10.0]),
+                segments: Some(6),
+                mirror_x: true,
+                ..fused.clone()
+            };
+            6
+        ];
+        manifest.rig = Some(rig.clone());
+        let issues = validate_manifest(&manifest);
+        assert!(issues
+            .iter()
+            .any(|issue| issue.field == "rig.parts" && issue.message.contains("ellipsoid count")));
+
+        let mut marking = rig.markings[0].clone();
+        marking.mirror_x = false;
+        rig.markings = vec![marking.clone(); 17];
+        manifest.rig = Some(rig.clone());
+        let issues = validate_manifest(&manifest);
+        assert!(issues
+            .iter()
+            .any(|issue| issue.field == "rig.markings" && issue.message.contains("16")));
+
+        rig.markings = vec![marking; 13];
+        for marking in &mut rig.markings {
+            marking.mirror_x = true;
+        }
+        manifest.rig = Some(rig);
+        let issues = validate_manifest(&manifest);
+        assert!(issues.iter().any(|issue| issue.field == "rig.markings"
+            && issue.message.contains("expanded marking count")));
     }
 }

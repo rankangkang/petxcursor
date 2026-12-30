@@ -12,7 +12,7 @@ use petxcursor_core::state_machine::{
 use petxcursor_core::{Direction8, InputSnapshot, MouseButtons, RigArchetype, Vec2, WalkStance};
 use petxcursor_pack::{
     builtin_pack, format_pack_error, load_pack, load_pack_from_dir, validate_manifest,
-    LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
+    LoadedPetPack, NoseStyle, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
     BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{
@@ -22,7 +22,7 @@ use petxcursor_platform::{
 use petxcursor_render::{
     estimate_rig_budget, project_22, solve_skeleton_for_profile, validate_rig_budget, CompiledRig,
     Compositor, CursorDrawParams, PetOpacityParams, PositionedEffect, ProceduralCoat,
-    ProceduralStyle, RenderRequest, Rig3dOptions, Rig3dRenderer, RigBudget, RigProfile, Vec3,
+    ProceduralStyle, RenderRequest, Rig3dOptions, Rig3dRenderer, RigBudget, Vec3,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -911,7 +911,7 @@ pub fn run_rig_preview(pack_spec: &str, output_dir: &Path) -> Result<RigPreviewR
             pack.id()
         )
     })?;
-    let budget = estimate_rig_budget(&style.profile);
+    let budget = estimate_rig_budget(&style);
     validate_rig_budget(budget).map_err(|err| format!("rig budget error: {err}"))?;
     let compiled = CompiledRig::compile(style);
     fs::create_dir_all(output_dir).map_err(|err| {
@@ -927,23 +927,27 @@ pub fn run_rig_preview(pack_spec: &str, output_dir: &Path) -> Result<RigPreviewR
     let silhouette_compare_png = output_dir.join("silhouette-compare.png");
 
     render_rig_turntable(
-        compiled.style,
+        compiled.style.clone(),
         ClipId::Idle,
         0.0,
         &format!("TURNTABLE | IDLE | {}", pack.id().to_uppercase()),
         &turntable_idle_png,
     )?;
     render_rig_turntable(
-        compiled.style,
+        compiled.style.clone(),
         ClipId::Walk,
         0.25,
         &format!("TURNTABLE | WALK | {}", pack.id().to_uppercase()),
         &turntable_walk_png,
     )?;
-    render_rig_poses_sheet(compiled.style, &pack.id().to_uppercase(), &poses_sheet_png)?;
+    render_rig_poses_sheet(
+        compiled.style.clone(),
+        &pack.id().to_uppercase(),
+        &poses_sheet_png,
+    )?;
     render_rig_silhouette_compare(
         &pack.id().to_uppercase(),
-        compiled.style,
+        compiled.style.clone(),
         &silhouette_compare_png,
     )?;
 
@@ -959,7 +963,7 @@ pub fn run_rig_preview(pack_spec: &str, output_dir: &Path) -> Result<RigPreviewR
     })
 }
 
-fn preview_pose(style: ProceduralStyle, clip: ClipId, phase: f64, view_yaw: f64) -> CatPose {
+fn preview_pose(style: &ProceduralStyle, clip: ClipId, phase: f64, view_yaw: f64) -> CatPose {
     let mut pose = eval_clip_for_archetype(
         style.profile.archetype,
         style.profile.walk_stance,
@@ -971,7 +975,8 @@ fn preview_pose(style: ProceduralStyle, clip: ClipId, phase: f64, view_yaw: f64)
     pose
 }
 
-fn pose_projection_bounds(pose: &CatPose, profile: RigProfile) -> (f64, f64, f64, f64) {
+fn pose_projection_bounds(pose: &CatPose, style: &ProceduralStyle) -> (f64, f64, f64, f64) {
+    let profile = style.profile;
     let skel = solve_skeleton_for_profile(pose, profile);
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -1007,6 +1012,31 @@ fn pose_projection_bounds(pose: &CatPose, profile: RigProfile) -> (f64, f64, f64
     for &point in &skel.tail {
         add(point, 7.0);
     }
+    if let Some(extras) = style.extras.as_deref() {
+        for part in extras
+            .fused_parts
+            .iter()
+            .chain(extras.solid_parts.iter().map(|solid| &solid.part))
+        {
+            let (origin, ax_x, ax_y, ax_z) = skel.bone_frame(part.bone);
+            let axis_scale = ax_x.len().max(ax_y.len()).max(ax_z.len()).max(1.0);
+            let max_radius = part.radii.iter().copied().fold(0.0_f64, f64::max).max(0.5);
+            let pad = max_radius * axis_scale + 2.0;
+            let world = |local: [f64; 3]| {
+                origin
+                    .add_scaled(ax_x, local[0])
+                    .add_scaled(ax_y, local[1])
+                    .add_scaled(ax_z, local[2])
+            };
+            add(world(part.pos), pad);
+            if let Some(end) = part.end {
+                add(world(end), pad * part.end_scale.clamp(0.15, 2.0));
+            }
+        }
+        if extras.face.nose_style == NoseStyle::Beak || extras.face.whiskers {
+            add(skel.head, head_pad + 5.0);
+        }
+    }
     (min_x, max_x, min_y, max_y)
 }
 
@@ -1041,7 +1071,7 @@ fn common_fit_scale(
 fn render_preview_cell(
     renderer: &mut Rig3dRenderer,
     pose: &CatPose,
-    style: ProceduralStyle,
+    style: &ProceduralStyle,
     cell: PreviewCell,
     scale: f32,
     bounds: (f64, f64, f64, f64),
@@ -1066,7 +1096,7 @@ fn render_preview_cell(
         debug_bones: false,
         view_bounds: Some([0.0, 0.0, cell.width as f32, cell.height as f32]),
     };
-    renderer.draw_with_style(&mut pixmap, pose, &opts, Some(style));
+    renderer.draw_with_style(&mut pixmap, pose, &opts, Some(style.clone()));
     Ok(pixmap)
 }
 
@@ -1174,11 +1204,11 @@ fn render_rig_turntable(
     let views = preview_views();
     let poses: Vec<CatPose> = views
         .iter()
-        .map(|&(_, yaw)| preview_pose(style, clip, phase, yaw))
+        .map(|&(_, yaw)| preview_pose(&style, clip, phase, yaw))
         .collect();
     let bounds: Vec<_> = poses
         .iter()
-        .map(|pose| pose_projection_bounds(pose, style.profile))
+        .map(|pose| pose_projection_bounds(pose, &style))
         .collect();
     let scale = common_fit_scale(cell, &bounds, 4.8, 0.0);
     let mut renderer = Rig3dRenderer::new();
@@ -1212,7 +1242,7 @@ fn render_rig_turntable(
         let rendered = render_preview_cell(
             &mut renderer,
             &poses[idx],
-            style,
+            &style,
             cell,
             scale,
             bounds[idx],
@@ -1291,11 +1321,11 @@ fn render_rig_poses_sheet(
     ];
     let poses: Vec<CatPose> = poses_spec
         .iter()
-        .map(|&(clip, phase, yaw_deg, _)| preview_pose(style, clip, phase, yaw_deg.to_radians()))
+        .map(|&(clip, phase, yaw_deg, _)| preview_pose(&style, clip, phase, yaw_deg.to_radians()))
         .collect();
     let bounds: Vec<_> = poses
         .iter()
-        .map(|pose| pose_projection_bounds(pose, style.profile))
+        .map(|pose| pose_projection_bounds(pose, &style))
         .collect();
     let scale = common_fit_scale(cell, &bounds, 3.9, 9.0);
     let mut renderer = Rig3dRenderer::new();
@@ -1347,7 +1377,7 @@ fn render_rig_poses_sheet(
         let rendered = render_preview_cell(
             &mut renderer,
             pose,
-            style,
+            &style,
             cell,
             scale,
             bounds[idx],
@@ -1498,8 +1528,8 @@ fn render_rig_silhouette_compare(
     let mut bounds = Vec::with_capacity(12);
     for (_, style) in &rows {
         for &(_, clip, phase, yaw) in &cols {
-            let pose = preview_pose(*style, clip, phase, yaw);
-            bounds.push(pose_projection_bounds(&pose, style.profile));
+            let pose = preview_pose(style, clip, phase, yaw);
+            bounds.push(pose_projection_bounds(&pose, style));
             poses.push(pose);
         }
     }
@@ -1538,7 +1568,7 @@ fn render_rig_silhouette_compare(
             let mut silhouette = render_preview_cell(
                 &mut renderer,
                 &poses[idx],
-                *style,
+                style,
                 cell,
                 scale,
                 bounds[idx],

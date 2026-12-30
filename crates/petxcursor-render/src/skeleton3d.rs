@@ -7,7 +7,7 @@ use std::f64::consts::PI;
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose, EarPose, LegPose};
 use petxcursor_core::{RigArchetype, WalkStance};
-use petxcursor_pack::{EarShape, RigPreset, RigSpec, RigVoice, TailShape};
+use petxcursor_pack::{EarShape, RigBone, RigPreset, RigSpec, RigVoice, TailShape};
 
 pub const SKULL_RADII: [f64; 3] = [26.0, 20.0, 21.5];
 pub const HEAD_SCALE: f64 = 0.8;
@@ -123,6 +123,7 @@ pub struct RigProfile {
     pub cheek_puff: f64,
     pub torso_pear: f64,
     pub leg_scale: f64,
+    pub hide_front_limbs: bool,
 }
 
 impl RigProfile {
@@ -154,6 +155,7 @@ impl RigProfile {
             cheek_puff: 0.0,
             torso_pear: 0.0,
             leg_scale: 1.0,
+            hide_front_limbs: false,
         }
     }
 
@@ -180,6 +182,7 @@ impl RigProfile {
                 cheek_puff: 0.0,
                 torso_pear: 0.0,
                 leg_scale: 1.0,
+                hide_front_limbs: false,
             },
         }
     }
@@ -255,6 +258,9 @@ impl RigProfile {
         }
         if let Some(value) = spec.leg_scale {
             profile.leg_scale = f64::from(value);
+        }
+        if let Some(value) = spec.hide_front_limbs {
+            profile.hide_front_limbs = value;
         }
         profile
     }
@@ -597,6 +603,7 @@ pub fn eval_ear_slice_for_profile(
                 k,
             )
         }
+        EarShape::None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     };
 
     let a = -ear.pitch * k;
@@ -761,6 +768,60 @@ impl SolvedSkeleton {
         )
     }
 
+    /// Returns the world-space origin and local right/up/forward axes for a rig bone.
+    /// Head axes include `head_scale`; the other bones use orthonormal frames.
+    pub fn bone_frame(&self, bone: RigBone) -> (Vec3, Vec3, Vec3, Vec3) {
+        let root_x = self
+            .xf
+            .dir(Vec3::new(1.0, 0.0, 0.0))
+            .norm_or(Vec3::new(1.0, 0.0, 0.0));
+        let root_y = self
+            .xf
+            .dir(Vec3::new(0.0, 1.0, 0.0))
+            .norm_or(Vec3::new(0.0, 1.0, 0.0));
+        let root_z = self
+            .xf
+            .dir(Vec3::new(0.0, 0.0, 1.0))
+            .norm_or(Vec3::new(0.0, 0.0, 1.0));
+        let along = |origin: Vec3, dir: Vec3| -> (Vec3, Vec3, Vec3, Vec3) {
+            let fwd = dir.norm_or(root_z);
+            let mut x = root_x.add_scaled(fwd, -root_x.dot(fwd));
+            if x.len() < 1e-4 {
+                x = fwd.cross(root_y);
+            }
+            let x = x.norm_or(Vec3::new(1.0, 0.0, 0.0));
+            let y = fwd.cross(x).norm_or(root_y);
+            (origin, x, y, fwd)
+        };
+        match bone {
+            RigBone::Head => (
+                self.head,
+                self.head_axes.x,
+                self.head_axes.y,
+                self.head_axes.z,
+            ),
+            RigBone::Chest => (self.chest, root_x, root_y, root_z),
+            RigBone::Pelvis => (self.pelvis, root_x, root_y, root_z),
+            RigBone::Tail => along(self.tail[0], self.tail[1].sub(self.tail[0])),
+            RigBone::LegFl => {
+                let leg = &self.legs[0];
+                along(leg.hip, leg.paw.sub(leg.hip))
+            }
+            RigBone::LegFr => {
+                let leg = &self.legs[1];
+                along(leg.hip, leg.paw.sub(leg.hip))
+            }
+            RigBone::LegBl => {
+                let leg = &self.legs[2];
+                along(leg.hip, leg.paw.sub(leg.hip))
+            }
+            RigBone::LegBr => {
+                let leg = &self.legs[3];
+                along(leg.hip, leg.paw.sub(leg.hip))
+            }
+        }
+    }
+
     /// Exports 2D projected bone chains for the `Show bones` debug overlay (`xV`).
     pub fn to_debug(&self) -> SkeletonDebug {
         let proj = |v: Vec3| -> [f32; 2] {
@@ -825,9 +886,13 @@ pub fn solve_skeleton_for_species(pose: &CatPose, species: SpeciesRig) -> Solved
 
 /// Solves the complete 3D skeleton for an arbitrary data-driven rig profile.
 pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> SolvedSkeleton {
-    let species = if profile == RigProfile::from_species(SpeciesRig::Mameshiba) {
+    let species_check = RigProfile {
+        hide_front_limbs: false,
+        ..profile
+    };
+    let species = if species_check == RigProfile::from_species(SpeciesRig::Mameshiba) {
         SpeciesRig::Mameshiba
-    } else if profile == RigProfile::from_species(SpeciesRig::Shiba) {
+    } else if species_check == RigProfile::from_species(SpeciesRig::Shiba) {
         SpeciesRig::Shiba
     } else {
         SpeciesRig::Cat
@@ -1224,6 +1289,12 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
     let neck_ctl = xf.pt(neck_ctl_l);
     let neck = neck_ctl.lerp(head_w, 0.45);
     let ear_pair = |side: f64, ep: &EarPose| -> SolvedEar {
+        if profile.ear_shape == EarShape::None {
+            return SolvedEar {
+                base: head_w,
+                tip: head_w,
+            };
+        }
         let tip = eval_ear_slice_for_profile(profile, side, ep, 0.0);
         let base = eval_ear_slice_for_profile(profile, side, ep, ear_height);
         SolvedEar {
@@ -1307,6 +1378,7 @@ mod tests {
             assert_eq!(profile.cheek_puff, 0.0);
             assert_eq!(profile.torso_pear, 0.0);
             assert_eq!(profile.leg_scale, 1.0);
+            assert!(!profile.hide_front_limbs);
         }
 
         let hamster = RigProfile::from_preset(RigPreset::Hamster);
@@ -1327,6 +1399,7 @@ mod tests {
         assert_eq!(hamster.cheek_puff, 0.0);
         assert_eq!(hamster.torso_pear, 0.0);
         assert_eq!(hamster.leg_scale, 1.0);
+        assert!(!hamster.hide_front_limbs);
     }
 
     #[test]
@@ -1350,6 +1423,7 @@ mod tests {
             cheek_puff: Some(1.25),
             torso_pear: Some(0.75),
             leg_scale: Some(0.8),
+            hide_front_limbs: Some(true),
             ..RigSpec::default()
         };
         let profile = RigProfile::from_rig_spec(&spec);
@@ -1370,6 +1444,7 @@ mod tests {
         assert_eq!(profile.cheek_puff, f64::from(1.25_f32));
         assert_eq!(profile.torso_pear, f64::from(0.75_f32));
         assert_eq!(profile.leg_scale, f64::from(0.8_f32));
+        assert!(profile.hide_front_limbs);
     }
 
     #[test]

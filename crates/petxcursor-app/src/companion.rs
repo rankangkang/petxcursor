@@ -300,7 +300,7 @@ impl CompanionEngine {
 
         let target_initial = apply_offset(initial_cursor, config.offset);
         let mut cat_controller = CatController::new(target_initial, pet_scale);
-        let metrics = procedural_style.map_or_else(
+        let metrics = procedural_style.as_ref().map_or_else(
             || ArchetypeMetrics::for_archetype(Default::default(), Default::default()),
             |style| {
                 cat_controller.set_archetype(style.profile.archetype, style.profile.walk_stance);
@@ -822,7 +822,7 @@ impl CompanionEngine {
         self.config.active_pack_id = actual_id.clone();
 
         self.procedural_style = ProceduralStyle::from_pack(&pack);
-        if let Some(style) = self.procedural_style {
+        if let Some(style) = self.procedural_style.as_ref() {
             self.cat_controller
                 .set_archetype(style.profile.archetype, style.profile.walk_stance);
         }
@@ -1105,7 +1105,7 @@ impl CompanionEngine {
             self.last_cursor_key = None;
         }
 
-        if let Some(style) = self.procedural_style {
+        if let Some(style) = self.procedural_style.clone() {
             return self.tick_procedural(
                 style,
                 input,

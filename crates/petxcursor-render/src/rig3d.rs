@@ -6,12 +6,15 @@
 //! and 3D surface-projected tabby stripes / tuxedo bib / calico patches.
 
 use std::f64::consts::FRAC_1_SQRT_2;
+use std::sync::Arc;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
 use petxcursor_core::{RigArchetype, WalkStance};
 use petxcursor_pack::{
-    parse_hex_rgba, CoatPattern, EarShape, PackSummary, RigPreset, RigSpec, RigVoice, TailShape,
+    parse_hex_rgba, CoatPattern, EarShape, MarkingAxis, MarkingShape, MarkingTarget, NoseStyle,
+    PackSummary, PartBlendMode, PartShape, RigBone, RigFaceSpec, RigMarkingSpec, RigPartSpec,
+    RigPreset, RigSpec, RigVoice, TailShape,
 };
 use tiny_skia::{Color, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -29,7 +32,21 @@ pub const PART_SKULL: u8 = 6;
 pub const PART_EAR_L: u8 = 7;
 pub const PART_EAR_R: u8 = 8;
 pub const PART_MUZZLE: u8 = 9;
-const PART_COUNT: usize = 10;
+const PART_SOLID_BASE: u8 = 10;
+const MAX_SOLID_PARTS: usize = 24;
+const PART_COUNT: usize = PART_SOLID_BASE as usize + MAX_SOLID_PARTS;
+
+fn bone_parent_part(bone: RigBone) -> u8 {
+    match bone {
+        RigBone::Head => PART_SKULL,
+        RigBone::Chest | RigBone::Pelvis => PART_BODY,
+        RigBone::Tail => PART_TAIL,
+        RigBone::LegFl => 1,
+        RigBone::LegFr => 2,
+        RigBone::LegBl => 3,
+        RigBone::LegBr => 4,
+    }
+}
 
 pub const OUTLINE_OFFSET: f64 = 3.1;
 pub const STICKER_RGBA: [u8; 4] = [0xF6, 0xF6, 0xF3, 0xFF];
@@ -37,7 +54,7 @@ pub const INK_RGBA: [u8; 4] = [0x05, 0x05, 0x05, 0xFF];
 pub const AMBER_RGBA: [u8; 4] = [0xEA, 0xB7, 0x3C, 0xFF];
 
 pub const MAX_ELLIPSOIDS: usize = 224;
-pub const MAX_SPANS: usize = 32;
+pub const MAX_SPANS: usize = 48;
 const SUPPORT_DIRS: usize = 48;
 const SDF_PAD: f64 = 7.0;
 const SDF_INF: f32 = 30.0;
@@ -53,11 +70,16 @@ pub struct RigBudget {
     pub hi_detail_spans: usize,
 }
 
-fn lod_assembly_counts(profile: &RigProfile, hi_detail: bool) -> (usize, usize) {
+fn lod_assembly_counts(
+    profile: &RigProfile,
+    extras: Option<&CompiledRigExtras>,
+    hi_detail: bool,
+) -> (usize, usize) {
     let spine_steps = if hi_detail { 10 } else { 5 };
     let neck_steps = if hi_detail { 8 } else { 3 };
     let leg_steps = if hi_detail { 8 } else { 4 };
     let ear_steps = if hi_detail { 12 } else { 6 };
+    let has_ears = profile.ear_shape != EarShape::None;
     let tail_ellipsoids = if profile.tail_shape == TailShape::None {
         0
     } else {
@@ -73,35 +95,87 @@ fn lod_assembly_counts(profile: &RigProfile, hi_detail: bool) -> (usize, usize) 
         0
     };
     let cheek_ellipsoids = if profile.cheek_puff > 0.01 { 2 } else { 0 };
+    let leg_chains = if profile.hide_front_limbs { 2 } else { 4 };
     let ellipsoids = spine_steps
         + 1
         + neck_steps
-        + 4 * (leg_steps + 2)
+        + leg_chains * (leg_steps + 2)
         + tail_ellipsoids
         + 1
         + muzzle_ellipsoids
         + cheek_ellipsoids
-        + 2 * (ear_steps + 1);
+        + if has_ears { 2 * (ear_steps + 1) } else { 0 };
+    let extra_ellipsoids = extras.map_or(0, |extras| {
+        extras
+            .fused_parts
+            .iter()
+            .map(CompiledPart::ellipsoid_count)
+            .chain(
+                extras
+                    .solid_parts
+                    .iter()
+                    .map(CompiledSolidPart::ellipsoid_count),
+            )
+            .fold(0usize, usize::saturating_add)
+    });
+    let ellipsoids = ellipsoids.saturating_add(extra_ellipsoids);
     let cheek_spans = if profile.cheek_puff > 0.01 { 1 } else { 0 };
-    let spans =
-        10 + if profile.tail_shape == TailShape::None {
+    let ear_spans = if has_ears { 4 } else { 0 };
+    let spans = 2
+        + leg_chains
+        + ear_spans
+        + if profile.tail_shape == TailShape::None {
             0
         } else {
             1
-        } + if profile.has_muzzle { 1 } else { 0 }
-            + cheek_spans;
+        }
+        + if profile.has_muzzle { 1 } else { 0 }
+        + cheek_spans
+        + extras.map_or(0, |extras| {
+            extras.fused_parts.len() + extras.solid_parts.len()
+        });
     (ellipsoids, spans)
 }
 
-pub fn estimate_rig_budget(profile: &RigProfile) -> RigBudget {
-    let (normal_ellipsoids, normal_spans) = lod_assembly_counts(profile, false);
-    let (hi_detail_ellipsoids, hi_detail_spans) = lod_assembly_counts(profile, true);
+/// Counts the actual normal and hi-detail ellipsoid/span assembly for a profile and optional extras.
+pub fn estimate_rig_budget_for_extras(
+    profile: &RigProfile,
+    extras: Option<&CompiledRigExtras>,
+) -> RigBudget {
+    let (normal_ellipsoids, normal_spans) = lod_assembly_counts(profile, extras, false);
+    let (hi_detail_ellipsoids, hi_detail_spans) = lod_assembly_counts(profile, extras, true);
     RigBudget {
         normal_ellipsoids,
         hi_detail_ellipsoids,
         normal_spans,
         hi_detail_spans,
     }
+}
+
+/// Counts the actual normal and hi-detail ellipsoid/span assembly for a procedural style.
+pub fn estimate_rig_budget_for_style(style: &ProceduralStyle) -> RigBudget {
+    estimate_rig_budget_for_extras(&style.profile, style.extras.as_deref())
+}
+
+/// A rig or style that can report its renderer assembly budget.
+pub trait RigBudgetSource {
+    fn rig_budget(&self) -> RigBudget;
+}
+
+impl RigBudgetSource for RigProfile {
+    fn rig_budget(&self) -> RigBudget {
+        estimate_rig_budget_for_extras(self, None)
+    }
+}
+
+impl RigBudgetSource for ProceduralStyle {
+    fn rig_budget(&self) -> RigBudget {
+        estimate_rig_budget_for_style(self)
+    }
+}
+
+pub fn estimate_rig_budget<S: RigBudgetSource + ?Sized>(source: &S) -> RigBudget {
+    source.rig_budget()
 }
 
 pub fn validate_rig_budget(budget: RigBudget) -> Result<(), String> {
@@ -317,13 +391,131 @@ impl ProceduralCoat {
 }
 
 /// Complete data-driven look for a procedural 3D pet, shared by presets and custom `[rig]` packs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProceduralStyle {
     pub profile: RigProfile,
     pub pattern: CoatPattern,
     pub palette: CoatPalette,
     pub maro_dots: bool,
     pub cheek_blush: Option<[u8; 4]>,
+    pub extras: Option<Arc<CompiledRigExtras>>,
+}
+
+/// Face-decal configuration resolved to runtime units at pack compile time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedFaceConfig {
+    pub eye_az: f64,
+    pub eye_el: f64,
+    pub nose_style: NoseStyle,
+    pub nose_scale: f64,
+    pub mouth_el: f64,
+    pub whiskers: bool,
+}
+
+impl Default for ResolvedFaceConfig {
+    fn default() -> Self {
+        Self {
+            eye_az: 0.485,
+            eye_el: 0.12,
+            nose_style: NoseStyle::Default,
+            nose_scale: 1.0,
+            mouth_el: -0.34,
+            whiskers: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledPart {
+    pub bone: RigBone,
+    pub shape: PartShape,
+    pub pos: [f64; 3],
+    pub radii: [f64; 3],
+    pub end: Option<[f64; 3]>,
+    pub end_scale: f64,
+    pub segments: u8,
+    pub melt: f64,
+}
+
+impl CompiledPart {
+    #[inline]
+    pub fn ellipsoid_count(&self) -> usize {
+        if self.shape == PartShape::CapsuleChain {
+            usize::from(self.segments.max(2))
+        } else {
+            1
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledSolidPart {
+    pub part: CompiledPart,
+    pub color: [u8; 4],
+    pub rim: [u8; 4],
+}
+
+impl CompiledSolidPart {
+    #[inline]
+    pub fn ellipsoid_count(&self) -> usize {
+        self.part.ellipsoid_count()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledMarking {
+    pub shape: MarkingShape,
+    pub pos: [f64; 3],
+    pub radii: [f64; 3],
+    pub axis: MarkingAxis,
+    pub min: f64,
+    pub max: f64,
+    pub softness: f64,
+    pub color: [u8; 4],
+}
+
+impl CompiledMarking {
+    #[inline]
+    pub fn weight(&self, local: [f64; 3]) -> f64 {
+        let signed = match self.shape {
+            MarkingShape::Ellipsoid => {
+                let dx = (local[0] - self.pos[0]) / self.radii[0].max(1e-6);
+                let dy = (local[1] - self.pos[1]) / self.radii[1].max(1e-6);
+                let dz = (local[2] - self.pos[2]) / self.radii[2].max(1e-6);
+                (dx * dx + dy * dy + dz * dz).sqrt() - 1.0
+            }
+            MarkingShape::Band => {
+                let v = local[match self.axis {
+                    MarkingAxis::X => 0,
+                    MarkingAxis::Y => 1,
+                    MarkingAxis::Z => 2,
+                }];
+                (self.min - v).max(v - self.max)
+            }
+        };
+        smoothstep_f64(self.softness, -self.softness, signed) * (f64::from(self.color[3]) / 255.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledRigExtras {
+    pub face: ResolvedFaceConfig,
+    pub fused_parts: Vec<CompiledPart>,
+    pub solid_parts: Vec<CompiledSolidPart>,
+    pub head_markings: Vec<CompiledMarking>,
+    pub body_markings: Vec<CompiledMarking>,
+    pub tail_markings: Vec<CompiledMarking>,
+    pub leg_markings: Vec<CompiledMarking>,
+    pub spec_hash: u64,
+}
+
+impl CompiledRigExtras {
+    pub fn has_markings(&self) -> bool {
+        !self.head_markings.is_empty()
+            || !self.body_markings.is_empty()
+            || !self.tail_markings.is_empty()
+            || !self.leg_markings.is_empty()
+    }
 }
 
 #[inline]
@@ -350,6 +542,233 @@ fn hash_mix_opt_color(hash: &mut u64, color: Option<[u8; 4]>) {
 #[inline]
 fn hash_mix_f64(hash: &mut u64, value: f64) {
     hash_mix_u64(hash, value.to_bits());
+}
+
+#[inline]
+fn hash_mix_f32(hash: &mut u64, value: f32) {
+    hash_mix_u64(hash, u64::from(value.to_bits()));
+}
+
+#[inline]
+fn hash_mix_opt_f32(hash: &mut u64, value: Option<f32>) {
+    hash_mix_u64(hash, u64::from(value.is_some()));
+    if let Some(value) = value {
+        hash_mix_f32(hash, value);
+    }
+}
+
+#[inline]
+fn hash_mix_opt_str(hash: &mut u64, value: Option<&str>) {
+    hash_mix_u64(hash, u64::from(value.is_some()));
+    if let Some(value) = value {
+        hash_mix_u64(hash, value.len() as u64);
+        for &byte in value.as_bytes() {
+            hash_mix_u64(hash, u64::from(byte));
+        }
+    }
+}
+
+fn bone_tag(bone: RigBone) -> u64 {
+    match bone {
+        RigBone::Head => 0,
+        RigBone::Chest => 1,
+        RigBone::Pelvis => 2,
+        RigBone::Tail => 3,
+        RigBone::LegFl => 4,
+        RigBone::LegFr => 5,
+        RigBone::LegBl => 6,
+        RigBone::LegBr => 7,
+    }
+}
+
+fn blend_mode_tag(mode: PartBlendMode) -> u64 {
+    match mode {
+        PartBlendMode::Fused => 0,
+        PartBlendMode::Solid => 1,
+    }
+}
+
+fn part_shape_tag(shape: PartShape) -> u64 {
+    match shape {
+        PartShape::Ellipsoid => 0,
+        PartShape::CapsuleChain => 1,
+    }
+}
+
+fn nose_style_tag(style: NoseStyle) -> u64 {
+    match style {
+        NoseStyle::Default => 1,
+        NoseStyle::None => 2,
+        NoseStyle::Button => 3,
+        NoseStyle::Beak => 4,
+    }
+}
+
+fn marking_target_tag(target: MarkingTarget) -> u64 {
+    match target {
+        MarkingTarget::Head => 0,
+        MarkingTarget::Body => 1,
+        MarkingTarget::Tail => 2,
+        MarkingTarget::Legs => 3,
+    }
+}
+
+fn marking_shape_tag(shape: MarkingShape) -> u64 {
+    match shape {
+        MarkingShape::Ellipsoid => 0,
+        MarkingShape::Band => 1,
+    }
+}
+
+fn marking_axis_tag(axis: Option<MarkingAxis>) -> u64 {
+    match axis {
+        None => 0,
+        Some(MarkingAxis::X) => 1,
+        Some(MarkingAxis::Y) => 2,
+        Some(MarkingAxis::Z) => 3,
+    }
+}
+
+fn hash_rig_face_spec(hash: &mut u64, face: Option<&RigFaceSpec>) {
+    hash_mix_u64(hash, u64::from(face.is_some()));
+    let Some(face) = face else {
+        return;
+    };
+    hash_mix_opt_f32(hash, face.eye_az);
+    hash_mix_opt_f32(hash, face.eye_el);
+    hash_mix_u64(hash, face.nose_style.map_or(0, nose_style_tag));
+    hash_mix_opt_f32(hash, face.nose_scale);
+    hash_mix_opt_f32(hash, face.mouth_el);
+    hash_mix_u64(hash, u64::from(face.whiskers.is_some()));
+    if let Some(whiskers) = face.whiskers {
+        hash_mix_u64(hash, u64::from(whiskers));
+    }
+}
+
+fn hash_rig_part_spec(hash: &mut u64, part: &RigPartSpec) {
+    hash_mix_u64(hash, bone_tag(part.bone));
+    hash_mix_u64(hash, blend_mode_tag(part.mode));
+    hash_mix_u64(hash, part_shape_tag(part.shape));
+    for value in part.pos {
+        hash_mix_f32(hash, value);
+    }
+    for value in part.radii {
+        hash_mix_f32(hash, value);
+    }
+    hash_mix_u64(hash, u64::from(part.end.is_some()));
+    if let Some(end) = part.end {
+        for value in end {
+            hash_mix_f32(hash, value);
+        }
+    }
+    hash_mix_opt_f32(hash, part.end_scale);
+    hash_mix_u64(hash, part.segments.map_or(0, |v| u64::from(v) + 1));
+    hash_mix_opt_f32(hash, part.melt);
+    hash_mix_opt_str(hash, part.color.as_deref());
+    hash_mix_opt_str(hash, part.rim.as_deref());
+    hash_mix_u64(hash, u64::from(part.mirror_x));
+}
+
+fn hash_rig_marking_spec(hash: &mut u64, marking: &RigMarkingSpec) {
+    hash_mix_u64(hash, marking_target_tag(marking.target));
+    hash_mix_u64(hash, marking_shape_tag(marking.shape));
+    hash_mix_u64(hash, marking.color.len() as u64);
+    for &byte in marking.color.as_bytes() {
+        hash_mix_u64(hash, u64::from(byte));
+    }
+    for value in marking.pos {
+        hash_mix_f32(hash, value);
+    }
+    for value in marking.radii {
+        hash_mix_f32(hash, value);
+    }
+    hash_mix_u64(hash, marking_axis_tag(marking.axis));
+    hash_mix_opt_f32(hash, marking.min);
+    hash_mix_opt_f32(hash, marking.max);
+    hash_mix_opt_f32(hash, marking.softness);
+    hash_mix_u64(hash, u64::from(marking.mirror_x));
+}
+
+fn hash_rig_spec_extras(spec: &RigSpec) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash_rig_face_spec(&mut hash, spec.face.as_ref());
+    hash_mix_u64(&mut hash, spec.parts.len() as u64);
+    for part in &spec.parts {
+        hash_rig_part_spec(&mut hash, part);
+    }
+    hash_mix_u64(&mut hash, spec.markings.len() as u64);
+    for marking in &spec.markings {
+        hash_rig_marking_spec(&mut hash, marking);
+    }
+    hash
+}
+
+fn hash_compiled_part(hash: &mut u64, part: &CompiledPart) {
+    hash_mix_u64(hash, bone_tag(part.bone));
+    hash_mix_u64(hash, part_shape_tag(part.shape));
+    for value in part.pos {
+        hash_mix_f64(hash, value);
+    }
+    for value in part.radii {
+        hash_mix_f64(hash, value);
+    }
+    hash_mix_u64(hash, u64::from(part.end.is_some()));
+    if let Some(end) = part.end {
+        for value in end {
+            hash_mix_f64(hash, value);
+        }
+    }
+    hash_mix_f64(hash, part.end_scale);
+    hash_mix_u64(hash, u64::from(part.segments));
+    hash_mix_f64(hash, part.melt);
+}
+
+fn hash_compiled_marking(hash: &mut u64, marking: &CompiledMarking) {
+    hash_mix_u64(hash, marking_shape_tag(marking.shape));
+    for value in marking.pos {
+        hash_mix_f64(hash, value);
+    }
+    for value in marking.radii {
+        hash_mix_f64(hash, value);
+    }
+    hash_mix_u64(hash, marking_axis_tag(Some(marking.axis)));
+    hash_mix_f64(hash, marking.min);
+    hash_mix_f64(hash, marking.max);
+    hash_mix_f64(hash, marking.softness);
+    hash_mix_color(hash, marking.color);
+}
+
+fn hash_compiled_extras(hash: &mut u64, extras: &CompiledRigExtras) {
+    hash_mix_u64(hash, extras.spec_hash);
+    let face = extras.face;
+    hash_mix_f64(hash, face.eye_az);
+    hash_mix_f64(hash, face.eye_el);
+    hash_mix_u64(hash, nose_style_tag(face.nose_style));
+    hash_mix_f64(hash, face.nose_scale);
+    hash_mix_f64(hash, face.mouth_el);
+    hash_mix_u64(hash, u64::from(face.whiskers));
+
+    hash_mix_u64(hash, extras.fused_parts.len() as u64);
+    for part in &extras.fused_parts {
+        hash_compiled_part(hash, part);
+    }
+    hash_mix_u64(hash, extras.solid_parts.len() as u64);
+    for solid in &extras.solid_parts {
+        hash_compiled_part(hash, &solid.part);
+        hash_mix_color(hash, solid.color);
+        hash_mix_color(hash, solid.rim);
+    }
+    for markings in [
+        &extras.head_markings,
+        &extras.body_markings,
+        &extras.tail_markings,
+        &extras.leg_markings,
+    ] {
+        hash_mix_u64(hash, markings.len() as u64);
+        for marking in markings {
+            hash_compiled_marking(hash, marking);
+        }
+    }
 }
 
 fn override_palette_color(target: &mut [u8; 4], raw: Option<&str>) {
@@ -385,6 +804,168 @@ fn hamster_palette() -> CoatPalette {
     }
 }
 
+#[inline]
+fn body_radii(profile: &RigProfile, spine_len: f64, up: f64) -> (f64, f64, f64, f64) {
+    let body_chub = profile.body_chub;
+    let base_vol = clamp_f64((28.0 / spine_len.max(8.0)).powf(0.25), 0.93, 1.13);
+    let (mut r_pelvis, mut r_mid, r_chest, r_neck) = if profile.archetype == RigArchetype::Critter {
+        let vol = clamp_f64((28.0 / spine_len.max(8.0)).powf(0.25), 0.93, 1.13)
+            * body_chub
+            * CRITTER_BODY_SCALE;
+        (
+            mix_f64(15.0, 18.5, up) * vol,
+            mix_f64(11.2, 8.8, up) * vol,
+            mix_f64(10.4, 11.2, up) * vol,
+            mix_f64(if profile.has_muzzle { 10.0 } else { 8.2 }, 9.0, up)
+                * (0.62 + 0.38 * body_chub)
+                * 0.84,
+        )
+    } else {
+        let vol_scale = base_vol * body_chub;
+        (
+            mix_f64(14.8, 19.0, up) * vol_scale,
+            mix_f64(14.4, 19.0, up) * vol_scale,
+            mix_f64(14.6, 16.4, up) * vol_scale,
+            mix_f64(if profile.has_muzzle { 11.4 } else { 10.6 }, 13.0, up),
+        )
+    };
+    if profile.torso_pear > 0.0 {
+        r_pelvis *= 1.0 + 0.24 * profile.torso_pear;
+        r_mid *= 1.0 + 0.18 * profile.torso_pear;
+    }
+    (r_pelvis, r_mid, r_chest, r_neck)
+}
+
+fn compile_part_geometry(spec: &RigPartSpec, mirror_x: bool) -> CompiledPart {
+    let sx = if mirror_x { -1.0 } else { 1.0 };
+    CompiledPart {
+        bone: spec.bone,
+        shape: spec.shape,
+        pos: [
+            f64::from(spec.pos[0]) * sx,
+            f64::from(spec.pos[1]),
+            f64::from(spec.pos[2]),
+        ],
+        radii: [
+            f64::from(spec.radii[0]),
+            f64::from(spec.radii[1]),
+            f64::from(spec.radii[2]),
+        ],
+        end: spec
+            .end
+            .map(|end| [f64::from(end[0]) * sx, f64::from(end[1]), f64::from(end[2])]),
+        end_scale: f64::from(spec.end_scale.unwrap_or(0.7)),
+        segments: spec.segments.unwrap_or(4).clamp(2, 6),
+        melt: f64::from(spec.melt.unwrap_or(2.5)),
+    }
+}
+
+fn darken_solid_color(color: [u8; 4]) -> [u8; 4] {
+    [
+        ((u16::from(color[0]) * 148) / 255) as u8,
+        ((u16::from(color[1]) * 148) / 255) as u8,
+        ((u16::from(color[2]) * 148) / 255) as u8,
+        color[3],
+    ]
+}
+
+impl CompiledRigExtras {
+    fn from_rig_spec(spec: &RigSpec) -> Option<Arc<Self>> {
+        if spec.face.is_none() && spec.parts.is_empty() && spec.markings.is_empty() {
+            return None;
+        }
+        let face = spec
+            .face
+            .as_ref()
+            .map(|face| ResolvedFaceConfig {
+                eye_az: face.eye_az.map(f64::from).unwrap_or(0.485),
+                eye_el: face.eye_el.map(f64::from).unwrap_or(0.12),
+                nose_style: face.nose_style.unwrap_or(NoseStyle::Default),
+                nose_scale: face.nose_scale.map(f64::from).unwrap_or(1.0),
+                mouth_el: face.mouth_el.map(f64::from).unwrap_or(-0.34),
+                whiskers: face.whiskers.unwrap_or(false),
+            })
+            .unwrap_or_default();
+
+        let mut fused_parts = Vec::new();
+        let mut solid_parts = Vec::new();
+        for part in &spec.parts {
+            let copies = if part.mirror_x { 2 } else { 1 };
+            for mirror in 0..copies {
+                let compiled = compile_part_geometry(part, mirror == 1);
+                match part.mode {
+                    PartBlendMode::Fused => fused_parts.push(compiled),
+                    PartBlendMode::Solid => {
+                        let color = part
+                            .color
+                            .as_deref()
+                            .and_then(parse_hex_rgba)
+                            .unwrap_or([0x24, 0x20, 0x1D, 0xFF]);
+                        let rim = part
+                            .rim
+                            .as_deref()
+                            .and_then(parse_hex_rgba)
+                            .unwrap_or_else(|| darken_solid_color(color));
+                        solid_parts.push(CompiledSolidPart {
+                            part: compiled,
+                            color,
+                            rim,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut head_markings = Vec::new();
+        let mut body_markings = Vec::new();
+        let mut tail_markings = Vec::new();
+        let mut leg_markings = Vec::new();
+        for marking in &spec.markings {
+            let compiled = CompiledMarking {
+                shape: marking.shape,
+                pos: [
+                    f64::from(marking.pos[0]),
+                    f64::from(marking.pos[1]),
+                    f64::from(marking.pos[2]),
+                ],
+                radii: [
+                    f64::from(marking.radii[0]),
+                    f64::from(marking.radii[1]),
+                    f64::from(marking.radii[2]),
+                ],
+                axis: marking.axis.unwrap_or(MarkingAxis::Y),
+                min: f64::from(marking.min.unwrap_or(0.0)),
+                max: f64::from(marking.max.unwrap_or(0.0)),
+                softness: f64::from(marking.softness.unwrap_or(0.10)),
+                color: parse_hex_rgba(&marking.color).unwrap_or([0, 0, 0, 0]),
+            };
+            let target = match marking.target {
+                MarkingTarget::Head => &mut head_markings,
+                MarkingTarget::Body => &mut body_markings,
+                MarkingTarget::Tail => &mut tail_markings,
+                MarkingTarget::Legs => &mut leg_markings,
+            };
+            target.push(compiled.clone());
+            if marking.mirror_x && marking.shape == MarkingShape::Ellipsoid {
+                let mut mirrored = compiled;
+                mirrored.pos[0] = -mirrored.pos[0];
+                target.push(mirrored);
+            }
+        }
+
+        Some(Arc::new(Self {
+            face,
+            fused_parts,
+            solid_parts,
+            head_markings,
+            body_markings,
+            tail_markings,
+            leg_markings,
+            spec_hash: hash_rig_spec_extras(spec),
+        }))
+    }
+}
+
 impl ProceduralStyle {
     pub fn from_coat(coat: ProceduralCoat) -> Self {
         let species = coat.species();
@@ -402,6 +983,7 @@ impl ProceduralStyle {
             palette: coat.palette(),
             maro_dots,
             cheek_blush: None,
+            extras: None,
         }
     }
 
@@ -473,6 +1055,7 @@ impl ProceduralStyle {
                 .as_deref()
                 .and_then(parse_hex_rgba)
                 .or(default_blush),
+            extras: CompiledRigExtras::from_rig_spec(spec),
         }
     }
 
@@ -488,6 +1071,12 @@ impl ProceduralStyle {
             return Some(Self::from_rig_spec(spec));
         }
         ProceduralCoat::from_pack_id(&summary.meta.id).map(Self::from_coat)
+    }
+
+    pub fn face(&self) -> ResolvedFaceConfig {
+        self.extras
+            .as_ref()
+            .map_or(ResolvedFaceConfig::default(), |extras| extras.face)
     }
 
     pub fn cache_hash(&self) -> u64 {
@@ -515,6 +1104,7 @@ impl ProceduralStyle {
             EarShape::Shiba => 1,
             EarShape::Round => 2,
             EarShape::Long => 3,
+            EarShape::None => 4,
         };
         let tail_tag = match p.tail_shape {
             TailShape::Cat => 0,
@@ -551,6 +1141,7 @@ impl ProceduralStyle {
             walk_stance_tag,
             pattern_tag,
             u64::from(p.has_muzzle),
+            u64::from(p.hide_front_limbs),
             u64::from(self.maro_dots),
         ] {
             hash_mix_u64(&mut hash, tag);
@@ -597,11 +1188,15 @@ impl ProceduralStyle {
             ])),
         );
         hash_mix_color(&mut hash, pal.mouth);
+        if let Some(extras) = &self.extras {
+            hash_mix_u64(&mut hash, 1);
+            hash_compiled_extras(&mut hash, extras);
+        }
         hash
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompiledRig {
     pub style: ProceduralStyle,
     pub budget: RigBudget,
@@ -610,13 +1205,14 @@ pub struct CompiledRig {
 
 impl CompiledRig {
     pub fn compile(style: ProceduralStyle) -> Self {
-        let budget = estimate_rig_budget(&style.profile);
+        let budget = estimate_rig_budget_for_style(&style);
         validate_rig_budget(budget)
             .unwrap_or_else(|err| panic!("rig exceeds renderer budget: {err}"));
+        let cache_hash = style.cache_hash();
         Self {
             style,
             budget,
-            cache_hash: style.cache_hash(),
+            cache_hash,
         }
     }
 }
@@ -666,6 +1262,7 @@ struct PartSpan {
     a: usize,
     b: usize,
     rim: u8,
+    melt: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -733,6 +1330,7 @@ pub struct Rig3dRenderer {
     part_sdf: [Vec<f32>; PART_COUNT],
     ear_pure_sdf: [Vec<f32>; 2],
     fused_sdf: Vec<f32>,
+    solid_sdf: Vec<f32>,
     saved_sdf: Vec<f32>,
     blur_tmp: Vec<f32>,
     ms_edges: Vec<i32>,
@@ -797,7 +1395,7 @@ impl Rig3dRenderer {
             sup_d: vec![0.0; MAX_ELLIPSOIDS * SUPPORT_DIRS],
             sup_pad: vec![0.0; MAX_ELLIPSOIDS * SUPPORT_DIRS],
             pair_d: [0.0; SUPPORT_DIRS],
-            spans: Vec::with_capacity(16),
+            spans: Vec::with_capacity(MAX_SPANS),
             chest_at: 0,
             gw: 0,
             gh: 0,
@@ -808,6 +1406,7 @@ impl Rig3dRenderer {
             part_sdf: std::array::from_fn(|_| Vec::new()),
             ear_pure_sdf: std::array::from_fn(|_| Vec::new()),
             fused_sdf: Vec::new(),
+            solid_sdf: Vec::new(),
             saved_sdf: Vec::new(),
             blur_tmp: Vec::new(),
             ms_edges: Vec::new(),
@@ -827,7 +1426,7 @@ impl Rig3dRenderer {
     pub fn depth_at(&self, x: f64, y: f64, exclude_mask: u32) -> f64 {
         let mut best = -1e9_f64;
         for i in 0..self.count {
-            if (exclude_mask >> self.part_id[i]) & 1 != 0 {
+            if self.part_id[i] < 32 && (exclude_mask >> self.part_id[i]) & 1 != 0 {
                 continue;
             }
             let dx = x - self.px[i];
@@ -974,8 +1573,58 @@ impl Rig3dRenderer {
         )
     }
 
-    /// Assembles all 3D ellipsoids for torso, neck, 4 legs + paws, 12-seg tail, skull, and ears (`fq`).
-    fn assemble_ellipsoids(&mut self, skel: &SolvedSkeleton, pose: &CatPose, hi_detail: bool) {
+    fn push_compiled_part(&mut self, part: u8, skel: &SolvedSkeleton, part_spec: &CompiledPart) {
+        let (origin, ax_x, ax_y, ax_z) = skel.bone_frame(part_spec.bone);
+        let world = |local: [f64; 3]| {
+            origin
+                .add_scaled(ax_x, local[0])
+                .add_scaled(ax_y, local[1])
+                .add_scaled(ax_z, local[2])
+        };
+        if part_spec.shape == PartShape::CapsuleChain {
+            let end = part_spec.end.unwrap_or(part_spec.pos);
+            let segments = usize::from(part_spec.segments.max(2));
+            for j in 0..segments {
+                let u = j as f64 / (segments - 1) as f64;
+                let center = world([
+                    mix_f64(part_spec.pos[0], end[0], u),
+                    mix_f64(part_spec.pos[1], end[1], u),
+                    mix_f64(part_spec.pos[2], end[2], u),
+                ]);
+                let scale = mix_f64(1.0, part_spec.end_scale, u);
+                self.push_axis_ellipsoid(
+                    part,
+                    center,
+                    ax_x,
+                    ax_y,
+                    ax_z,
+                    part_spec.radii[0] * scale,
+                    part_spec.radii[1] * scale,
+                    part_spec.radii[2] * scale,
+                );
+            }
+        } else {
+            self.push_axis_ellipsoid(
+                part,
+                world(part_spec.pos),
+                ax_x,
+                ax_y,
+                ax_z,
+                part_spec.radii[0],
+                part_spec.radii[1],
+                part_spec.radii[2],
+            );
+        }
+    }
+
+    /// Assembles all 3D ellipsoids for torso, neck, 4 legs + paws, 12-seg tail, skull, ears, and v2 extras.
+    fn assemble_ellipsoids(
+        &mut self,
+        skel: &SolvedSkeleton,
+        pose: &CatPose,
+        extras: Option<&CompiledRigExtras>,
+        hi_detail: bool,
+    ) {
         self.count = 0;
         self.spans.clear();
         let xf = skel.xf;
@@ -1012,36 +1661,10 @@ impl Rig3dRenderer {
         let skull_radii = profile.skull_radii;
         let ear_height = profile.ear_height;
         let body_start = self.count;
-        let body_chub = profile.body_chub;
         let is_critter = profile.archetype == RigArchetype::Critter;
-        let base_vol = clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13);
-        let (mut r_pelvis, mut r_mid, r_chest, r_neck) = if is_critter {
-            // Upright critters have a short spine; skip the quadruped curl-up volume boost so
-            // the compact chest-paws and planted feet stay readable around the pear-shaped body.
-            let vol = clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13)
-                * body_chub
-                * CRITTER_BODY_SCALE;
-            (
-                mix_f64(15.0, 18.5, up) * vol,
-                mix_f64(11.2, 8.8, up) * vol,
-                mix_f64(10.4, 11.2, up) * vol,
-                mix_f64(if profile.has_muzzle { 10.0 } else { 8.2 }, 9.0, up)
-                    * (0.62 + 0.38 * body_chub)
-                    * 0.84,
-            )
-        } else {
-            let vol_scale = base_vol * body_chub;
-            (
-                mix_f64(14.8, 19.0, up) * vol_scale,
-                mix_f64(14.4, 19.0, up) * vol_scale,
-                mix_f64(14.6, 16.4, up) * vol_scale,
-                mix_f64(if profile.has_muzzle { 11.4 } else { 10.6 }, 13.0, up),
-            )
-        };
-        if profile.torso_pear > 0.0 {
-            r_pelvis *= 1.0 + 0.24 * profile.torso_pear;
-            r_mid *= 1.0 + 0.18 * profile.torso_pear;
-        }
+        // Upright critters have a short spine; skip the quadruped curl-up volume boost so
+        // the compact chest-paws and planted feet stay readable around the pear-shaped body.
+        let (r_pelvis, r_mid, r_chest, r_neck) = body_radii(&profile, skel.spine_len, up);
         let spine_steps = if hi_detail { 10 } else { 5 };
         let neck_steps = if hi_detail { 8 } else { 3 };
 
@@ -1063,12 +1686,17 @@ impl Rig3dRenderer {
             a: body_start,
             b: self.count - 1,
             rim: 0,
+            melt: 0.0,
         });
         self.chest_at = body_start + spine_steps;
 
         // 4 Legs + anisotropic foot ellipsoids
         let leg_steps = if hi_detail { 8 } else { 4 };
         for (li, leg) in skel.legs.iter().enumerate() {
+            // Hidden front limbs stay solved in `skel` for leg-attached parts and paw FX.
+            if profile.hide_front_limbs && li < 2 {
+                continue;
+            }
             let part = 1 + li as u8;
             let anchor = leg
                 .hip
@@ -1141,6 +1769,7 @@ impl Rig3dRenderer {
                 a: leg_start,
                 b: self.count - 1,
                 rim: 1,
+                melt: 0.0,
             });
         }
 
@@ -1179,6 +1808,7 @@ impl Rig3dRenderer {
                 a: tail_start,
                 b: self.count - 1,
                 rim: 1,
+                melt: 0.0,
             });
         }
 
@@ -1200,6 +1830,7 @@ impl Rig3dRenderer {
             a: skull_start,
             b: self.count - 1,
             rim: 2,
+            melt: 0.0,
         });
 
         // Bilateral puffy hamster cheek pouches (kept on PART_SKULL so face decals ignore them).
@@ -1226,6 +1857,7 @@ impl Rig3dRenderer {
                 a: cheek_start,
                 b: self.count - 1,
                 rim: 0,
+                melt: 0.0,
             });
         }
 
@@ -1244,70 +1876,106 @@ impl Rig3dRenderer {
                 a: muzzle_start,
                 b: self.count - 1,
                 rim: 0,
+                melt: 0.0,
             });
         }
 
         // Sculpted 3D Ears (L and R)
-        let ear_steps = if hi_detail { 12 } else { 6 };
-        for (part, side, ep) in [
-            (PART_EAR_L, 1.0, &pose.ear_l),
-            (PART_EAR_R, -1.0, &pose.ear_r),
-        ] {
-            let ear_start = self.count;
-            for j in 0..ear_steps {
-                let u = j as f64 / (ear_steps - 1) as f64;
-                let d = ear_height * (0.4 * u + 0.6 * u * u);
-                let sl = eval_ear_slice_for_profile(profile, side, ep, d);
-                let ca = sl.a.cos();
-                let sa = sl.a.sin();
-                let cb = sl.b.cos();
-                let sb = sl.b.sin();
-                let ear_axis = |lx: f64, ly: f64, lz: f64| -> Vec3 {
-                    let py = ly * ca - lz * sa;
-                    let pz = ly * sa + lz * ca;
-                    let rx = lx * cb - py * sb;
-                    let ry = lx * sb + py * cb;
-                    Vec3::new(
-                        ha.x.x * rx + ha.y.x * ry + ha.z.x * pz,
-                        ha.x.y * rx + ha.y.y * ry + ha.z.y * pz,
-                        ha.x.z * rx + ha.y.z * ry + ha.z.z * pz,
-                    )
-                };
-                self.push_axis_ellipsoid(
+        if profile.ear_shape != EarShape::None {
+            let ear_steps = if hi_detail { 12 } else { 6 };
+            for (part, side, ep) in [
+                (PART_EAR_L, 1.0, &pose.ear_l),
+                (PART_EAR_R, -1.0, &pose.ear_r),
+            ] {
+                let ear_start = self.count;
+                for j in 0..ear_steps {
+                    let u = j as f64 / (ear_steps - 1) as f64;
+                    let d = ear_height * (0.4 * u + 0.6 * u * u);
+                    let sl = eval_ear_slice_for_profile(profile, side, ep, d);
+                    let ca = sl.a.cos();
+                    let sa = sl.a.sin();
+                    let cb = sl.b.cos();
+                    let sb = sl.b.sin();
+                    let ear_axis = |lx: f64, ly: f64, lz: f64| -> Vec3 {
+                        let py = ly * ca - lz * sa;
+                        let pz = ly * sa + lz * ca;
+                        let rx = lx * cb - py * sb;
+                        let ry = lx * sb + py * cb;
+                        Vec3::new(
+                            ha.x.x * rx + ha.y.x * ry + ha.z.x * pz,
+                            ha.x.y * rx + ha.y.y * ry + ha.z.y * pz,
+                            ha.x.z * rx + ha.y.z * ry + ha.z.z * pz,
+                        )
+                    };
+                    self.push_axis_ellipsoid(
+                        part,
+                        skel.head_pt(sl.x, sl.y, sl.z),
+                        ear_axis(1.0, 0.0, 0.0),
+                        ear_axis(0.0, 1.0, 0.0),
+                        ear_axis(0.0, 0.0, 1.0),
+                        sl.hw,
+                        1.85 + 0.045 * d,
+                        sl.th,
+                    );
+                }
+                self.spans.push(PartSpan {
                     part,
-                    skel.head_pt(sl.x, sl.y, sl.z),
-                    ear_axis(1.0, 0.0, 0.0),
-                    ear_axis(0.0, 1.0, 0.0),
-                    ear_axis(0.0, 0.0, 1.0),
-                    sl.hw,
-                    1.85 + 0.045 * d,
-                    sl.th,
+                    a: ear_start,
+                    b: self.count - 1,
+                    rim: 3,
+                    melt: 0.0,
+                });
+                // Smooth weld base of ear into skull
+                let weld_a = self.count - 1;
+                self.push_axis_ellipsoid(
+                    PART_SKULL,
+                    skel.head,
+                    ha.x,
+                    ha.y,
+                    ha.z,
+                    skull_radii[0] * 0.995,
+                    skull_radii[1] * 0.995,
+                    skull_radii[2] * 0.995,
                 );
+                self.spans.push(PartSpan {
+                    part,
+                    a: weld_a,
+                    b: self.count - 1,
+                    rim: 0,
+                    melt: 0.0,
+                });
             }
-            self.spans.push(PartSpan {
-                part,
-                a: ear_start,
-                b: self.count - 1,
-                rim: 3,
-            });
-            // Smooth weld base of ear into skull
-            let weld_a = self.count - 1;
-            self.push_axis_ellipsoid(
-                PART_SKULL,
-                skel.head,
-                ha.x,
-                ha.y,
-                ha.z,
-                skull_radii[0] * 0.995,
-                skull_radii[1] * 0.995,
-                skull_radii[2] * 0.995,
-            );
-            self.spans.push(PartSpan {
-                part,
-                a: weld_a,
-                b: self.count - 1,
-                rim: 0,
-            });
+        }
+
+        if let Some(extras) = extras {
+            for compiled in &extras.fused_parts {
+                let parent = bone_parent_part(compiled.bone);
+                let start = self.count;
+                self.push_compiled_part(parent, skel, compiled);
+                if self.count > start {
+                    self.spans.push(PartSpan {
+                        part: parent,
+                        a: start,
+                        b: self.count - 1,
+                        rim: 0,
+                        melt: compiled.melt as f32,
+                    });
+                }
+            }
+            for (idx, solid) in extras.solid_parts.iter().take(MAX_SOLID_PARTS).enumerate() {
+                let part = PART_SOLID_BASE + idx as u8;
+                let start = self.count;
+                self.push_compiled_part(part, skel, &solid.part);
+                if self.count > start {
+                    self.spans.push(PartSpan {
+                        part,
+                        a: start,
+                        b: self.count - 1,
+                        rim: 0,
+                        melt: 0.0,
+                    });
+                }
+            }
         }
     }
 
@@ -1383,7 +2051,7 @@ impl Rig3dRenderer {
             let s = mix_f64(-4.5, 4.5, pass as f64 / (passes - 1) as f64);
             let mut pb = PathBuilder::new();
             for sp in &self.spans {
-                let stride = if sp.part >= PART_EAR_L && sp.b > sp.a {
+                let stride = if sp.part >= PART_EAR_L && sp.part < PART_SOLID_BASE && sp.b > sp.a {
                     sp.b - sp.a
                 } else if sp.a == sp.b {
                     1
@@ -1463,6 +2131,7 @@ impl Rig3dRenderer {
                 arr.resize(self.gcap, SDF_INF);
             }
             self.fused_sdf.resize(self.gcap, SDF_INF);
+            self.solid_sdf.resize(self.gcap, SDF_INF);
             self.saved_sdf.resize(self.gcap, SDF_INF);
             self.blur_tmp.resize(self.gcap, 0.0);
             self.ms_edges.resize(self.gcap * 2, -1);
@@ -1475,7 +2144,9 @@ impl Rig3dRenderer {
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
         for i in 0..self.count {
-            if self.part_id[i] == part || (part >= PART_EAR_L && self.part_id[i] == PART_SKULL) {
+            if self.part_id[i] == part
+                || (matches!(part, PART_EAR_L | PART_EAR_R) && self.part_id[i] == PART_SKULL)
+            {
                 let r = self.rad_mean[i] * 1.5 + 4.0;
                 min_x = min_x.min(self.px[i] - r);
                 max_x = max_x.max(self.px[i] + r);
@@ -1732,6 +2403,7 @@ impl Rig3dRenderer {
             a: 0,
             b: 0,
             rim: 0,
+            melt: 0.0,
         }; MAX_SPANS];
         let n_spans = self.spans.len().min(MAX_SPANS);
         debug_assert_eq!(n_spans, self.spans.len());
@@ -1745,12 +2417,26 @@ impl Rig3dRenderer {
                 touched[p] = true;
                 self.part_sdf[p][..n_cells].fill(SDF_INF);
             }
-            let limit = sp.b.max(sp.a + 1);
             let is_leg = sp.rim == 1 && sp.part != PART_TAIL;
-            for j in sp.a..limit {
-                let j2 = (j + 1).min(sp.b);
-                let smin_k = if is_leg && j == limit - 1 { 2.5 } else { 0.0 };
-                self.stamp_pair(p, j, j2, dir_step, smin_k, 0.0);
+            if sp.part >= PART_SOLID_BASE && sp.b > sp.a {
+                // CapsuleChain centers and radii interpolate linearly, so the smooth tapered
+                // capsule is exactly the convex hull of its first and last ellipsoids.
+                self.stamp_pair(p, sp.a, sp.b, dir_step, 0.0, 0.0);
+            } else {
+                let limit = sp.b.max(sp.a + 1);
+                for j in sp.a..limit {
+                    let j2 = (j + 1).min(sp.b);
+                    let smin_k = if sp.melt > 0.0 {
+                        f64::from(sp.melt)
+                    } else if sp.part >= PART_SOLID_BASE {
+                        1.2
+                    } else if is_leg && j == limit - 1 {
+                        2.5
+                    } else {
+                        0.0
+                    };
+                    self.stamp_pair(p, j, j2, dir_step, smin_k, 0.0);
+                }
             }
             // Snapshot pure ear SDF BEFORE the `rim == 0` skull-weld span stamps the full skull into `part_sdf[ear]`.
             if (sp.part == PART_EAR_L || sp.part == PART_EAR_R) && sp.rim != 0 {
@@ -1893,18 +2579,21 @@ impl Rig3dRenderer {
         };
         let ear_restore_outer2 = ear_restore_outer * ear_restore_outer;
         let mut q = 0usize;
+        let has_ears = skel.profile.ear_shape != EarShape::None;
         for iy in 0..self.gh {
             let py = self.gy0 + iy as f64 * self.gstep;
             for ix in 0..self.gw {
                 let px = self.gx0 + ix as f64 * self.gstep;
-                let dl = (px - tip_l.x) * (px - tip_l.x) + (py - tip_l.y) * (py - tip_l.y);
-                let dr = (px - tip_r.x) * (px - tip_r.x) + (py - tip_r.y) * (py - tip_r.y);
-                let dmin2 = dl.min(dr);
-                if dmin2 < ear_restore_outer2 {
-                    let w =
-                        smoothstep_f64(ear_restore_inner, ear_restore_outer, dmin2.sqrt()) as f32;
-                    self.fused_sdf[q] =
-                        self.saved_sdf[q] + (self.fused_sdf[q] - self.saved_sdf[q]) * w;
+                if has_ears {
+                    let dl = (px - tip_l.x) * (px - tip_l.x) + (py - tip_l.y) * (py - tip_l.y);
+                    let dr = (px - tip_r.x) * (px - tip_r.x) + (py - tip_r.y) * (py - tip_r.y);
+                    let dmin2 = dl.min(dr);
+                    if dmin2 < ear_restore_outer2 {
+                        let w = smoothstep_f64(ear_restore_inner, ear_restore_outer, dmin2.sqrt())
+                            as f32;
+                        self.fused_sdf[q] =
+                            self.saved_sdf[q] + (self.fused_sdf[q] - self.saved_sdf[q]) * w;
+                    }
                 }
                 let melt = if is_shiba_tail {
                     let dr = (px - tail_root.x).hypot(py - tail_root.y);
@@ -1923,6 +2612,28 @@ impl Rig3dRenderer {
             }
         }
         Self::blur_grid_inplace(&mut self.fused_sdf, &mut self.blur_tmp, self.gw, 1, full);
+
+        if spans_buf[..n_spans]
+            .iter()
+            .any(|sp| sp.part >= PART_SOLID_BASE)
+        {
+            self.solid_sdf[..n_cells].fill(SDF_INF);
+            for sp in &spans_buf[..n_spans] {
+                if sp.part < PART_SOLID_BASE {
+                    continue;
+                }
+                let grid = &self.part_sdf[sp.part as usize];
+                for (solid, &value) in self.solid_sdf[..n_cells].iter_mut().zip(&grid[..n_cells]) {
+                    *solid = solid.min(value);
+                }
+            }
+            for (fused, &solid) in self.fused_sdf[..n_cells]
+                .iter_mut()
+                .zip(&self.solid_sdf[..n_cells])
+            {
+                *fused = fused.min(solid);
+            }
+        }
     }
 
     /// Dual Marching Squares contour extraction with Laplacian smoothing (`Pq`).
@@ -2078,13 +2789,14 @@ impl Rig3dRenderer {
             a: 0,
             b: 0,
             rim: 0,
+            melt: 0.0,
         }; MAX_SPANS];
         let n_spans = self.spans.len().min(MAX_SPANS);
         debug_assert_eq!(n_spans, self.spans.len());
         spans_buf[..n_spans].copy_from_slice(&self.spans[..n_spans]);
 
         for sp in &spans_buf[..n_spans] {
-            if sp.rim == 0 {
+            if sp.rim == 0 || sp.part >= PART_SOLID_BASE {
                 continue;
             }
             let rim_mode = sp.rim;
@@ -2759,6 +3471,9 @@ impl Rig3dRenderer {
         xf: Transform,
         mask: &Mask,
     ) {
+        if skel.profile.ear_shape == EarShape::None {
+            return;
+        }
         let hz_n = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
         let facing = hz_n.y * SIN_ELEV + hz_n.z * COS_ELEV;
         let fade = smoothstep_f64(0.14, 0.44, facing) as f32;
@@ -2784,6 +3499,7 @@ impl Rig3dRenderer {
             EarShape::Pointed => 4.0,
             EarShape::Round => 3.8,
             EarShape::Long => 3.2,
+            EarShape::None => return,
         };
         let w = w * (0.6 + 0.4 * fade as f64);
         let tri = [
@@ -2895,6 +3611,118 @@ impl Rig3dRenderer {
         best_d.is_finite().then_some(best_d)
     }
 
+    /// Smooth continuous front depth for a straight, linearly tapered solid `CapsuleChain`.
+    #[inline]
+    fn solid_capsule_depth_at(
+        &self,
+        a: usize,
+        b: usize,
+        end_scale: f64,
+        ux: f64,
+        uy: f64,
+    ) -> Option<f64> {
+        if b <= a {
+            return self.group_depth_at(&[(a, b)], ux, uy);
+        }
+        // shortcut: 6 substeps approximate continuous chain depth; upgrade to analytic roots on visible banding.
+        const SUBSTEPS: usize = 6;
+        let e = end_scale - 1.0;
+        let span = (b - a) as f64;
+        let mut best = f64::NEG_INFINITY;
+        for i in a..b {
+            let u0 = (i - a) as f64 / span;
+            let u1 = (i + 1 - a) as f64 / span;
+            let s0 = 1.0 + e * u0;
+            let s1 = 1.0 + e * u1;
+            for step in 0..=SUBSTEPS {
+                let f = step as f64 / SUBSTEPS as f64;
+                let dx = ux - mix_f64(self.px[i], self.px[i + 1], f);
+                let dy = uy - mix_f64(self.py[i], self.py[i + 1], f);
+                let scale_ratio = mix_f64(s0, s1, f) / s0;
+                let scale_sq = scale_ratio * scale_ratio;
+                let q = (dx * dx * self.inv_xx[i]
+                    + 2.0 * dx * dy * self.inv_xy[i]
+                    + dy * dy * self.inv_yy[i])
+                    / scale_sq;
+                if q >= 1.0 {
+                    continue;
+                }
+                let d = mix_f64(self.pdepth[i], self.pdepth[i + 1], f)
+                    + self.grad_x[i] * dx
+                    + self.grad_y[i] * dy
+                    + ((1.0 - q) * self.depth_var[i] * scale_sq).sqrt();
+                if d > best {
+                    best = d;
+                }
+            }
+        }
+        if best.is_finite() {
+            Some(best)
+        } else {
+            self.group_depth_at(&[(a, b)], ux, uy)
+        }
+    }
+
+    /// Smooth analytical depth across all non-solid ellipsoids (body, legs, tail, head, ears, fused parts).
+    fn body_depth_at(&self, ux: f64, uy: f64) -> f64 {
+        const K: f64 = 2.5;
+        let smax = |a: f64, b: f64| {
+            let h = (K - (a - b).abs()).max(0.0) / K;
+            a.max(b) + h * h * K * 0.25
+        };
+        let mut best_d = f64::NEG_INFINITY;
+        for i in 0..self.count {
+            if self.part_id[i] >= PART_SOLID_BASE {
+                continue;
+            }
+            let dx = ux - self.px[i];
+            let dy = uy - self.py[i];
+            let dist2 = dx * dx + dy * dy;
+            if dist2 > self.rad_sq_3[i] {
+                continue;
+            }
+            let q = dx * dx * self.inv_xx[i]
+                + 2.0 * dx * dy * self.inv_xy[i]
+                + dy * dy * self.inv_yy[i];
+            if q >= 1.0 {
+                continue;
+            }
+            let d = self.pdepth[i]
+                + self.grad_x[i] * dx
+                + self.grad_y[i] * dy
+                + ((1.0 - q) * self.depth_var[i]).sqrt();
+            best_d = if best_d.is_finite() {
+                smax(best_d, d)
+            } else {
+                d
+            };
+        }
+        if best_d.is_finite() {
+            return best_d;
+        }
+        for i in 0..self.count {
+            if self.part_id[i] >= PART_SOLID_BASE {
+                continue;
+            }
+            let dx = ux - self.px[i];
+            let dy = uy - self.py[i];
+            if dx * dx + dy * dy > self.rad_sq_3[i] {
+                continue;
+            }
+            let q = dx * dx * self.inv_xx[i]
+                + 2.0 * dx * dy * self.inv_xy[i]
+                + dy * dy * self.inv_yy[i];
+            let d = self.pdepth[i] + self.grad_x[i] * dx + self.grad_y[i] * dy
+                - 25.0 * (q - 1.0).max(0.0);
+            best_d = if best_d.is_finite() {
+                smax(best_d, d)
+            } else {
+                d
+            };
+        }
+        best_d
+    }
+
     /// True 3D depth-composited smooth-SDF coat shader:
     /// - Strictly back-to-front 3D depth sorting across BODY, 4 LEGS, TAIL, unified HEAD, and pure EARS
     ///   (far legs NEVER float over belly; head NEVER leaks into chest; near ear NEVER speckles).
@@ -2913,9 +3741,9 @@ impl Rig3dRenderer {
     ) {
         let pattern = style.pattern;
         let palette = &style.palette;
-        let Some(sec_u8) = palette.secondary else {
-            return;
-        };
+        let extras = style.extras.as_deref();
+        let has_secondary = palette.secondary.is_some();
+        let sec_u8 = palette.secondary.unwrap_or(palette.fur);
         let fur_f = [
             palette.fur[0] as f32,
             palette.fur[1] as f32,
@@ -2949,7 +3777,7 @@ impl Rig3dRenderer {
 
         // Collect exact ellipsoid index ranges for each of the 9 logical groups:
         // 0=BODY, 1..4=LEGS, 5=TAIL, 6=HEAD(SKULL+MUZZLE), 7=EAR_L(pure), 8=EAR_R(pure).
-        let mut grp_ranges = [[(0usize, 0usize); 8]; 9];
+        let mut grp_ranges = [[(0usize, 0usize); 32]; 9];
         let mut grp_lens = [0usize; 9];
         let mut push_group = |g: usize, range: (usize, usize)| {
             let slot = grp_lens[g];
@@ -2989,6 +3817,11 @@ impl Rig3dRenderer {
                 d.dot(hy) / h_len2_y,
                 d.dot(hz) / h_len2_z,
             )
+        };
+        let to_skull_norm = |w: Vec3| -> [f64; 3] {
+            let (lx, ly, lz) = to_skull_local(w);
+            let k = skel.profile.skull_radii;
+            [lx / k[0], ly / k[1], lz / k[2]]
         };
 
         // Precompute torso frame vectors & spine polyline.
@@ -3036,6 +3869,17 @@ impl Rig3dRenderer {
             }
             (best_u, best_c)
         };
+        let (r_pelvis, r_mid, r_chest, _) = body_radii(&skel.profile, skel.spine_len, skel.up);
+        let body_radius_at = |u: f64| -> f64 {
+            let om = 1.0 - u;
+            om * om * r_pelvis + 2.0 * u * om * r_mid + u * u * r_chest
+        };
+        let to_body_local = |w: Vec3| -> [f64; 3] {
+            let (best_u, best_c) = spine_info_at(w);
+            let off = w.sub(best_c);
+            let r = body_radius_at(best_u).max(1.0);
+            [off.dot(torso_side) / r, off.dot(torso_up) / r, best_u]
+        };
 
         // Smooth continuous bone height for leg socks (0=hip -> 1=toe tip).
         let mut leg_segs = [[(Vec3::default(), Vec3::default(), 0.0_f64, 0.0_f64, 0.0_f64); 4]; 4];
@@ -3078,6 +3922,28 @@ impl Rig3dRenderer {
             let height_u = clamp_f64((leg_top_y[li] - w.y) * leg_inv_span_y[li], 0.0, 1.0);
             let height_mix = if is_critter && is_sit { 0.0 } else { 0.45 };
             mix_f64(best_u, height_u, height_mix)
+        };
+        let to_leg_local = |li: usize, w: Vec3| -> [f64; 3] {
+            let leg = &skel.legs[li];
+            let mut best_d2 = f64::INFINITY;
+            let mut best_c = leg.hip;
+            for &(a, ab, inv_l2, _, _) in &leg_segs[li] {
+                let t = clamp_f64(w.sub(a).dot(ab) * inv_l2, 0.0, 1.0);
+                let c = a.add_scaled(ab, t);
+                let off = w.sub(c);
+                let d2 = off.dot(off);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_c = c;
+                }
+            }
+            let off = w.sub(best_c);
+            let r = (10.0 + skel.profile.leg_plump).max(1.0);
+            [
+                off.dot(torso_side) / r,
+                leg_sock_u(li, w),
+                if leg.front { 1.0 } else { -1.0 },
+            ]
         };
 
         // Smooth centreline (Catmull-Rom through the tail joints, 4 sub-chords each): projecting onto
@@ -3430,13 +4296,21 @@ impl Rig3dRenderer {
                         continue;
                     }
                     // Exact orthogonal inverse of `project_22` for this part's true 3D surface!
-                    let needs_w = match pattern {
-                        CoatPattern::ShibaBlack | CoatPattern::Urajiro | CoatPattern::Tuxedo => {
-                            g != 7 && g != 8
-                        }
-                        CoatPattern::Calico => matches!(g, 0 | 5 | 6),
+                    let has_group_markings = extras.is_some_and(|extras| match g {
+                        0 => !extras.body_markings.is_empty(),
+                        1..=4 => !extras.leg_markings.is_empty(),
+                        5 => !extras.tail_markings.is_empty(),
+                        6 => !extras.head_markings.is_empty(),
                         _ => false,
-                    };
+                    });
+                    let needs_w = has_group_markings
+                        || match pattern {
+                            CoatPattern::ShibaBlack
+                            | CoatPattern::Urajiro
+                            | CoatPattern::Tuxedo => g != 7 && g != 8,
+                            CoatPattern::Calico => matches!(g, 0 | 5 | 6),
+                            _ => false,
+                        };
                     let w = if needs_w {
                         Vec3::new(
                             ux,
@@ -3451,288 +4325,326 @@ impl Rig3dRenderer {
                     let mut part_col = fur_f;
                     let mut effective_cov = cov;
 
-                    match pattern {
-                        CoatPattern::ShibaBlack => {
-                            let tan = ter_f.unwrap_or([210.0, 158.0, 100.0]);
-                            match g {
+                    if has_secondary {
+                        match pattern {
+                            CoatPattern::ShibaBlack => {
+                                let tan = ter_f.unwrap_or([210.0, 158.0, 100.0]);
+                                match g {
+                                    6 => {
+                                        // Crisp cel-shaded Shiba Urajiro strictly BELOW the eyes & along lower jawline,
+                                        // preserving 皮蛋's cute dark espresso nose bridge!
+                                        let (lx, ly, lz) = to_skull_local(w);
+                                        let ax = lx.abs();
+                                        let jaw_curve = -2.2
+                                            - (ax - 9.0).max(0.0) * 0.24
+                                            - (13.0 - lz).max(0.0) * 0.52;
+                                        let cheek_side =
+                                            smoothstep_f64(0.65, -0.65, ly - jaw_curve)
+                                                * smoothstep_f64(4.0, 6.2, lz);
+                                        let snout_lower = smoothstep_f64(16.6, 18.0, lz)
+                                            * smoothstep_f64(-2.8, -4.2, ly)
+                                            * smoothstep_f64(9.4, 7.8, ax);
+                                        let dark_bridge = smoothstep_f64(3.9, 2.7, ax)
+                                            * smoothstep_f64(-4.6, -3.4, ly)
+                                            * smoothstep_f64(12.2, 13.8, lz);
+                                        let cream = (cheek_side.max(snout_lower)
+                                            * (1.0 - dark_bridge))
+                                            .clamp(0.0, 1.0);
+                                        part_col = mix_rgb(fur_f, sec_f, cream);
+                                    }
+                                    0 => {
+                                        // Authentic Shiba Inu butterfly chest flower ("胸花") + subtle ventral belly urajiro:
+                                        // - Solid dark espresso neck band cleanly separates the cream chin from the chest flower.
+                                        // - Wide symmetrical twin wings flare out gracefully toward both shoulders.
+                                        // - Clean longer tapering center sternum stem creates the signature bow-tie / Y-shield!
+                                        let on_neck = w.sub(skel.chest).dot(neck_vec) / neck_len2;
+                                        let neck_keep = smoothstep_f64(0.32, 0.16, on_neck);
+                                        let flower = if neck_keep <= 0.004 {
+                                            0.0
+                                        } else {
+                                            let off = w.sub(skel.chest);
+                                            let cf = off.dot(chest_front);
+                                            let cs = off.dot(torso_side).abs();
+                                            let dy = off.y;
+                                            let front = smoothstep_f64(4.8, 6.6, cf - cs * 0.34);
+                                            // Full symmetrical twin wings sweeping smoothly outward toward shoulders.
+                                            let dy_w = dy - (cs - 5.4) * 0.18 + 3.0;
+                                            let wing_d = 1.0
+                                                - (((cs - 6.8) / 6.7).powi(2)
+                                                    + (dy_w / 4.8).powi(2))
+                                                .sqrt();
+                                            let wings = smoothstep_f64(-0.08, 0.08, wing_d);
+                                            // Crisp tapering sternum stem pointing downward between the front legs.
+                                            let stem_bot = if is_sit { -18.8 } else { -12.0 };
+                                            let stem_w = 5.0 - (-dy - 1.2).max(0.0) * 0.19;
+                                            let stem = smoothstep_f64(-0.6, 0.6, stem_w - cs)
+                                                * smoothstep_f64(1.4, -0.4, dy)
+                                                * smoothstep_f64(stem_bot, stem_bot + 2.5, dy);
+                                            // Smooth center knot joining both wings cleanly.
+                                            let bridge_d = 1.0
+                                                - ((cs / 5.4).powi(2) + ((dy + 3.2) / 4.2).powi(2))
+                                                    .sqrt();
+                                            let bridge = smoothstep_f64(-0.10, 0.10, bridge_d);
+                                            neck_keep * front * wings.max(stem).max(bridge)
+                                        };
+                                        // Continuous 3D urajiro from tail root down the back of the rump and along the belly.
+                                        let belly = shiba_rump_belly_urajiro(w);
+                                        part_col = mix_rgb(fur_f, sec_f, flower.max(belly));
+                                    }
+                                    1..=4 => {
+                                        let li = (g - 1) as usize;
+                                        let hu = leg_sock_u(li, w);
+                                        if is_sit {
+                                            let paw = smoothstep_f64(0.65, 0.71, hu);
+                                            if paw <= 0.004 {
+                                                effective_cov = 0.0;
+                                            } else {
+                                                part_col = tan;
+                                                effective_cov *= paw;
+                                            }
+                                        } else {
+                                            let sock = smoothstep_f64(0.54, 0.59, hu);
+                                            part_col = mix_rgb(fur_f, tan, sock);
+                                        }
+                                    }
+                                    5 => {
+                                        // Cream underside band along the outer rim of the curl.
+                                        let ur = shiba_tail_urajiro(w);
+                                        part_col = mix_rgb(fur_f, sec_f, ur);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            CoatPattern::Urajiro => match g {
                                 6 => {
-                                    // Crisp cel-shaded Shiba Urajiro strictly BELOW the eyes & along lower jawline,
-                                    // preserving 皮蛋's cute dark espresso nose bridge!
+                                    // Crisp cel-shaded Shiba cream Urajiro strictly BELOW the eyes & along lower jawline.
                                     let (lx, ly, lz) = to_skull_local(w);
                                     let ax = lx.abs();
-                                    let jaw_curve = -2.2
-                                        - (ax - 9.0).max(0.0) * 0.24
-                                        - (13.0 - lz).max(0.0) * 0.52;
+                                    let jaw_curve = -1.7
+                                        - (ax - 9.0).max(0.0) * 0.22
+                                        - (13.0 - lz).max(0.0) * 0.50;
                                     let cheek_side = smoothstep_f64(0.65, -0.65, ly - jaw_curve)
-                                        * smoothstep_f64(4.0, 6.2, lz);
-                                    let snout_lower = smoothstep_f64(16.6, 18.0, lz)
-                                        * smoothstep_f64(-2.8, -4.2, ly)
-                                        * smoothstep_f64(9.4, 7.8, ax);
-                                    let dark_bridge = smoothstep_f64(3.9, 2.7, ax)
-                                        * smoothstep_f64(-4.6, -3.4, ly)
-                                        * smoothstep_f64(12.2, 13.8, lz);
-                                    let cream = (cheek_side.max(snout_lower) * (1.0 - dark_bridge))
-                                        .clamp(0.0, 1.0);
+                                        * smoothstep_f64(3.8, 6.0, lz);
+                                    let snout = smoothstep_f64(15.6, 16.8, lz)
+                                        * smoothstep_f64(0.0, -0.75, ly)
+                                        * smoothstep_f64(9.8, 8.2, ax);
+                                    let cream = cheek_side.max(snout).clamp(0.0, 1.0);
                                     part_col = mix_rgb(fur_f, sec_f, cream);
                                 }
                                 0 => {
-                                    // Authentic Shiba Inu butterfly chest flower ("胸花") + subtle ventral belly urajiro:
-                                    // - Solid dark espresso neck band cleanly separates the cream chin from the chest flower.
-                                    // - Wide symmetrical twin wings flare out gracefully toward both shoulders.
-                                    // - Clean longer tapering center sternum stem creates the signature bow-tie / Y-shield!
+                                    // Soft fuller cream chest Urajiro + smooth 3D ventral belly countershading
+                                    // (natural broad cream chest, reserving the distinct butterfly chest flower for Black Mameshiba).
                                     let on_neck = w.sub(skel.chest).dot(neck_vec) / neck_len2;
-                                    let neck_keep = smoothstep_f64(0.32, 0.16, on_neck);
-                                    let flower = if neck_keep <= 0.004 {
-                                        0.0
+                                    // One continuous egg-shaped field (wide under the throat, rounded tip between
+                                    // the front legs) so neck and chest never meet at a hard step.
+                                    let off = w.sub(skel.chest);
+                                    let cf = off.dot(chest_front);
+                                    let cs = off.dot(torso_side).abs();
+                                    let (ry, cy, max_w) = if is_critter {
+                                        (19.0, -7.0, 13.0)
+                                    } else {
+                                        (if is_sit { 20.5 } else { 14.0 }, 2.0, 10.6)
+                                    };
+                                    let v = ((off.y - cy) / ry).clamp(-1.0, 1.0);
+                                    let half_w = max_w * (1.0 - v * v).sqrt();
+                                    let thr = mix_f64(5.8, 4.6, smoothstep_f64(-2.0, 3.0, on_neck));
+                                    let bib = smoothstep_f64(thr, thr + 1.4, cf - cs * 0.62)
+                                        * smoothstep_f64(half_w, half_w - 1.6, cs);
+                                    let belly = shiba_rump_belly_urajiro(w);
+                                    part_col = mix_rgb(fur_f, sec_f, bib.max(belly));
+                                }
+                                1..=4 => {
+                                    let li = (g - 1) as usize;
+                                    let hu = leg_sock_u(li, w);
+                                    if is_critter {
+                                        let paw = if is_sit {
+                                            smoothstep_f64(0.54, 0.66, hu)
+                                        } else {
+                                            smoothstep_f64(0.50, 0.62, hu)
+                                        };
+                                        part_col = mix_rgb(fur_f, critter_paw_col, paw);
+                                    } else if is_sit {
+                                        let paw = smoothstep_f64(0.65, 0.71, hu);
+                                        if paw <= 0.004 {
+                                            effective_cov = 0.0;
+                                        } else {
+                                            part_col = sec_f;
+                                            effective_cov *= paw;
+                                        }
+                                    } else {
+                                        let sock = smoothstep_f64(0.58, 0.64, hu);
+                                        part_col = mix_rgb(fur_f, sec_f, sock);
+                                    }
+                                }
+                                5 => {
+                                    if is_critter && skel.profile.tail_shape == TailShape::Pom {
+                                        let tu = tail_u_at(w);
+                                        let nub = smoothstep_f64(0.12, 0.42, tu);
+                                        part_col = mix_rgb(fur_f, critter_paw_col, nub);
+                                    } else {
+                                        // Cream underside band along the outer rim of the curl.
+                                        let ur = shiba_tail_urajiro(w);
+                                        part_col = mix_rgb(fur_f, sec_f, ur);
+                                    }
+                                }
+                                _ => {}
+                            },
+                            CoatPattern::Tuxedo => match g {
+                                6 => {
+                                    // Crisp symmetrical inverted-V snowy muzzle & chin strictly on the front face.
+                                    let (lx, ly, lz) = to_skull_local(w);
+                                    let ax = lx.abs();
+                                    let v_width = 2.6 + (6.0 - ly).max(0.0) * 0.56;
+                                    let v_mask = smoothstep_f64(-0.6, 0.6, v_width - ax)
+                                        * smoothstep_f64(6.2, 5.0, ly)
+                                        * smoothstep_f64(13.2, 14.8, lz);
+                                    let chin = smoothstep_f64(-8.2, -9.6, ly)
+                                        * smoothstep_f64(10.0, 11.8, lz)
+                                        * smoothstep_f64(12.2, 10.6, ax);
+                                    part_col = mix_rgb(fur_f, sec_f, v_mask.max(chin));
+                                }
+                                0 => {
+                                    // Crisp 3D front snowy chest bib ONLY (zero side needle, zero belly bar!).
+                                    let on_neck = w.sub(skel.chest).dot(neck_vec) / neck_len2;
+                                    let bib = if on_neck > 0.0 {
+                                        let nc = skel.chest.add_scaled(neck_vec, on_neck.min(1.0));
+                                        let off = w.sub(nc);
+                                        let cf = off.dot(chest_front);
+                                        let cs = off.dot(torso_side).abs();
+                                        smoothstep_f64(5.6, 7.0, cf - cs * 0.68)
                                     } else {
                                         let off = w.sub(skel.chest);
                                         let cf = off.dot(chest_front);
                                         let cs = off.dot(torso_side).abs();
-                                        let dy = off.y;
-                                        let front = smoothstep_f64(4.8, 6.6, cf - cs * 0.34);
-                                        // Full symmetrical twin wings sweeping smoothly outward toward shoulders.
-                                        let dy_w = dy - (cs - 5.4) * 0.18 + 3.0;
-                                        let wing_d = 1.0
-                                            - (((cs - 6.8) / 6.7).powi(2) + (dy_w / 4.8).powi(2))
-                                                .sqrt();
-                                        let wings = smoothstep_f64(-0.08, 0.08, wing_d);
-                                        // Crisp tapering sternum stem pointing downward between the front legs.
-                                        let stem_bot = if is_sit { -18.8 } else { -12.0 };
-                                        let stem_w = 5.0 - (-dy - 1.2).max(0.0) * 0.19;
-                                        let stem = smoothstep_f64(-0.6, 0.6, stem_w - cs)
-                                            * smoothstep_f64(1.4, -0.4, dy)
-                                            * smoothstep_f64(stem_bot, stem_bot + 2.5, dy);
-                                        // Smooth center knot joining both wings cleanly.
-                                        let bridge_d = 1.0
-                                            - ((cs / 5.4).powi(2) + ((dy + 3.2) / 4.2).powi(2))
-                                                .sqrt();
-                                        let bridge = smoothstep_f64(-0.10, 0.10, bridge_d);
-                                        neck_keep * front * wings.max(stem).max(bridge)
+                                        let drop = -off.y;
+                                        let max_drop = if is_sit { 17.5 } else { 11.2 };
+                                        smoothstep_f64(6.4, 7.8, cf - cs * 0.68)
+                                            * smoothstep_f64(9.5, 8.1, cs)
+                                            * smoothstep_f64(max_drop, max_drop - 1.8, drop)
                                     };
-                                    // Continuous 3D urajiro from tail root down the back of the rump and along the belly.
-                                    let belly = shiba_rump_belly_urajiro(w);
-                                    part_col = mix_rgb(fur_f, sec_f, flower.max(belly));
+                                    part_col = mix_rgb(fur_f, sec_f, bib);
                                 }
                                 1..=4 => {
                                     let li = (g - 1) as usize;
                                     let hu = leg_sock_u(li, w);
                                     if is_sit {
-                                        let paw = smoothstep_f64(0.65, 0.71, hu);
+                                        let paw = smoothstep_f64(0.72, 0.77, hu);
                                         if paw <= 0.004 {
                                             effective_cov = 0.0;
                                         } else {
-                                            part_col = tan;
+                                            part_col = sec_f;
                                             effective_cov *= paw;
                                         }
                                     } else {
-                                        let sock = smoothstep_f64(0.54, 0.59, hu);
-                                        part_col = mix_rgb(fur_f, tan, sock);
+                                        let sock = smoothstep_f64(0.70, 0.75, hu);
+                                        part_col = mix_rgb(fur_f, sec_f, sock);
                                     }
                                 }
                                 5 => {
-                                    // Cream underside band along the outer rim of the curl.
-                                    let ur = shiba_tail_urajiro(w);
-                                    part_col = mix_rgb(fur_f, sec_f, ur);
+                                    let tu = tail_u_at(w);
+                                    let tip = smoothstep_f64(0.82, 0.86, tu);
+                                    part_col = mix_rgb(fur_f, sec_f, tip);
                                 }
                                 _ => {}
-                            }
-                        }
-                        CoatPattern::Urajiro => match g {
-                            6 => {
-                                // Crisp cel-shaded Shiba cream Urajiro strictly BELOW the eyes & along lower jawline.
-                                let (lx, ly, lz) = to_skull_local(w);
-                                let ax = lx.abs();
-                                let jaw_curve =
-                                    -1.7 - (ax - 9.0).max(0.0) * 0.22 - (13.0 - lz).max(0.0) * 0.50;
-                                let cheek_side = smoothstep_f64(0.65, -0.65, ly - jaw_curve)
-                                    * smoothstep_f64(3.8, 6.0, lz);
-                                let snout = smoothstep_f64(15.6, 16.8, lz)
-                                    * smoothstep_f64(0.0, -0.75, ly)
-                                    * smoothstep_f64(9.8, 8.2, ax);
-                                let cream = cheek_side.max(snout).clamp(0.0, 1.0);
-                                part_col = mix_rgb(fur_f, sec_f, cream);
-                            }
-                            0 => {
-                                // Soft fuller cream chest Urajiro + smooth 3D ventral belly countershading
-                                // (natural broad cream chest, reserving the distinct butterfly chest flower for Black Mameshiba).
-                                let on_neck = w.sub(skel.chest).dot(neck_vec) / neck_len2;
-                                // One continuous egg-shaped field (wide under the throat, rounded tip between
-                                // the front legs) so neck and chest never meet at a hard step.
-                                let off = w.sub(skel.chest);
-                                let cf = off.dot(chest_front);
-                                let cs = off.dot(torso_side).abs();
-                                let (ry, cy, max_w) = if is_critter {
-                                    (19.0, -7.0, 13.0)
-                                } else {
-                                    (if is_sit { 20.5 } else { 14.0 }, 2.0, 10.6)
-                                };
-                                let v = ((off.y - cy) / ry).clamp(-1.0, 1.0);
-                                let half_w = max_w * (1.0 - v * v).sqrt();
-                                let thr = mix_f64(5.8, 4.6, smoothstep_f64(-2.0, 3.0, on_neck));
-                                let bib = smoothstep_f64(thr, thr + 1.4, cf - cs * 0.62)
-                                    * smoothstep_f64(half_w, half_w - 1.6, cs);
-                                let belly = shiba_rump_belly_urajiro(w);
-                                part_col = mix_rgb(fur_f, sec_f, bib.max(belly));
-                            }
-                            1..=4 => {
-                                let li = (g - 1) as usize;
-                                let hu = leg_sock_u(li, w);
-                                if is_critter {
-                                    let paw = if is_sit {
-                                        smoothstep_f64(0.54, 0.66, hu)
-                                    } else {
-                                        smoothstep_f64(0.50, 0.62, hu)
-                                    };
-                                    part_col = mix_rgb(fur_f, critter_paw_col, paw);
-                                } else if is_sit {
-                                    let paw = smoothstep_f64(0.65, 0.71, hu);
-                                    if paw <= 0.004 {
-                                        effective_cov = 0.0;
-                                    } else {
-                                        part_col = sec_f;
-                                        effective_cov *= paw;
+                            },
+                            CoatPattern::Calico => {
+                                let dark = ter_f.unwrap_or([43.0, 35.0, 32.0]);
+                                match g {
+                                    7 => part_col = sec_f,
+                                    8 => part_col = dark,
+                                    6 => {
+                                        // Crisp organic asymmetric Mi-ke crown & temple caps wrapping smoothly
+                                        // around the 3D skull while keeping the cream face 100% clean!
+                                        let (lx, ly, lz) = to_skull_local(w);
+                                        let warp = (ly * 0.14 + lz * 0.09).sin() * 1.4;
+                                        let ginger = smoothstep_f64(
+                                            -0.65,
+                                            0.65,
+                                            (lx - 6.0) * 0.85
+                                                + (ly - 5.5) * 0.65
+                                                + (6.0 - lz) * 0.35
+                                                + warp,
+                                        ) * smoothstep_f64(-4.5, -2.8, ly);
+                                        let esp = smoothstep_f64(
+                                            -0.65,
+                                            0.65,
+                                            (-lx - 7.5) * 0.90
+                                                + (ly - 6.8) * 0.75
+                                                + (4.5 - lz) * 0.30
+                                                - warp * 0.5,
+                                        ) * smoothstep_f64(-2.2, -0.5, ly);
+                                        let mut c = mix_rgb(fur_f, sec_f, ginger);
+                                        c = mix_rgb(c, dark, esp);
+                                        part_col = c;
                                     }
-                                } else {
-                                    let sock = smoothstep_f64(0.58, 0.64, hu);
-                                    part_col = mix_rgb(fur_f, sec_f, sock);
-                                }
-                            }
-                            5 => {
-                                if is_critter && skel.profile.tail_shape == TailShape::Pom {
-                                    let tu = tail_u_at(w);
-                                    let nub = smoothstep_f64(0.12, 0.42, tu);
-                                    part_col = mix_rgb(fur_f, critter_paw_col, nub);
-                                } else {
-                                    // Cream underside band along the outer rim of the curl.
-                                    let ur = shiba_tail_urajiro(w);
-                                    part_col = mix_rgb(fur_f, sec_f, ur);
-                                }
-                            }
-                            _ => {}
-                        },
-                        CoatPattern::Tuxedo => match g {
-                            6 => {
-                                // Crisp symmetrical inverted-V snowy muzzle & chin strictly on the front face.
-                                let (lx, ly, lz) = to_skull_local(w);
-                                let ax = lx.abs();
-                                let v_width = 2.6 + (6.0 - ly).max(0.0) * 0.56;
-                                let v_mask = smoothstep_f64(-0.6, 0.6, v_width - ax)
-                                    * smoothstep_f64(6.2, 5.0, ly)
-                                    * smoothstep_f64(13.2, 14.8, lz);
-                                let chin = smoothstep_f64(-8.2, -9.6, ly)
-                                    * smoothstep_f64(10.0, 11.8, lz)
-                                    * smoothstep_f64(12.2, 10.6, ax);
-                                part_col = mix_rgb(fur_f, sec_f, v_mask.max(chin));
-                            }
-                            0 => {
-                                // Crisp 3D front snowy chest bib ONLY (zero side needle, zero belly bar!).
-                                let on_neck = w.sub(skel.chest).dot(neck_vec) / neck_len2;
-                                let bib = if on_neck > 0.0 {
-                                    let nc = skel.chest.add_scaled(neck_vec, on_neck.min(1.0));
-                                    let off = w.sub(nc);
-                                    let cf = off.dot(chest_front);
-                                    let cs = off.dot(torso_side).abs();
-                                    smoothstep_f64(5.6, 7.0, cf - cs * 0.68)
-                                } else {
-                                    let off = w.sub(skel.chest);
-                                    let cf = off.dot(chest_front);
-                                    let cs = off.dot(torso_side).abs();
-                                    let drop = -off.y;
-                                    let max_drop = if is_sit { 17.5 } else { 11.2 };
-                                    smoothstep_f64(6.4, 7.8, cf - cs * 0.68)
-                                        * smoothstep_f64(9.5, 8.1, cs)
-                                        * smoothstep_f64(max_drop, max_drop - 1.8, drop)
-                                };
-                                part_col = mix_rgb(fur_f, sec_f, bib);
-                            }
-                            1..=4 => {
-                                let li = (g - 1) as usize;
-                                let hu = leg_sock_u(li, w);
-                                if is_sit {
-                                    let paw = smoothstep_f64(0.72, 0.77, hu);
-                                    if paw <= 0.004 {
-                                        effective_cov = 0.0;
-                                    } else {
-                                        part_col = sec_f;
-                                        effective_cov *= paw;
-                                    }
-                                } else {
-                                    let sock = smoothstep_f64(0.70, 0.75, hu);
-                                    part_col = mix_rgb(fur_f, sec_f, sock);
-                                }
-                            }
-                            5 => {
-                                let tu = tail_u_at(w);
-                                let tip = smoothstep_f64(0.82, 0.86, tu);
-                                part_col = mix_rgb(fur_f, sec_f, tip);
-                            }
-                            _ => {}
-                        },
-                        CoatPattern::Calico => {
-                            let dark = ter_f.unwrap_or([43.0, 35.0, 32.0]);
-                            match g {
-                                7 => part_col = sec_f,
-                                8 => part_col = dark,
-                                6 => {
-                                    // Crisp organic asymmetric Mi-ke crown & temple caps wrapping smoothly
-                                    // around the 3D skull while keeping the cream face 100% clean!
-                                    let (lx, ly, lz) = to_skull_local(w);
-                                    let warp = (ly * 0.14 + lz * 0.09).sin() * 1.4;
-                                    let ginger = smoothstep_f64(
-                                        -0.65,
-                                        0.65,
-                                        (lx - 6.0) * 0.85
-                                            + (ly - 5.5) * 0.65
-                                            + (6.0 - lz) * 0.35
-                                            + warp,
-                                    ) * smoothstep_f64(-4.5, -2.8, ly);
-                                    let esp = smoothstep_f64(
-                                        -0.65,
-                                        0.65,
-                                        (-lx - 7.5) * 0.90 + (ly - 6.8) * 0.75 + (4.5 - lz) * 0.30
-                                            - warp * 0.5,
-                                    ) * smoothstep_f64(-2.2, -0.5, ly);
-                                    let mut c = mix_rgb(fur_f, sec_f, ginger);
-                                    c = mix_rgb(c, dark, esp);
-                                    part_col = c;
-                                }
-                                0 => {
-                                    // Smooth 3D surface-wrapped calico patches on torso (zero hard neck notch!).
-                                    let (best_u, best_c) = spine_info_at(w);
-                                    let off = w.sub(best_c);
-                                    let dorsal = off.dot(torso_up);
-                                    let side_s = off.dot(torso_side);
-                                    let warp = (best_u * 7.5 + side_s * 0.14).sin() * 0.06;
-                                    let saddle_d = 1.0
-                                        - (((best_u - 0.56) / 0.27).powi(2)
-                                            + ((side_s - 4.8) / 13.8).powi(2))
-                                        .sqrt();
-                                    let ginger = smoothstep_f64(-0.03, 0.03, saddle_d + warp)
-                                        * smoothstep_f64(-1.8, 0.4, dorsal);
+                                    0 => {
+                                        // Smooth 3D surface-wrapped calico patches on torso (zero hard neck notch!).
+                                        let (best_u, best_c) = spine_info_at(w);
+                                        let off = w.sub(best_c);
+                                        let dorsal = off.dot(torso_up);
+                                        let side_s = off.dot(torso_side);
+                                        let warp = (best_u * 7.5 + side_s * 0.14).sin() * 0.06;
+                                        let saddle_d = 1.0
+                                            - (((best_u - 0.56) / 0.27).powi(2)
+                                                + ((side_s - 4.8) / 13.8).powi(2))
+                                            .sqrt();
+                                        let ginger = smoothstep_f64(-0.03, 0.03, saddle_d + warp)
+                                            * smoothstep_f64(-1.8, 0.4, dorsal);
 
-                                    let rump_d = 1.0
-                                        - (((best_u - 0.15) / 0.25).powi(2)
-                                            + ((side_s + 4.5) / 13.0).powi(2))
-                                        .sqrt();
-                                    let esp = smoothstep_f64(-0.03, 0.03, rump_d - warp * 0.7)
-                                        * smoothstep_f64(-1.8, 0.4, dorsal + 0.8);
-                                    let mut c = mix_rgb(fur_f, sec_f, ginger);
-                                    c = mix_rgb(c, dark, esp);
-                                    part_col = c;
+                                        let rump_d = 1.0
+                                            - (((best_u - 0.15) / 0.25).powi(2)
+                                                + ((side_s + 4.5) / 13.0).powi(2))
+                                            .sqrt();
+                                        let esp = smoothstep_f64(-0.03, 0.03, rump_d - warp * 0.7)
+                                            * smoothstep_f64(-1.8, 0.4, dorsal + 0.8);
+                                        let mut c = mix_rgb(fur_f, sec_f, ginger);
+                                        c = mix_rgb(c, dark, esp);
+                                        part_col = c;
+                                    }
+                                    5 => {
+                                        let tu = tail_u_at(w);
+                                        let mid_g = smoothstep_f64(0.30, 0.34, tu)
+                                            * (1.0 - smoothstep_f64(0.60, 0.64, tu));
+                                        let tip_d = smoothstep_f64(0.68, 0.72, tu);
+                                        let mut c = mix_rgb(fur_f, sec_f, mid_g);
+                                        c = mix_rgb(c, dark, tip_d);
+                                        part_col = c;
+                                    }
+                                    _ => {}
                                 }
-                                5 => {
-                                    let tu = tail_u_at(w);
-                                    let mid_g = smoothstep_f64(0.30, 0.34, tu)
-                                        * (1.0 - smoothstep_f64(0.60, 0.64, tu));
-                                    let tip_d = smoothstep_f64(0.68, 0.72, tu);
-                                    let mut c = mix_rgb(fur_f, sec_f, mid_g);
-                                    c = mix_rgb(c, dark, tip_d);
-                                    part_col = c;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some(extras) = extras {
+                        let local = match g {
+                            0 => Some(to_body_local(w)),
+                            1..=4 => Some(to_leg_local((g - 1) as usize, w)),
+                            5 => Some([0.0, 0.0, tail_u_at(w)]),
+                            6 => Some(to_skull_norm(w)),
+                            _ => None,
+                        };
+                        if let Some(local) = local {
+                            let markings: &[CompiledMarking] = match g {
+                                0 => &extras.body_markings,
+                                1..=4 => &extras.leg_markings,
+                                5 => &extras.tail_markings,
+                                6 => &extras.head_markings,
+                                _ => &[],
+                            };
+                            for marking in markings {
+                                let weight = marking.weight(local);
+                                if weight > 0.001 {
+                                    let mark_f = [
+                                        marking.color[0] as f32,
+                                        marking.color[1] as f32,
+                                        marking.color[2] as f32,
+                                    ];
+                                    part_col = mix_rgb(part_col, mark_f, weight);
                                 }
-                                _ => {}
                             }
                         }
-                        _ => {}
                     }
 
                     if effective_cov > 0.003 {
@@ -3764,6 +4676,233 @@ impl Rig3dRenderer {
                 pix_data[dst + 1] = g;
                 pix_data[dst + 2] = b;
                 pix_data[dst + 3] = out_a;
+            }
+        }
+    }
+
+    /// Depth-sorted 3D solid accessories painted after the coat pass, clipped by the unified silhouette.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_solid_parts(
+        &self,
+        pixmap: &mut Pixmap,
+        style: &ProceduralStyle,
+        opts: &Rig3dOptions,
+        mask: &Mask,
+    ) {
+        let Some(extras) = style.extras.as_deref() else {
+            return;
+        };
+        if extras.solid_parts.is_empty() {
+            return;
+        }
+
+        let dpi = opts.dpi_scale.max(1.0) as f64;
+        let sc = (opts.scale as f64 * dpi).max(1e-4);
+        let inv_sc = 1.0 / sc;
+        let ox = opts.x as f64 * dpi;
+        let oy = opts.y as f64 * dpi;
+        let pw = pixmap.width() as usize;
+        let ph = pixmap.height() as usize;
+        let aa_rig = (0.78 / sc).max(0.28);
+        let inv_255 = 1.0_f32 / 255.0;
+        let sdf_grid = SdfGridParams {
+            gx0: self.gx0,
+            gy0: self.gy0,
+            inv_gstep: 1.0 / self.gstep,
+            gw: self.gw,
+            max_gx: (self.gw - 2) as f64,
+            max_gy: (self.gh - 2) as f64,
+        };
+
+        let mut solid_spans = [(0usize, 0usize, 0usize); MAX_SOLID_PARTS];
+        let mut n_solid = 0usize;
+        for sp in &self.spans {
+            if sp.part < PART_SOLID_BASE {
+                continue;
+            }
+            let idx = (sp.part - PART_SOLID_BASE) as usize;
+            if idx >= extras.solid_parts.len() || n_solid >= MAX_SOLID_PARTS {
+                continue;
+            }
+            solid_spans[n_solid] = (idx, sp.a, sp.b);
+            n_solid += 1;
+        }
+        if n_solid == 0 {
+            return;
+        }
+
+        let mut boxes = [[0usize; 4]; MAX_SOLID_PARTS];
+        let mut union_x0 = pw;
+        let mut union_y0 = ph;
+        let mut union_x1 = 0usize;
+        let mut union_y1 = 0usize;
+        for s in 0..n_solid {
+            let (_, a, b) = solid_spans[s];
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for i in a..=b {
+                let rx = self.cxx[i].max(0.0).sqrt();
+                let ry = self.cyy[i].max(0.0).sqrt();
+                min_x = min_x.min(self.px[i] - rx);
+                max_x = max_x.max(self.px[i] + rx);
+                min_y = min_y.min(self.py[i] - ry);
+                max_y = max_y.max(self.py[i] + ry);
+            }
+            let pad = 4.0;
+            let px0 = (((min_x - pad) * sc + ox).floor().max(0.0) as usize).min(pw);
+            let py0 = (((min_y - pad) * sc + oy).floor().max(0.0) as usize).min(ph);
+            let px1 = (((max_x + pad) * sc + ox).ceil().max(0.0) as usize).min(pw);
+            let py1 = (((max_y + pad) * sc + oy).ceil().max(0.0) as usize).min(ph);
+            boxes[s] = [px0, py0, px1, py1];
+            union_x0 = union_x0.min(px0);
+            union_y0 = union_y0.min(py0);
+            union_x1 = union_x1.max(px1);
+            union_y1 = union_y1.max(py1);
+        }
+        if union_x1 <= union_x0 || union_y1 <= union_y0 {
+            return;
+        }
+
+        let mix_rgb = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+            let f = t.clamp(0.0, 1.0);
+            [
+                a[0] + (b[0] - a[0]) * f,
+                a[1] + (b[1] - a[1]) * f,
+                a[2] + (b[2] - a[2]) * f,
+            ]
+        };
+
+        let mask_data = mask.data();
+        let pix_data = pixmap.data_mut();
+        for iy in union_y0..union_y1 {
+            let uy = (iy as f64 + 0.5 - oy) * inv_sc;
+            let row_m = iy * pw;
+            for ix in union_x0..union_x1 {
+                let ma = mask_data[row_m + ix];
+                if ma == 0 {
+                    continue;
+                }
+                let ux = (ix as f64 + 0.5 - ox) * inv_sc;
+                if Self::sample_sdf_bilinear(&self.solid_sdf, ux, uy, sdf_grid) > aa_rig + 0.5 {
+                    continue;
+                }
+
+                let mut entries = [(0usize, 0.0_f64, 0.0_f64); MAX_SOLID_PARTS];
+                let mut n_entries = 0usize;
+                for s in 0..n_solid {
+                    let b = boxes[s];
+                    if ix < b[0] || ix >= b[2] || iy < b[1] || iy >= b[3] {
+                        continue;
+                    }
+                    let (idx, a, end) = solid_spans[s];
+                    let sdf_solid = Self::sample_sdf_bilinear(
+                        &self.part_sdf[PART_SOLID_BASE as usize + idx],
+                        ux,
+                        uy,
+                        sdf_grid,
+                    );
+                    if sdf_solid > aa_rig + 0.05 {
+                        continue;
+                    }
+                    let d_solid = if extras.solid_parts[idx].part.shape == PartShape::CapsuleChain {
+                        self.solid_capsule_depth_at(
+                            a,
+                            end,
+                            extras.solid_parts[idx].part.end_scale,
+                            ux,
+                            uy,
+                        )
+                    } else {
+                        self.group_depth_at(&[(a, end)], ux, uy)
+                    };
+                    let Some(d_solid) = d_solid else {
+                        continue;
+                    };
+                    entries[n_entries] = (idx, sdf_solid, d_solid);
+                    n_entries += 1;
+                }
+                if n_entries == 0 {
+                    continue;
+                }
+
+                let d_body = self.body_depth_at(ux, uy);
+                for i in 1..n_entries {
+                    let key = entries[i];
+                    let mut j = i;
+                    while j > 0 && entries[j - 1].2 > key.2 {
+                        entries[j] = entries[j - 1];
+                        j -= 1;
+                    }
+                    entries[j] = key;
+                }
+
+                let mask_f = ma as f32 * inv_255;
+                for &(idx, sdf_solid, d_solid) in entries.iter().take(n_entries) {
+                    let depth_cov = if d_body <= -1e8 {
+                        1.0
+                    } else {
+                        smoothstep_f64(-0.95, 0.25, d_solid - d_body)
+                    };
+                    if depth_cov <= 0.003 {
+                        continue;
+                    }
+                    let sdf_cov = smoothstep_f64(aa_rig, -aa_rig, sdf_solid);
+                    let alpha_cov = sdf_cov * depth_cov;
+                    if alpha_cov <= 0.003 {
+                        continue;
+                    }
+
+                    let solid = &extras.solid_parts[idx];
+                    let base_col = [
+                        solid.color[0] as f32,
+                        solid.color[1] as f32,
+                        solid.color[2] as f32,
+                    ];
+                    let rim_col = [
+                        solid.rim[0] as f32,
+                        solid.rim[1] as f32,
+                        solid.rim[2] as f32,
+                    ];
+                    let rim_t = smoothstep_f64(-2.0, -0.25, sdf_solid) as f32;
+                    let mut col = mix_rgb(base_col, rim_col, 0.58 * rim_t);
+                    if d_body > -1e8 {
+                        let crease_t =
+                            smoothstep_f64(-0.9, -0.15, sdf_solid) as f32 * depth_cov as f32;
+                        if crease_t > 0.001 {
+                            let dark_rim =
+                                [rim_col[0] * 0.68, rim_col[1] * 0.68, rim_col[2] * 0.68];
+                            col = mix_rgb(col, dark_rim, 0.55 * crease_t);
+                        }
+                    }
+
+                    let src_a = (alpha_cov as f32 * mask_f * (solid.color[3] as f32 * inv_255))
+                        .clamp(0.0, 1.0);
+                    if src_a <= 0.003 {
+                        continue;
+                    }
+                    let dst = (row_m + ix) * 4;
+                    let dst_a = pix_data[dst + 3] as f32 * inv_255;
+                    let inv = 1.0 - src_a;
+                    let out_a = src_a + dst_a * inv;
+                    let r = (col[0] * src_a + pix_data[dst] as f32 * inv)
+                        .min(out_a * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let g = (col[1] * src_a + pix_data[dst + 1] as f32 * inv)
+                        .min(out_a * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let b = (col[2] * src_a + pix_data[dst + 2] as f32 * inv)
+                        .min(out_a * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    pix_data[dst] = r;
+                    pix_data[dst + 1] = g;
+                    pix_data[dst + 2] = b;
+                    pix_data[dst + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -3873,7 +5012,7 @@ impl Rig3dRenderer {
             .pre_scale(opts.scale * dpi, opts.scale * dpi);
 
         // Coarse ellipsoid assembly for shadow
-        self.assemble_ellipsoids(&skel, pose, false);
+        self.assemble_ellipsoids(&skel, pose, style.extras.as_deref(), false);
         if opts.shadow {
             self.draw_shadow(pixmap, pose, xf, hi_detail);
         }
@@ -3885,7 +5024,7 @@ impl Rig3dRenderer {
 
         // Upgrade ellipsoid assembly for high-DPI LOD
         if hi_detail {
-            self.assemble_ellipsoids(&skel, pose, true);
+            self.assemble_ellipsoids(&skel, pose, style.extras.as_deref(), true);
         }
         self.compute_support(dir_step);
         self.build_sdf(eff_scale, dir_step, &skel, pose);
@@ -3964,14 +5103,17 @@ impl Rig3dRenderer {
 
         // Clipped 3D surface coat patterns (Orange tabby stripes / Tuxedo / Calico / Shibas)
         if let Some(path) = &fur_path {
+            let extras = style.extras.as_deref();
+            let has_markings = extras.is_some_and(CompiledRigExtras::has_markings);
+            let has_solids = extras.is_some_and(|extras| !extras.solid_parts.is_empty());
             let needs_surface_pattern = match style.pattern {
-                CoatPattern::Solid => false,
-                CoatPattern::Tabby => palette.stripe.is_some(),
-                _ => palette.secondary.is_some(),
+                CoatPattern::Solid => has_markings,
+                CoatPattern::Tabby => palette.stripe.is_some() || has_markings,
+                _ => palette.secondary.is_some() || has_markings,
             };
             let needs_accents =
                 style.maro_dots || style.cheek_blush.is_some() || palette.inner_ear.is_some();
-            let needs_pattern = needs_surface_pattern || needs_accents;
+            let needs_pattern = needs_surface_pattern || needs_accents || has_solids;
             if needs_pattern {
                 let pw = pixmap.width();
                 let ph = pixmap.height();
@@ -3994,12 +5136,20 @@ impl Rig3dRenderer {
                                     pixmap, &skel, pose, stripe_col, hi_detail, xf, mask,
                                 );
                             }
+                            if has_markings {
+                                self.draw_3d_coat_composited(
+                                    pixmap, &skel, pose, &style, opts, mask,
+                                );
+                            }
                         } else {
                             self.draw_3d_coat_composited(pixmap, &skel, pose, &style, opts, mask);
                         }
                     }
                     if needs_accents {
                         self.draw_surface_accents(pixmap, &skel, &style, xf, mask);
+                    }
+                    if has_solids {
+                        self.draw_solid_parts(pixmap, &style, opts, mask);
                     }
                 }
                 self.clip_mask = mask_opt;
@@ -4012,6 +5162,7 @@ impl Rig3dRenderer {
             &skel,
             pose,
             &palette,
+            style.face(),
             eff_scale,
             hi_detail,
             xf,
@@ -4160,14 +5311,14 @@ mod tests {
             assert!(budget.hi_detail_spans <= MAX_SPANS);
 
             let skel = solve_skeleton_for_profile(&pose, style.profile);
-            renderer.assemble_ellipsoids(&skel, &pose, false);
+            renderer.assemble_ellipsoids(&skel, &pose, None, false);
             assert_eq!(renderer.count, budget.normal_ellipsoids, "{coat:?}");
             assert_eq!(renderer.spans.len(), budget.normal_spans, "{coat:?}");
-            renderer.assemble_ellipsoids(&skel, &pose, true);
+            renderer.assemble_ellipsoids(&skel, &pose, None, true);
             assert_eq!(renderer.count, budget.hi_detail_ellipsoids, "{coat:?}");
             assert_eq!(renderer.spans.len(), budget.hi_detail_spans, "{coat:?}");
 
-            let compiled = CompiledRig::compile(style);
+            let compiled = CompiledRig::compile(style.clone());
             assert_eq!(compiled.style, style);
             assert_eq!(compiled.budget, budget);
             assert_eq!(compiled.cache_hash, style.cache_hash());
@@ -4272,15 +5423,137 @@ mod tests {
         let mut renderer = Rig3dRenderer::new();
         for pose in [idle, walk] {
             let skel = solve_skeleton_for_profile(&pose, style.profile);
-            renderer.assemble_ellipsoids(&skel, &pose, false);
+            renderer.assemble_ellipsoids(&skel, &pose, None, false);
             assert_eq!(renderer.count, budget.normal_ellipsoids);
             assert_eq!(renderer.spans.len(), budget.normal_spans);
-            renderer.assemble_ellipsoids(&skel, &pose, true);
+            renderer.assemble_ellipsoids(&skel, &pose, None, true);
             assert_eq!(renderer.count, budget.hi_detail_ellipsoids);
             assert_eq!(renderer.spans.len(), budget.hi_detail_spans);
         }
         let compiled = CompiledRig::compile(style);
         assert_eq!(compiled.budget, budget);
+    }
+
+    #[test]
+    fn hide_front_limbs_budget_assembly_and_cache_hash_match_dual_lod() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let visible = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            ..RigSpec::default()
+        });
+        let hidden = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            hide_front_limbs: Some(true),
+            ..RigSpec::default()
+        });
+        let visible_budget = estimate_rig_budget(&visible);
+        let hidden_budget = estimate_rig_budget(&hidden);
+        assert_eq!(
+            visible_budget.normal_ellipsoids - hidden_budget.normal_ellipsoids,
+            2 * (4 + 2)
+        );
+        assert_eq!(
+            visible_budget.hi_detail_ellipsoids - hidden_budget.hi_detail_ellipsoids,
+            2 * (8 + 2)
+        );
+        assert_eq!(visible_budget.normal_spans - hidden_budget.normal_spans, 2);
+        assert_eq!(
+            visible_budget.hi_detail_spans - hidden_budget.hi_detail_spans,
+            2
+        );
+        assert_ne!(hidden.cache_hash(), visible.cache_hash());
+        assert_eq!(CompiledRig::compile(hidden.clone()).budget, hidden_budget);
+
+        let mut renderer = Rig3dRenderer::new();
+        for (clip, phase) in [
+            (ClipId::Idle, 0.0),
+            (ClipId::Walk, 0.25),
+            (ClipId::Sleep, 0.25),
+        ] {
+            let pose = eval_clip_for_archetype(
+                RigArchetype::Critter,
+                WalkStance::Scurry,
+                clip,
+                phase,
+                0.0,
+            );
+            let visible_skel = solve_skeleton_for_profile(&pose, visible.profile);
+            let hidden_skel = solve_skeleton_for_profile(&pose, hidden.profile);
+            assert_eq!(hidden_skel.legs[0].paw, visible_skel.legs[0].paw);
+            assert_eq!(hidden_skel.legs[1].foot, visible_skel.legs[1].foot);
+
+            renderer.assemble_ellipsoids(&hidden_skel, &pose, hidden.extras.as_deref(), false);
+            assert_eq!(renderer.count, hidden_budget.normal_ellipsoids);
+            assert_eq!(renderer.spans.len(), hidden_budget.normal_spans);
+            assert!(renderer.spans.iter().all(|sp| sp.part != 1 && sp.part != 2));
+
+            renderer.assemble_ellipsoids(&hidden_skel, &pose, hidden.extras.as_deref(), true);
+            assert_eq!(renderer.count, hidden_budget.hi_detail_ellipsoids);
+            assert_eq!(renderer.spans.len(), hidden_budget.hi_detail_spans);
+        }
+    }
+
+    #[test]
+    fn hidden_front_limb_custom_parts_still_follow_leg_animation() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let style = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            hide_front_limbs: Some(true),
+            parts: vec![RigPartSpec {
+                bone: RigBone::LegFl,
+                mode: PartBlendMode::Solid,
+                shape: PartShape::Ellipsoid,
+                pos: [0.0, 0.0, 4.0],
+                radii: [2.0, 2.0, 2.0],
+                end: None,
+                end_scale: None,
+                segments: None,
+                melt: None,
+                color: Some("#D24740".to_string()),
+                rim: Some("#751C1C".to_string()),
+                mirror_x: false,
+            }],
+            ..RigSpec::default()
+        });
+        let budget = estimate_rig_budget(&style);
+        assert_eq!(validate_rig_budget(budget), Ok(()));
+
+        let idle = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let walk = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Walk,
+            0.25,
+            0.0,
+        );
+        let mut renderer = Rig3dRenderer::new();
+        let idle_skel = solve_skeleton_for_profile(&idle, style.profile);
+        renderer.assemble_ellipsoids(&idle_skel, &idle, style.extras.as_deref(), false);
+        assert_eq!(renderer.count, budget.normal_ellipsoids);
+        assert_eq!(renderer.spans.len(), budget.normal_spans);
+        let last = renderer.count - 1;
+        let idle_pos = (renderer.px[last], renderer.py[last]);
+
+        let walk_skel = solve_skeleton_for_profile(&walk, style.profile);
+        renderer.assemble_ellipsoids(&walk_skel, &walk, style.extras.as_deref(), false);
+        let walk_pos = (renderer.px[last], renderer.py[last]);
+        assert!(
+            (walk_pos.0 - idle_pos.0).hypot(walk_pos.1 - idle_pos.1) > 0.05,
+            "custom leg_fl part did not follow the solved front-leg animation"
+        );
     }
 
     #[test]
@@ -4302,7 +5575,7 @@ mod tests {
         );
         let skel = solve_skeleton_for_profile(&idle, style.profile);
         let mut renderer = Rig3dRenderer::new();
-        renderer.assemble_ellipsoids(&skel, &idle, true);
+        renderer.assemble_ellipsoids(&skel, &idle, None, true);
         let body_span = renderer.spans[0];
         let body_ranges = [(body_span.a, body_span.b)];
         for (idx, leg) in skel.legs.iter().take(2).enumerate() {
@@ -4328,22 +5601,638 @@ mod tests {
             preset: RigPreset::Cat,
             ..RigSpec::default()
         });
-        let mut archetype = base;
+        let mut archetype = base.clone();
         archetype.profile.archetype = RigArchetype::Critter;
-        let mut walk_stance = base;
+        let mut walk_stance = base.clone();
         walk_stance.profile.walk_stance = WalkStance::Biped;
-        let mut cheek_puff = base;
+        let mut cheek_puff = base.clone();
         cheek_puff.profile.cheek_puff = 0.75;
-        let mut torso_pear = base;
+        let mut torso_pear = base.clone();
         torso_pear.profile.torso_pear = 0.5;
-        let mut leg_scale = base;
+        let mut leg_scale = base.clone();
         leg_scale.profile.leg_scale = 0.8;
+        let mut hide_front_limbs = base.clone();
+        hide_front_limbs.profile.hide_front_limbs = true;
 
         let mut hashes = HashSet::from([base.cache_hash()]);
-        for style in [archetype, walk_stance, cheek_puff, torso_pear, leg_scale] {
+        for style in [
+            archetype,
+            walk_stance,
+            cheek_puff,
+            torso_pear,
+            leg_scale,
+            hide_front_limbs,
+        ] {
             assert_ne!(style.cache_hash(), base.cache_hash());
             assert!(hashes.insert(style.cache_hash()));
         }
+    }
+
+    fn phase2_penguin_spec() -> RigSpec {
+        RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            walk_stance: Some(WalkStance::Biped),
+            pattern: Some(CoatPattern::Solid),
+            ear_shape: Some(EarShape::None),
+            tail_shape: Some(TailShape::None),
+            skull_radii: Some([25.5, 21.0, 21.0]),
+            head_scale: Some(0.92),
+            body_chub: Some(1.12),
+            cheek_puff: Some(0.5),
+            torso_pear: Some(0.6),
+            leg_scale: Some(0.45),
+            hide_front_limbs: Some(true),
+            face: Some(RigFaceSpec {
+                eye_az: Some(0.49),
+                eye_el: Some(0.14),
+                nose_style: Some(NoseStyle::Beak),
+                nose_scale: Some(1.30),
+                mouth_el: Some(-0.34),
+                whiskers: Some(false),
+            }),
+            parts: vec![RigPartSpec {
+                bone: RigBone::Chest,
+                mode: PartBlendMode::Solid,
+                shape: PartShape::CapsuleChain,
+                pos: [18.0, 6.0, 12.0],
+                radii: [3.2, 5.4, 4.0],
+                end: Some([20.5, -6.5, 9.5]),
+                end_scale: Some(0.36),
+                segments: Some(5),
+                melt: None,
+                color: Some("#0E1A29".to_string()),
+                rim: Some("#07111C".to_string()),
+                mirror_x: true,
+            }],
+            markings: vec![
+                RigMarkingSpec {
+                    target: MarkingTarget::Body,
+                    shape: MarkingShape::Ellipsoid,
+                    color: "#F7F1E4".to_string(),
+                    pos: [0.0, -0.62, 0.55],
+                    radii: [0.95, 1.05, 0.86],
+                    axis: None,
+                    min: None,
+                    max: None,
+                    softness: Some(0.10),
+                    mirror_x: false,
+                },
+                RigMarkingSpec {
+                    target: MarkingTarget::Body,
+                    shape: MarkingShape::Band,
+                    color: "#F3BA4C".to_string(),
+                    pos: [0.0, 0.0, 0.0],
+                    radii: [0.0, 0.0, 0.0],
+                    axis: Some(MarkingAxis::Z),
+                    min: Some(0.90),
+                    max: Some(1.06),
+                    softness: Some(0.09),
+                    mirror_x: false,
+                },
+                RigMarkingSpec {
+                    target: MarkingTarget::Head,
+                    shape: MarkingShape::Ellipsoid,
+                    color: "#F6BC4E".to_string(),
+                    pos: [0.68, -0.35, 0.48],
+                    radii: [0.30, 0.38, 0.48],
+                    axis: None,
+                    min: None,
+                    max: None,
+                    softness: Some(0.12),
+                    mirror_x: true,
+                },
+            ],
+            ..RigSpec::default()
+        }
+    }
+
+    fn phase2_panda_spec() -> RigSpec {
+        RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            walk_stance: Some(WalkStance::Scurry),
+            pattern: Some(CoatPattern::Solid),
+            ear_shape: Some(EarShape::None),
+            skull_radii: Some([27.0, 22.0, 22.5]),
+            head_scale: Some(0.94),
+            body_chub: Some(1.22),
+            cheek_puff: Some(1.0),
+            torso_pear: Some(0.7),
+            leg_scale: Some(0.55),
+            face: Some(RigFaceSpec {
+                eye_az: Some(0.50),
+                eye_el: Some(0.12),
+                nose_style: Some(NoseStyle::Button),
+                nose_scale: Some(1.1),
+                mouth_el: Some(-0.30),
+                whiskers: Some(false),
+            }),
+            parts: vec![
+                RigPartSpec {
+                    bone: RigBone::Head,
+                    mode: PartBlendMode::Fused,
+                    shape: PartShape::Ellipsoid,
+                    pos: [17.5, 17.0, -1.0],
+                    radii: [7.2, 7.6, 5.4],
+                    end: None,
+                    end_scale: None,
+                    segments: None,
+                    melt: Some(2.5),
+                    color: None,
+                    rim: None,
+                    mirror_x: true,
+                },
+                RigPartSpec {
+                    bone: RigBone::Chest,
+                    mode: PartBlendMode::Solid,
+                    shape: PartShape::Ellipsoid,
+                    pos: [0.0, 1.0, 0.0],
+                    radii: [18.5, 4.8, 21.0],
+                    end: None,
+                    end_scale: None,
+                    segments: None,
+                    melt: None,
+                    color: Some("#C83B35".to_string()),
+                    rim: Some("#751C1C".to_string()),
+                    mirror_x: false,
+                },
+                RigPartSpec {
+                    bone: RigBone::Chest,
+                    mode: PartBlendMode::Solid,
+                    shape: PartShape::CapsuleChain,
+                    pos: [11.0, -2.0, 16.0],
+                    radii: [3.4, 3.3, 2.9],
+                    end: Some([13.0, -14.5, 16.5]),
+                    end_scale: Some(0.85),
+                    segments: Some(4),
+                    melt: None,
+                    color: Some("#D24740".to_string()),
+                    rim: Some("#751C1C".to_string()),
+                    mirror_x: false,
+                },
+            ],
+            markings: vec![
+                RigMarkingSpec {
+                    target: MarkingTarget::Head,
+                    shape: MarkingShape::Ellipsoid,
+                    color: "#24211F".to_string(),
+                    pos: [0.66, 0.80, 0.0],
+                    radii: [0.34, 0.40, 0.30],
+                    axis: None,
+                    min: None,
+                    max: None,
+                    softness: Some(0.12),
+                    mirror_x: true,
+                },
+                RigMarkingSpec {
+                    target: MarkingTarget::Head,
+                    shape: MarkingShape::Ellipsoid,
+                    color: "#24211F".to_string(),
+                    pos: [0.49, 0.12, 0.82],
+                    radii: [0.34, 0.32, 0.34],
+                    axis: Some(MarkingAxis::Y),
+                    min: Some(0.10),
+                    max: Some(0.90),
+                    softness: Some(0.09),
+                    mirror_x: true,
+                },
+                RigMarkingSpec {
+                    target: MarkingTarget::Body,
+                    shape: MarkingShape::Band,
+                    color: "#24211F".to_string(),
+                    pos: [0.0, 0.0, 0.0],
+                    radii: [0.0, 0.0, 0.0],
+                    axis: Some(MarkingAxis::Z),
+                    min: Some(0.32),
+                    max: Some(0.64),
+                    softness: Some(0.08),
+                    mirror_x: false,
+                },
+                RigMarkingSpec {
+                    target: MarkingTarget::Legs,
+                    shape: MarkingShape::Band,
+                    color: "#24211F".to_string(),
+                    pos: [0.0, 0.0, 0.0],
+                    radii: [0.0, 0.0, 0.0],
+                    axis: Some(MarkingAxis::Y),
+                    min: Some(0.66),
+                    max: Some(1.20),
+                    softness: Some(0.09),
+                    mirror_x: false,
+                },
+            ],
+            ..RigSpec::default()
+        }
+    }
+
+    #[test]
+    fn phase2_showcase_dual_lod_budgets_match_assembled_counts() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+
+        let cases = [
+            (
+                "penguin",
+                phase2_penguin_spec(),
+                RigBudget {
+                    normal_ellipsoids: 34,
+                    hi_detail_ellipsoids: 52,
+                    normal_spans: 7,
+                    hi_detail_spans: 7,
+                },
+                0,
+                2,
+            ),
+            (
+                "panda",
+                phase2_panda_spec(),
+                RigBudget {
+                    normal_ellipsoids: 56,
+                    hi_detail_ellipsoids: 94,
+                    normal_spans: 12,
+                    hi_detail_spans: 12,
+                },
+                2,
+                2,
+            ),
+        ];
+        let mut renderer = Rig3dRenderer::new();
+        for (name, spec, expected, fused_count, solid_count) in cases {
+            let style = ProceduralStyle::from_rig_spec(&spec);
+            let extras = style.extras.as_deref().expect("phase 2 extras");
+            assert_eq!(extras.fused_parts.len(), fused_count, "{name}");
+            assert_eq!(extras.solid_parts.len(), solid_count, "{name}");
+            assert_eq!(style.profile.ear_shape, EarShape::None, "{name}");
+
+            let budget = estimate_rig_budget(&style);
+            assert_eq!(budget, expected, "{name}");
+            assert_eq!(validate_rig_budget(budget), Ok(()), "{name}");
+            assert_eq!(CompiledRig::compile(style.clone()).budget, budget, "{name}");
+
+            for (clip, phase) in [(ClipId::Idle, 0.0), (ClipId::Walk, 0.25)] {
+                let pose = eval_clip_for_archetype(
+                    style.profile.archetype,
+                    style.profile.walk_stance,
+                    clip,
+                    phase,
+                    0.0,
+                );
+                let skel = solve_skeleton_for_profile(&pose, style.profile);
+                renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), false);
+                assert_eq!(renderer.count, budget.normal_ellipsoids, "{name} {clip:?}");
+                assert_eq!(renderer.spans.len(), budget.normal_spans, "{name} {clip:?}");
+                renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), true);
+                assert_eq!(
+                    renderer.count, budget.hi_detail_ellipsoids,
+                    "{name} {clip:?}"
+                );
+                assert_eq!(
+                    renderer.spans.len(),
+                    budget.hi_detail_spans,
+                    "{name} {clip:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cache_hash_tracks_every_phase2_face_part_and_marking_field() {
+        let base_spec = phase2_panda_spec();
+        let base = ProceduralStyle::from_rig_spec(&base_spec);
+        let base_hash = base.cache_hash();
+        assert_eq!(base_hash, base.cache_hash());
+        assert!(base.extras.is_some());
+
+        type Mutation = (&'static str, Box<dyn Fn(&mut RigSpec)>);
+        let mutations: Vec<Mutation> = vec![
+            (
+                "rig.hide_front_limbs",
+                Box::new(|spec| spec.hide_front_limbs = Some(true)),
+            ),
+            (
+                "ear_shape",
+                Box::new(|spec| spec.ear_shape = Some(EarShape::Round)),
+            ),
+            ("face", Box::new(|spec| spec.face = None)),
+            (
+                "face.eye_az",
+                Box::new(|spec| spec.face.as_mut().unwrap().eye_az = None),
+            ),
+            (
+                "face.eye_el",
+                Box::new(|spec| spec.face.as_mut().unwrap().eye_el = Some(0.18)),
+            ),
+            (
+                "face.nose_style",
+                Box::new(|spec| spec.face.as_mut().unwrap().nose_style = Some(NoseStyle::Beak)),
+            ),
+            (
+                "face.nose_scale",
+                Box::new(|spec| spec.face.as_mut().unwrap().nose_scale = None),
+            ),
+            (
+                "face.mouth_el",
+                Box::new(|spec| spec.face.as_mut().unwrap().mouth_el = Some(-0.18)),
+            ),
+            (
+                "face.whiskers",
+                Box::new(|spec| spec.face.as_mut().unwrap().whiskers = Some(true)),
+            ),
+            (
+                "part.bone",
+                Box::new(|spec| spec.parts[0].bone = RigBone::Chest),
+            ),
+            (
+                "part.mode",
+                Box::new(|spec| spec.parts[0].mode = PartBlendMode::Solid),
+            ),
+            (
+                "part.shape",
+                Box::new(|spec| spec.parts[0].shape = PartShape::CapsuleChain),
+            ),
+            ("part.pos", Box::new(|spec| spec.parts[0].pos[0] += 1.0)),
+            ("part.radii", Box::new(|spec| spec.parts[0].radii[1] += 0.5)),
+            (
+                "part.end",
+                Box::new(|spec| spec.parts[0].end = Some([1.0, 2.0, 3.0])),
+            ),
+            (
+                "part.end_scale",
+                Box::new(|spec| spec.parts[1].end_scale = Some(0.9)),
+            ),
+            (
+                "part.segments",
+                Box::new(|spec| spec.parts[1].segments = Some(4)),
+            ),
+            ("part.melt", Box::new(|spec| spec.parts[0].melt = None)),
+            (
+                "part.color",
+                Box::new(|spec| spec.parts[1].color = Some("#D94A3A".to_string())),
+            ),
+            ("part.rim", Box::new(|spec| spec.parts[1].rim = None)),
+            (
+                "part.mirror_x",
+                Box::new(|spec| spec.parts[0].mirror_x = false),
+            ),
+            (
+                "marking.target",
+                Box::new(|spec| spec.markings[1].target = MarkingTarget::Tail),
+            ),
+            (
+                "marking.shape",
+                Box::new(|spec| spec.markings[0].shape = MarkingShape::Band),
+            ),
+            (
+                "marking.color",
+                Box::new(|spec| spec.markings[0].color = "#332F2D".to_string()),
+            ),
+            (
+                "marking.pos",
+                Box::new(|spec| spec.markings[0].pos[1] += 0.1),
+            ),
+            (
+                "marking.radii",
+                Box::new(|spec| spec.markings[0].radii[2] += 0.1),
+            ),
+            (
+                "marking.axis",
+                Box::new(|spec| spec.markings[3].axis = None),
+            ),
+            ("marking.min", Box::new(|spec| spec.markings[3].min = None)),
+            (
+                "marking.max",
+                Box::new(|spec| spec.markings[3].max = Some(0.95)),
+            ),
+            (
+                "marking.softness",
+                Box::new(|spec| spec.markings[3].softness = Some(0.16)),
+            ),
+            (
+                "marking.mirror_x",
+                Box::new(|spec| spec.markings[0].mirror_x = false),
+            ),
+        ];
+
+        let mut hashes = HashSet::from([base_hash]);
+        for (field, mutate) in mutations {
+            let mut spec = base_spec.clone();
+            mutate(&mut spec);
+            let hash = ProceduralStyle::from_rig_spec(&spec).cache_hash();
+            assert_ne!(hash, base_hash, "{field} did not change cache_hash");
+            assert!(
+                hashes.insert(hash),
+                "{field} collided with another cache_hash"
+            );
+        }
+    }
+
+    #[test]
+    fn solid_capsule_chain_builds_smooth_hull_and_continuous_depth() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let style = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            parts: vec![RigPartSpec {
+                bone: RigBone::Chest,
+                mode: PartBlendMode::Solid,
+                shape: PartShape::CapsuleChain,
+                pos: [0.0, 12.0, 10.0],
+                radii: [3.0, 3.0, 3.0],
+                end: Some([0.0, -12.0, 10.0]),
+                end_scale: Some(0.8),
+                segments: Some(4),
+                melt: None,
+                color: Some("#D24740".to_string()),
+                rim: Some("#751C1C".to_string()),
+                mirror_x: false,
+            }],
+            ..RigSpec::default()
+        });
+        let pose = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let skel = solve_skeleton_for_profile(&pose, style.profile);
+        let mut renderer = Rig3dRenderer::new();
+        renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), true);
+        renderer.compute_support(1);
+        renderer.build_sdf(2.0, 1, &skel, &pose);
+
+        let sp = renderer
+            .spans
+            .iter()
+            .find(|sp| sp.part == PART_SOLID_BASE)
+            .copied()
+            .expect("solid chain span");
+        assert_eq!(sp.b - sp.a + 1, 4);
+        let params = SdfGridParams {
+            gx0: renderer.gx0,
+            gy0: renderer.gy0,
+            inv_gstep: 1.0 / renderer.gstep,
+            gw: renderer.gw,
+            max_gx: (renderer.gw - 2) as f64,
+            max_gy: (renderer.gh - 2) as f64,
+        };
+        let dx = renderer.px[sp.b] - renderer.px[sp.a];
+        let dy = renderer.py[sp.b] - renderer.py[sp.a];
+        let len = dx.hypot(dy);
+        let perp = (-dy / len, dx / len);
+        let r0 = renderer.cyy[sp.a].sqrt();
+        let r1 = renderer.cyy[sp.b].sqrt();
+        let mut min_side = f64::INFINITY;
+        let mut max_side = f64::NEG_INFINITY;
+        for step in 0..=12 {
+            let t = step as f64 / 12.0;
+            let cx = mix_f64(renderer.px[sp.a], renderer.px[sp.b], t);
+            let cy = mix_f64(renderer.py[sp.a], renderer.py[sp.b], t);
+            let r = mix_f64(r0, r1, t);
+            let ux = cx + perp.0 * (r + 0.5);
+            let uy = cy + perp.1 * (r + 0.5);
+            let sdf = Rig3dRenderer::sample_sdf_bilinear(
+                &renderer.part_sdf[PART_SOLID_BASE as usize],
+                ux,
+                uy,
+                params,
+            );
+            let solid = Rig3dRenderer::sample_sdf_bilinear(&renderer.solid_sdf, ux, uy, params);
+            min_side = min_side.min(sdf);
+            max_side = max_side.max(sdf);
+            assert!(
+                (sdf - solid).abs() < 0.05,
+                "solid_sdf should match the smooth chain SDF"
+            );
+        }
+        assert!(
+            min_side > -0.25 && max_side < 1.25,
+            "capsule silhouette should not scallop between segment centers: {min_side}..{max_side}"
+        );
+
+        let mut max_depth_error: f64 = 0.0;
+        for t in [0.1, 0.3, 0.5, 0.7, 0.9] {
+            let cx = mix_f64(renderer.px[sp.a], renderer.px[sp.b], t);
+            let cy = mix_f64(renderer.py[sp.a], renderer.py[sp.b], t);
+            let fast = renderer
+                .solid_capsule_depth_at(
+                    sp.a,
+                    sp.b,
+                    style.extras.as_deref().unwrap().solid_parts[0]
+                        .part
+                        .end_scale,
+                    cx + 0.75,
+                    cy + 0.75,
+                )
+                .expect("capsule depth");
+            let mut brute = f64::NEG_INFINITY;
+            for i in sp.a..sp.b {
+                for step in 0..=200 {
+                    let f = step as f64 / 200.0;
+                    let u0 = (i - sp.a) as f64 / (sp.b - sp.a) as f64;
+                    let u1 = (i + 1 - sp.a) as f64 / (sp.b - sp.a) as f64;
+                    let s0 = 1.0 + (0.8 - 1.0) * u0;
+                    let s1 = 1.0 + (0.8 - 1.0) * u1;
+                    let px = mix_f64(renderer.px[i], renderer.px[i + 1], f);
+                    let py = mix_f64(renderer.py[i], renderer.py[i + 1], f);
+                    let scale_ratio = mix_f64(s0, s1, f) / s0;
+                    let scale_sq = scale_ratio * scale_ratio;
+                    let ex = cx + 0.75 - px;
+                    let ey = cy + 0.75 - py;
+                    let q = (ex * ex * renderer.inv_xx[i]
+                        + 2.0 * ex * ey * renderer.inv_xy[i]
+                        + ey * ey * renderer.inv_yy[i])
+                        / scale_sq;
+                    if q >= 1.0 {
+                        continue;
+                    }
+                    let d = mix_f64(renderer.pdepth[i], renderer.pdepth[i + 1], f)
+                        + renderer.grad_x[i] * ex
+                        + renderer.grad_y[i] * ey
+                        + ((1.0 - q) * renderer.depth_var[i] * scale_sq).sqrt();
+                    brute = brute.max(d);
+                }
+            }
+            if brute.is_finite() {
+                max_depth_error = max_depth_error.max((fast - brute).abs());
+            }
+        }
+        assert!(
+            max_depth_error < 0.2,
+            "substep chain depth drifted from continuous capsule depth by {max_depth_error}"
+        );
+    }
+
+    #[test]
+    fn switching_to_hide_front_limbs_leaves_no_stale_pixels_or_sdf() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let pose = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let options = Rig3dOptions {
+            x: 220.0,
+            y: 320.0,
+            scale: 2.0,
+            dpi_scale: 1.0,
+            outline: true,
+            rim: true,
+            shadow: false,
+            fx: false,
+            ..Rig3dOptions::default()
+        };
+        let visible_spec = RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            ..RigSpec::default()
+        };
+        let visible_style = ProceduralStyle::from_rig_spec(&visible_spec);
+        let hidden_style = ProceduralStyle::from_rig_spec(&RigSpec {
+            hide_front_limbs: Some(true),
+            ..visible_spec
+        });
+
+        let mut renderer = Rig3dRenderer::new();
+        let mut visible_pixmap = Pixmap::new(440, 420).expect("visible pixmap");
+        renderer.draw_with_style(&mut visible_pixmap, &pose, &options, Some(visible_style));
+        let mut switched_pixmap = Pixmap::new(440, 420).expect("switched pixmap");
+        renderer.draw_with_style(
+            &mut switched_pixmap,
+            &pose,
+            &options,
+            Some(hidden_style.clone()),
+        );
+
+        let n_cells = renderer.gw * renderer.gh;
+        for leg in [1usize, 2] {
+            assert!(
+                renderer.part_sdf[leg][..n_cells]
+                    .iter()
+                    .all(|&value| value == SDF_INF),
+                "stale front-leg SDF remained in part {leg}"
+            );
+        }
+
+        let mut fresh_renderer = Rig3dRenderer::new();
+        let mut fresh_pixmap = Pixmap::new(440, 420).expect("fresh pixmap");
+        fresh_renderer.draw_with_style(&mut fresh_pixmap, &pose, &options, Some(hidden_style));
+        assert_ne!(
+            visible_pixmap.data(),
+            fresh_pixmap.data(),
+            "hiding front limbs should change rendered pixels"
+        );
+        assert_eq!(
+            switched_pixmap.data(),
+            fresh_pixmap.data(),
+            "stale front-limb pixels leaked after switching profiles"
+        );
     }
 
     #[test]
@@ -4368,7 +6257,7 @@ mod tests {
             ..Rig3dOptions::default()
         };
         let cat_style = ProceduralStyle::from_coat(ProceduralCoat::Black);
-        let mut no_tail_style = cat_style;
+        let mut no_tail_style = cat_style.clone();
         no_tail_style.profile.tail_shape = TailShape::None;
 
         let mut renderer = Rig3dRenderer::new();
@@ -4376,7 +6265,12 @@ mod tests {
         renderer.draw_with_style(&mut cat_pixmap, &pose, &options, Some(cat_style));
 
         let mut switched_pixmap = Pixmap::new(440, 400).expect("switched pixmap");
-        renderer.draw_with_style(&mut switched_pixmap, &pose, &options, Some(no_tail_style));
+        renderer.draw_with_style(
+            &mut switched_pixmap,
+            &pose,
+            &options,
+            Some(no_tail_style.clone()),
+        );
         let n_cells = renderer.gw * renderer.gh;
         assert!(renderer.part_sdf[PART_TAIL as usize][..n_cells]
             .iter()
@@ -4450,7 +6344,7 @@ mod tests {
             total_pixels: 0,
             source_path: None,
         };
-        assert_eq!(ProceduralStyle::from_pack(&pack), Some(overridden));
+        assert_eq!(ProceduralStyle::from_pack(&pack), Some(overridden.clone()));
         let summary = PackSummary {
             meta: manifest.meta,
             builtin: false,

@@ -1072,7 +1072,7 @@ mod tests {
         let mut compositor = Compositor::new();
         let with_fx = custom_procedural_req((300, 300), Vec2::new(150.0, 205.0), 1.35, true);
         let frame = compositor
-            .render_procedural_with_style(&pose, &with_fx, Some(style))
+            .render_procedural_with_style(&pose, &with_fx, Some(style.clone()))
             .expect("custom hamster render");
         assert_valid_premul(&frame, 2_000);
         let with_fx_pixels = frame.data().to_vec();
@@ -1080,7 +1080,7 @@ mod tests {
 
         let no_fx = custom_procedural_req((300, 300), Vec2::new(150.0, 205.0), 1.35, false);
         let baseline = compositor
-            .render_procedural_with_style(&pose, &no_fx, Some(style))
+            .render_procedural_with_style(&pose, &no_fx, Some(style.clone()))
             .expect("custom hamster baseline render");
         let baseline_pixels = baseline.data().to_vec();
         let mut bubble_pixels = 0usize;

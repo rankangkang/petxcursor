@@ -175,7 +175,7 @@ impl PetPreviewState {
         self.last_render_key = None;
     }
 
-    fn sync_procedural_archetype(&mut self, style: ProceduralStyle) {
+    fn sync_procedural_archetype(&mut self, style: &ProceduralStyle) {
         self.controller
             .set_archetype(style.profile.archetype, style.profile.walk_stance);
     }
@@ -529,7 +529,7 @@ impl PetPreviewState {
         let mut events = StageEvents::default();
         let procedural_style = ProceduralStyle::from_pack(pack);
         let is_procedural = procedural_style.is_some();
-        if let Some(style) = procedural_style {
+        if let Some(style) = procedural_style.as_ref() {
             self.sync_procedural_archetype(style);
         }
         if self.mode != StageMode::Live || !is_procedural {
@@ -560,7 +560,7 @@ impl PetPreviewState {
                         if mode == StageMode::Live {
                             self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
                             self.controller.set_bounds(440.0, 340.0);
-                            if let Some(style) = procedural_style {
+                            if let Some(style) = procedural_style.as_ref() {
                                 self.sync_procedural_archetype(style);
                             }
                         }
@@ -782,7 +782,7 @@ impl PetPreviewState {
 
         // Render the 3D procedural cat (or custom sprite-sheet pack) into our reusable HiDPI Pixmap.
         let mut next_render_key: Option<StageRenderKey> = None;
-        let rendered = if let Some(style) = procedural_style {
+        let rendered = if let Some(style) = procedural_style.as_ref() {
             let fallback_coat =
                 ProceduralCoat::from_pack_id(pack.id()).unwrap_or(ProceduralCoat::Black);
             if live_active {
@@ -950,7 +950,7 @@ impl PetPreviewState {
                     Some(self.compositor.render_procedural_with_style(
                         &out.pose,
                         &proc_req,
-                        Some(style),
+                        Some(style.clone()),
                     ))
                 }
             } else {
@@ -1010,7 +1010,7 @@ impl PetPreviewState {
                     Some(self.compositor.render_procedural_with_style(
                         &pose,
                         &proc_req,
-                        Some(style),
+                        Some(style.clone()),
                     ))
                 }
             }
@@ -1849,7 +1849,7 @@ mod tests {
         });
         let style = ProceduralStyle::from_pack(&pack).expect("procedural style");
         let mut state = PetPreviewState::new();
-        state.sync_procedural_archetype(style);
+        state.sync_procedural_archetype(&style);
         assert_eq!(state.controller.archetype(), RigArchetype::Critter);
         assert_eq!(state.controller.walk_stance(), WalkStance::Biped);
     }

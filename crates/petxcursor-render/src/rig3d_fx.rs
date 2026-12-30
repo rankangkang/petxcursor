@@ -8,16 +8,15 @@ use std::f64::consts::PI;
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
 use petxcursor_core::RigArchetype;
-use petxcursor_pack::RigVoice;
+use petxcursor_pack::{NoseStyle, RigVoice};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::rig3d::{
-    rgba, rgba_alpha, CoatPalette, AMBER_RGBA, INK_RGBA, PART_MUZZLE, PART_SKULL, STICKER_RGBA,
+    rgba, rgba_alpha, CoatPalette, ResolvedFaceConfig, AMBER_RGBA, INK_RGBA, PART_MUZZLE,
+    PART_SKULL, STICKER_RGBA,
 };
 use crate::skeleton3d::{project_22, SkeletonDebug, SolvedSkeleton, Vec3, TWO_PI};
 
-const EYE_AZ: f64 = 0.485;
-const EYE_EL: f64 = 0.12;
 const SPIN_EL: f64 = 0.99;
 const SPIN_R: f64 = 7.4;
 const SPOKE_L: f64 = 5.4;
@@ -177,6 +176,7 @@ pub fn draw_face_decals<D>(
     skel: &SolvedSkeleton,
     pose: &CatPose,
     palette: &CoatPalette,
+    face: ResolvedFaceConfig,
     eff_scale: f64,
     hi_detail: bool,
     xf: Transform,
@@ -198,8 +198,8 @@ pub fn draw_face_decals<D>(
     for side in [1.0, -1.0] {
         let proj = make_skull_decal(
             skel,
-            side * EYE_AZ + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.09,
-            EYE_EL + clamp_f64(eyes.look_y, -1.0, 1.0) * 0.09,
+            side * face.eye_az + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.09,
+            face.eye_el + clamp_f64(eyes.look_y, -1.0, 1.0) * 0.09,
             if has_muzzle { 4.2 } else { 0.3 },
             &depth_at,
         );
@@ -312,71 +312,146 @@ pub fn draw_face_decals<D>(
     }
 
     // Cute 3D nose decal (dark button nose on muzzle tip for Shibas, petite pink nose for Tuxedo/Calico)
-    if let Some(nose_col) = palette.nose {
-        if has_muzzle {
-            let hz_n = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
-            let hx_n = skel.head_axes.x.norm_or(Vec3::new(1.0, 0.0, 0.0));
-            let hy_n = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
-            let nose_w = skel
-                .muzzle_tip
-                .add_scaled(hz_n, skel.muzzle_r1 * 0.88)
-                .add_scaled(hy_n, 0.85);
-            let facing = hz_n.y * SIN_ELEV + hz_n.z * COS_ELEV;
-            let np = project_22(nose_w);
-            let excl = (1u32 << PART_SKULL) | (1u32 << PART_MUZZLE);
-            let alpha = smoothstep_f64(-0.10, 0.22, facing) as f32;
-            if alpha > 0.02 && depth_at(np.x, np.y, excl) < np.depth + 8.5 {
-                let mut pb = PathBuilder::new();
-                let segs = 20;
-                for i in 0..segs {
-                    let ang = i as f64 / segs as f64 * TWO_PI;
-                    let ca = ang.cos();
-                    let sa = ang.sin();
-                    // Soft rounded-triangular Shiba button nose slightly wider on top.
-                    let widen = if sa > 0.0 { 1.08 } else { 0.86 };
-                    let pt = project_22(
-                        nose_w
-                            .add_scaled(hx_n, ca * 3.7 * widen)
-                            .add_scaled(hy_n, sa * 2.55),
-                    );
-                    if i == 0 {
-                        pb.move_to(pt.x as f32, pt.y as f32);
-                    } else {
-                        pb.line_to(pt.x as f32, pt.y as f32);
+    let nose_scale = face.nose_scale;
+    match face.nose_style {
+        NoseStyle::None | NoseStyle::Beak => {}
+        NoseStyle::Button => {
+            let nose_col = palette.nose.unwrap_or([0x2B, 0x23, 0x20, 0xFF]);
+            if has_muzzle {
+                let hz_n = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
+                let hx_n = skel.head_axes.x.norm_or(Vec3::new(1.0, 0.0, 0.0));
+                let hy_n = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
+                let nose_w = skel
+                    .muzzle_tip
+                    .add_scaled(hz_n, skel.muzzle_r1 * 0.88)
+                    .add_scaled(hy_n, 0.85);
+                let facing = hz_n.y * SIN_ELEV + hz_n.z * COS_ELEV;
+                let np = project_22(nose_w);
+                let excl = (1u32 << PART_SKULL) | (1u32 << PART_MUZZLE);
+                let alpha = smoothstep_f64(-0.10, 0.22, facing) as f32;
+                if alpha > 0.02 && depth_at(np.x, np.y, excl) < np.depth + 8.5 {
+                    let mut pb = PathBuilder::new();
+                    let segs = 24;
+                    for i in 0..segs {
+                        let ang = i as f64 / segs as f64 * TWO_PI;
+                        let ca = ang.cos();
+                        let sa = ang.sin();
+                        let widen = 1.0 + 0.05 * sa;
+                        let pt = project_22(
+                            nose_w
+                                .add_scaled(hx_n, ca * 3.6 * widen * nose_scale)
+                                .add_scaled(hy_n, sa * 2.9 * nose_scale),
+                        );
+                        if i == 0 {
+                            pb.move_to(pt.x as f32, pt.y as f32);
+                        } else {
+                            pb.line_to(pt.x as f32, pt.y as f32);
+                        }
+                    }
+                    pb.close();
+                    if let Some(path) = pb.finish() {
+                        let mut paint = Paint::default();
+                        paint.set_color(rgba_alpha(nose_col, alpha));
+                        paint.anti_alias = true;
+                        fill_path_checked(pixmap, &path, &paint, xf);
                     }
                 }
-                pb.close();
-                if let Some(path) = pb.finish() {
-                    let mut paint = Paint::default();
-                    paint.set_color(rgba_alpha(nose_col, alpha));
-                    paint.anti_alias = true;
-                    fill_path_checked(pixmap, &path, &paint, xf);
+            } else {
+                let proj = make_skull_decal(skel, 0.0, -0.17, 1.0, &depth_at);
+                let alpha = smoothstep_f64(0.10, 0.28, proj(0.0, 0.0).f) as f32;
+                if alpha > 0.02 {
+                    let mut pb = PathBuilder::new();
+                    let segs = 24;
+                    for i in 0..segs {
+                        let ang = i as f64 / segs as f64 * TWO_PI;
+                        let ca = ang.cos();
+                        let sa = ang.sin();
+                        let widen = if sa > 0.0 { 1.10 } else { 0.94 };
+                        let pt = proj(ca * 2.55 * widen * nose_scale, sa * 2.0 * nose_scale);
+                        if i == 0 {
+                            pb.move_to(pt.u as f32, pt.v as f32);
+                        } else {
+                            pb.line_to(pt.u as f32, pt.v as f32);
+                        }
+                    }
+                    pb.close();
+                    if let Some(path) = pb.finish() {
+                        let mut paint = Paint::default();
+                        paint.set_color(rgba_alpha(nose_col, alpha));
+                        paint.anti_alias = true;
+                        fill_path_checked(pixmap, &path, &paint, xf);
+                    }
                 }
             }
-        } else {
-            let proj = make_skull_decal(skel, 0.0, -0.17, 1.0, &depth_at);
-            let alpha = smoothstep_f64(0.10, 0.28, proj(0.0, 0.0).f) as f32;
-            if alpha > 0.02 {
-                let mut pb = PathBuilder::new();
-                let segs = 16;
-                for i in 0..segs {
-                    let ang = i as f64 / segs as f64 * TWO_PI;
-                    let ca = ang.cos();
-                    let sa = ang.sin();
-                    let widen = if sa > 0.0 { 1.12 } else { 0.72 };
-                    let pt = proj(ca * 2.1 * widen, sa * 1.45);
-                    if i == 0 {
-                        pb.move_to(pt.u as f32, pt.v as f32);
-                    } else {
-                        pb.line_to(pt.u as f32, pt.v as f32);
+        }
+        NoseStyle::Default => {
+            if let Some(nose_col) = palette.nose {
+                if has_muzzle {
+                    let hz_n = skel.head_axes.z.norm_or(Vec3::new(0.0, 0.0, 1.0));
+                    let hx_n = skel.head_axes.x.norm_or(Vec3::new(1.0, 0.0, 0.0));
+                    let hy_n = skel.head_axes.y.norm_or(Vec3::new(0.0, 1.0, 0.0));
+                    let nose_w = skel
+                        .muzzle_tip
+                        .add_scaled(hz_n, skel.muzzle_r1 * 0.88)
+                        .add_scaled(hy_n, 0.85);
+                    let facing = hz_n.y * SIN_ELEV + hz_n.z * COS_ELEV;
+                    let np = project_22(nose_w);
+                    let excl = (1u32 << PART_SKULL) | (1u32 << PART_MUZZLE);
+                    let alpha = smoothstep_f64(-0.10, 0.22, facing) as f32;
+                    if alpha > 0.02 && depth_at(np.x, np.y, excl) < np.depth + 8.5 {
+                        let mut pb = PathBuilder::new();
+                        let segs = 20;
+                        for i in 0..segs {
+                            let ang = i as f64 / segs as f64 * TWO_PI;
+                            let ca = ang.cos();
+                            let sa = ang.sin();
+                            // Soft rounded-triangular Shiba button nose slightly wider on top.
+                            let widen = if sa > 0.0 { 1.08 } else { 0.86 };
+                            let pt = project_22(
+                                nose_w
+                                    .add_scaled(hx_n, ca * 3.7 * widen * nose_scale)
+                                    .add_scaled(hy_n, sa * 2.55 * nose_scale),
+                            );
+                            if i == 0 {
+                                pb.move_to(pt.x as f32, pt.y as f32);
+                            } else {
+                                pb.line_to(pt.x as f32, pt.y as f32);
+                            }
+                        }
+                        pb.close();
+                        if let Some(path) = pb.finish() {
+                            let mut paint = Paint::default();
+                            paint.set_color(rgba_alpha(nose_col, alpha));
+                            paint.anti_alias = true;
+                            fill_path_checked(pixmap, &path, &paint, xf);
+                        }
                     }
-                }
-                pb.close();
-                if let Some(path) = pb.finish() {
-                    let mut paint = Paint::default();
-                    paint.set_color(rgba_alpha(nose_col, alpha));
-                    paint.anti_alias = true;
-                    fill_path_checked(pixmap, &path, &paint, xf);
+                } else {
+                    let proj = make_skull_decal(skel, 0.0, -0.17, 1.0, &depth_at);
+                    let alpha = smoothstep_f64(0.10, 0.28, proj(0.0, 0.0).f) as f32;
+                    if alpha > 0.02 {
+                        let mut pb = PathBuilder::new();
+                        let segs = 16;
+                        for i in 0..segs {
+                            let ang = i as f64 / segs as f64 * TWO_PI;
+                            let ca = ang.cos();
+                            let sa = ang.sin();
+                            let widen = if sa > 0.0 { 1.12 } else { 0.72 };
+                            let pt = proj(ca * 2.1 * widen * nose_scale, sa * 1.45 * nose_scale);
+                            if i == 0 {
+                                pb.move_to(pt.u as f32, pt.v as f32);
+                            } else {
+                                pb.line_to(pt.u as f32, pt.v as f32);
+                            }
+                        }
+                        pb.close();
+                        if let Some(path) = pb.finish() {
+                            let mut paint = Paint::default();
+                            paint.set_color(rgba_alpha(nose_col, alpha));
+                            paint.anti_alias = true;
+                            fill_path_checked(pixmap, &path, &paint, xf);
+                        }
+                    }
                 }
             }
         }
@@ -384,11 +459,11 @@ pub fn draw_face_decals<D>(
 
     // Open 3D mouth with pink tongue and white fangs
     let mouth_open = clamp_f64(pose.mouth.open, 0.0, 1.15);
-    if mouth_open > 0.03 {
+    if mouth_open > 0.03 && face.nose_style != NoseStyle::Beak {
         let proj = make_skull_decal(
             skel,
             0.0,
-            -0.34,
+            face.mouth_el,
             if has_muzzle { 10.0 } else { 0.6 },
             &depth_at,
         );
@@ -408,7 +483,7 @@ pub fn draw_face_decals<D>(
             let dog_mouth_origin = skel
                 .muzzle_base
                 .lerp(skel.muzzle_tip, 0.48)
-                .add_scaled(hy_n, -3.6)
+                .add_scaled(hy_n, -3.6 + (face.mouth_el + 0.34) * 18.0)
                 .add_scaled(hz_n, 2.8);
 
             let fill_poly = |pixmap: &mut Pixmap, pts: &[(f64, f64)], col: [u8; 4]| {
@@ -479,6 +554,151 @@ pub fn draw_face_decals<D>(
                         [0xFF, 0xFF, 0xFF, 0xFF],
                     );
                 }
+            }
+        }
+    }
+
+    if face.nose_style == NoseStyle::Beak {
+        let beak_col = palette.nose.unwrap_or([0xF2, 0x9F, 0x3D, 0xFF]);
+        let shade = |col: [u8; 4], mul: f32| -> [u8; 4] {
+            [
+                (col[0] as f32 * mul).round().clamp(0.0, 255.0) as u8,
+                (col[1] as f32 * mul).round().clamp(0.0, 255.0) as u8,
+                (col[2] as f32 * mul).round().clamp(0.0, 255.0) as u8,
+                col[3],
+            ]
+        };
+        let lower_col = shade(beak_col, 0.80);
+        let line_col = shade(beak_col, 0.48);
+        let cavity_col = shade(palette.mouth, 0.72);
+        let s = nose_scale;
+        let open = mouth_open.min(1.15);
+        let gap = open * 5.2 * s;
+        let beak_el = (face.mouth_el + 0.22).clamp(-0.34, 0.10);
+        let proj = make_skull_decal(
+            skel,
+            0.0,
+            beak_el,
+            if has_muzzle { 10.0 } else { 0.6 },
+            &depth_at,
+        );
+        let alpha = smoothstep_f64(0.06, 0.24, proj(0.0, 0.0).f) as f32;
+        if alpha > 0.01 {
+            let fill_poly =
+                |pixmap: &mut Pixmap, pts: &[(f64, f64)], col: [u8; 4], alpha_mul: f32| {
+                    let mut pb = PathBuilder::new();
+                    let mut vis = 0usize;
+                    for &(bx, by) in pts {
+                        let pt = proj(bx, by);
+                        if pt.ok {
+                            if vis == 0 {
+                                pb.move_to(pt.u as f32, pt.v as f32);
+                            } else {
+                                pb.line_to(pt.u as f32, pt.v as f32);
+                            }
+                            vis += 1;
+                        }
+                    }
+                    if vis >= 3 {
+                        pb.close();
+                        if let Some(path) = pb.finish() {
+                            let mut paint = Paint::default();
+                            paint.set_color(rgba_alpha(col, alpha * alpha_mul));
+                            paint.anti_alias = true;
+                            fill_path_checked(pixmap, &path, &paint, xf);
+                        }
+                    }
+                };
+            let rounded_diamond =
+                |ca: f64, sa: f64, hw: f64, top_h: f64, bot_h: f64, cy: f64| -> (f64, f64) {
+                    const EXP: f64 = 1.48;
+                    let x = ca.signum() * ca.abs().powf(EXP) * hw;
+                    let y =
+                        sa.signum() * sa.abs().powf(EXP) * if sa >= 0.0 { top_h } else { bot_h };
+                    (x, cy + y)
+                };
+
+            if open > 0.03 {
+                let mut cavity = [(0.0_f64, 0.0_f64); 20];
+                let cy = -2.2 * s - gap * 0.45;
+                let rx = (2.4 + 0.3 * open) * s;
+                let ry = (0.9 + 1.6 * open) * s;
+                const CAVITY_N: usize = 20;
+                for (i, slot) in cavity.iter_mut().enumerate() {
+                    let ang = i as f64 / CAVITY_N as f64 * TWO_PI;
+                    *slot = (ang.cos() * rx, cy + ang.sin() * ry);
+                }
+                fill_poly(pixmap, &cavity, cavity_col, 1.0);
+            }
+
+            let mut lower = [(0.0_f64, 0.0_f64); 24];
+            let lower_scale = 1.0 + 0.08 * open;
+            const BEAK_N: usize = 24;
+            for (i, slot) in lower.iter_mut().enumerate() {
+                let ang = i as f64 / BEAK_N as f64 * TWO_PI;
+                *slot = rounded_diamond(
+                    ang.cos(),
+                    ang.sin(),
+                    2.9 * s * lower_scale,
+                    1.25 * s * lower_scale,
+                    1.75 * s * lower_scale,
+                    -2.15 * s - gap,
+                );
+            }
+            fill_poly(pixmap, &lower, lower_col, 1.0);
+
+            let mut upper = [(0.0_f64, 0.0_f64); 24];
+            for (i, slot) in upper.iter_mut().enumerate() {
+                let ang = i as f64 / BEAK_N as f64 * TWO_PI;
+                *slot =
+                    rounded_diamond(ang.cos(), ang.sin(), 3.65 * s, 2.15 * s, 2.65 * s, 0.15 * s);
+            }
+            fill_poly(pixmap, &upper, beak_col, 1.0);
+
+            if open <= 0.03 {
+                let fold = [
+                    proj(-2.25 * s, -1.55 * s),
+                    proj(0.0, -1.80 * s),
+                    proj(2.25 * s, -1.55 * s),
+                ];
+                stroke_decal(
+                    pixmap,
+                    &fold,
+                    false,
+                    0.78 * s,
+                    min_w,
+                    line_col,
+                    alpha * 0.72,
+                    xf,
+                );
+            }
+        }
+    }
+
+    if face.whiskers {
+        let whisk_col = [
+            (palette.rim[0] as f32 * 0.68).round() as u8,
+            (palette.rim[1] as f32 * 0.68).round() as u8,
+            (palette.rim[2] as f32 * 0.68).round() as u8,
+            0xFF,
+        ];
+        for side in [1.0, -1.0] {
+            let proj = make_skull_decal(
+                skel,
+                side * 0.95,
+                -0.20,
+                if has_muzzle { 4.2 } else { 0.4 },
+                &depth_at,
+            );
+            for (j, y0) in [-0.35, 1.05, 2.45].into_iter().enumerate() {
+                let len = 8.4 - 0.85 * (j as f64 - 1.0).abs();
+                let droop = (j as f64 - 1.0) * 1.35;
+                let pts = [
+                    proj(side * 1.2, y0),
+                    proj(side * (1.2 + len * 0.5), y0 + droop * 0.4 - 0.18),
+                    proj(side * (1.2 + len), y0 + droop),
+                ];
+                stroke_decal(pixmap, &pts, false, 0.82, min_w, whisk_col, 0.55, xf);
             }
         }
     }
