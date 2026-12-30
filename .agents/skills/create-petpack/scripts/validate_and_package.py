@@ -13,6 +13,7 @@ import re
 import struct
 import sys
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 if sys.version_info < (3, 11):
@@ -55,6 +56,62 @@ VALID_ACTIONS = {
     "meow",
 }
 
+VALID_RIG_PRESETS = {"cat", "shiba", "mameshiba", "hamster"}
+VALID_RIG_VOICES = {"cat", "dog", "squeak"}
+VALID_EAR_SHAPES = {"pointed", "shiba", "round", "long"}
+VALID_TAIL_SHAPES = {"cat", "shiba", "pom", "none"}
+VALID_COAT_PATTERNS = {"solid", "tabby", "tuxedo", "calico", "urajiro", "shiba_black"}
+
+RIG_NUMERIC_BOUNDS = {
+    "head_scale": (0.55, 1.25),
+    "body_chub": (0.75, 1.40),
+    "leg_plump": (0.0, 2.5),
+    "ear_height": (5.0, 34.0),
+    "tail_len": (0.0, 64.0),
+    "tail_r0": (1.0, 10.0),
+    "tail_r1": (0.5, 10.0),
+    "eye_r": (2.5, 8.5),
+    "eye_w": (0.8, 3.5),
+}
+RIG_COLOR_FIELDS = (
+    "fur",
+    "rim",
+    "eye",
+    "lid",
+    "pupil",
+    "nose",
+    "inner_ear",
+    "stripe",
+    "secondary",
+    "tertiary",
+    "mouth",
+    "cheek_blush",
+)
+RIG_BOOL_FIELDS = ("has_muzzle", "maro_dots")
+RIG_KNOWN_FIELDS = {
+    "preset",
+    "voice",
+    "skull_radii",
+    "ear_shape",
+    "tail_shape",
+    "pattern",
+    *RIG_NUMERIC_BOUNDS,
+    *RIG_COLOR_FIELDS,
+    *RIG_BOOL_FIELDS,
+}
+RIG_DEFAULT_PATTERNS = {
+    "cat": "solid",
+    "shiba": "urajiro",
+    "mameshiba": "shiba_black",
+    "hamster": "urajiro",
+}
+RIG_DEFAULT_VOICES = {
+    "cat": "cat",
+    "shiba": "dog",
+    "mameshiba": "dog",
+    "hamster": "squeak",
+}
+
 DIRECTION_ROWS = {
     "1_flip": 1,
     "2_lr": 2,
@@ -63,12 +120,98 @@ DIRECTION_ROWS = {
 }
 
 PACK_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 IGNORED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 IGNORED_DIRS = {"__MACOSX"}
 
 
 def is_finite(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def validate_rig_spec(
+    rig: object, errors: list[str], warnings: list[str]
+) -> dict[str, str] | None:
+    if not isinstance(rig, dict):
+        errors.append("[rig] must be a table")
+        return None
+
+    for key in sorted(set(rig) - RIG_KNOWN_FIELDS):
+        warnings.append(f"[rig.{key}] unknown key in [rig]; check for a typo")
+
+    preset = rig.get("preset", "cat")
+    if not isinstance(preset, str) or preset not in VALID_RIG_PRESETS:
+        errors.append(
+            f"[rig.preset] invalid value {preset!r} (expected one of {sorted(VALID_RIG_PRESETS)})"
+        )
+        preset_key = "cat"
+    else:
+        preset_key = preset
+
+    voice = rig.get("voice")
+    if voice is None:
+        voice_value = RIG_DEFAULT_VOICES[preset_key]
+    elif not isinstance(voice, str) or voice not in VALID_RIG_VOICES:
+        errors.append(
+            f"[rig.voice] invalid value {voice!r} (expected one of {sorted(VALID_RIG_VOICES)})"
+        )
+        voice_value = RIG_DEFAULT_VOICES[preset_key]
+    else:
+        voice_value = voice
+
+    for field, allowed in (
+        ("ear_shape", VALID_EAR_SHAPES),
+        ("tail_shape", VALID_TAIL_SHAPES),
+        ("pattern", VALID_COAT_PATTERNS),
+    ):
+        if field in rig:
+            value = rig[field]
+            if not isinstance(value, str) or value not in allowed:
+                errors.append(
+                    f"[rig.{field}] invalid value {value!r} (expected one of {sorted(allowed)})"
+                )
+
+    pattern = rig.get("pattern")
+    pattern_value = (
+        RIG_DEFAULT_PATTERNS[preset_key]
+        if pattern is None
+        else str(pattern)
+    )
+
+    if "skull_radii" in rig:
+        radii = rig["skull_radii"]
+        if not isinstance(radii, list) or len(radii) != 3:
+            errors.append("[rig.skull_radii] must be a list of 3 finite numbers")
+        else:
+            for idx, value in enumerate(radii):
+                if not is_finite(value) or not (14.0 <= float(value) <= 36.0):
+                    errors.append(
+                        f"[rig.skull_radii[{idx}]] must be finite and within [14.0, 36.0]"
+                    )
+
+    for field, (lo, hi) in RIG_NUMERIC_BOUNDS.items():
+        if field not in rig:
+            continue
+        value = rig[field]
+        if not is_finite(value) or not (lo <= float(value) <= hi):
+            errors.append(f"[rig.{field}] must be finite and within [{lo}, {hi}]")
+
+    for field in RIG_BOOL_FIELDS:
+        if field in rig and not isinstance(rig[field], bool):
+            errors.append(f"[rig.{field}] must be a boolean")
+
+    for field in RIG_COLOR_FIELDS:
+        if field not in rig:
+            continue
+        value = rig[field]
+        if not isinstance(value, str) or HEX_COLOR_RE.fullmatch(value) is None:
+            errors.append(f"[rig.{field}] must be a #RRGGBB or #RRGGBBAA hex color")
+
+    return {
+        "preset": preset_key,
+        "pattern": pattern_value,
+        "voice": voice_value,
+    }
 
 
 def validate_rel_path(raw: object, field: str, errors: list[str]) -> str | None:
@@ -152,22 +295,318 @@ def resolve_safe_file(root: Path, rel: str, field: str, errors: list[str]) -> Pa
     return resolved
 
 
-def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str], dict]:
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_png_alpha(path: Path) -> tuple[int, int, bytes] | None:
+    """Decode a non-interlaced 8-bit PNG into (width, height, alpha_plane) using stdlib only.
+
+    Returns None for WebP, interlaced PNGs, or unsupported bit depths so callers can skip
+    pixel-level quality heuristics cleanly.
+    """
+    data = path.read_bytes()
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_chunks: list[bytes] = []
+    trns: bytes | None = None
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk_start = pos + 8
+        chunk_end = chunk_start + length
+        if chunk_end + 4 > len(data):
+            return None
+        chunk = data[chunk_start:chunk_end]
+        pos = chunk_end + 4
+        if ctype == b"IHDR" and length == 13:
+            width, height, bit_depth, color_type, compression, flt_method, interlace = struct.unpack(
+                ">IIBBBBB", chunk
+            )
+            if compression != 0 or flt_method != 0 or interlace != 0 or bit_depth != 8:
+                return None
+            if color_type not in (0, 2, 3, 4, 6):
+                return None
+        elif ctype == b"tRNS":
+            trns = chunk
+        elif ctype == b"IDAT":
+            idat_chunks.append(chunk)
+        elif ctype == b"IEND":
+            break
+
+    if width <= 0 or height <= 0 or not idat_chunks:
+        return None
+
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map[color_type]
+    stride = width * bpp
+    try:
+        raw = zlib.decompress(b"".join(idat_chunks))
+    except zlib.error:
+        return None
+    if len(raw) < height * (stride + 1):
+        return None
+
+    alpha = bytearray(width * height)
+    prev = bytearray(stride)
+    cur = bytearray(stride)
+    offset = 0
+    for y in range(height):
+        flt = raw[offset]
+        offset += 1
+        src = raw[offset : offset + stride]
+        offset += stride
+        if flt == 0:
+            cur[:] = src
+        elif flt == 1:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + left) & 0xFF
+        elif flt == 2:
+            for i in range(stride):
+                cur[i] = (src[i] + prev[i]) & 0xFF
+        elif flt == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + _paeth(left, up, up_left)) & 0xFF
+        else:
+            return None
+
+        row_base = y * width
+        if color_type == 6:
+            alpha[row_base : row_base + width] = cur[3::4]
+        elif color_type == 4:
+            alpha[row_base : row_base + width] = cur[1::2]
+        elif color_type == 3 and trns is not None:
+            tlen = len(trns)
+            for x in range(width):
+                idx = cur[x]
+                alpha[row_base + x] = trns[idx] if idx < tlen else 255
+        else:
+            alpha[row_base : row_base + width] = b"\xff" * width
+
+        prev, cur = cur, prev
+
+    return width, height, bytes(alpha)
+
+
+def _cell_alpha(
+    sheet_alpha: bytes, sheet_w: int, col: int, row: int, fw: int, fh: int
+) -> bytes:
+    x0 = col * fw
+    y0 = row * fh
+    out = bytearray(fw * fh)
+    for y in range(fh):
+        s_start = (y0 + y) * sheet_w + x0
+        d_start = y * fw
+        out[d_start : d_start + fw] = sheet_alpha[s_start : s_start + fw]
+    return bytes(out)
+
+
+def _alpha_bbox(alpha: bytes, w: int, h: int, threshold: int = 32) -> tuple[int, int, int, int] | None:
+    min_x, min_y = w, h
+    max_x = max_y = -1
+    for y in range(h):
+        row_start = y * w
+        for x in range(w):
+            if alpha[row_start + x] > threshold:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < 0:
+        return None
+    return min_x, min_y, max_x, max_y
+
+
+def _normalized_silhouette(alpha: bytes, w: int, h: int, grid: int = 24) -> list[bool] | None:
+    bbox = _alpha_bbox(alpha, w, h, threshold=128)
+    if bbox is None:
+        return None
+    x0, y0, x1, y1 = bbox
+    bw = x1 - x0 + 1
+    bh = y1 - y0 + 1
+    mask: list[bool] = []
+    for gy in range(grid):
+        sy = y0 + min(bh - 1, (gy * bh) // grid)
+        row_base = sy * w
+        for gx in range(grid):
+            sx = x0 + min(bw - 1, (gx * bw) // grid)
+            mask.append(alpha[row_base + sx] > 128)
+    return mask
+
+
+def _silhouette_iou(a: list[bool], b: list[bool]) -> float:
+    inter = 0
+    union = 0
+    for ma, mb in zip(a, b):
+        if ma and mb:
+            inter += 1
+            union += 1
+        elif ma or mb:
+            union += 1
+    return inter / union if union else 0.0
+
+
+def inspect_quality_warnings(
+    root: Path,
+    manifest: dict,
+    sheet_paths: dict[str, Path],
+    sheet_specs: dict[str, tuple[int, int, int]],
+    icon_path: Path | None,
+) -> list[str]:
+    """Emit non-fatal visual/animation quality warnings using stdlib-only PNG inspection."""
+    warnings: list[str] = []
+
+    if icon_path is not None:
+        decoded_icon = decode_png_alpha(icon_path)
+        if decoded_icon is not None:
+            iw, ih, ia = decoded_icon
+            total = iw * ih
+            opaque = sum(1 for v in ia if v > 32)
+            bbox = _alpha_bbox(ia, iw, ih, threshold=32)
+            if bbox is None:
+                warnings.append("[quality:icon.png] icon is completely transparent")
+            else:
+                x0, y0, x1, y1 = bbox
+                max_dim_frac = max((x1 - x0 + 1) / iw, (y1 - y0 + 1) / ih)
+                opaque_frac = opaque / total
+                if opaque_frac < 0.35 and max_dim_frac < 0.80:
+                    warnings.append(
+                        f"[quality:icon.png] icon looks under-filled "
+                        f"(opaque={opaque_frac:.0%}, max bbox span={max_dim_frac:.0%}); "
+                        "crop closer so the character fills ~55%-85% of the square"
+                    )
+
+    decoded_sheets: dict[str, tuple[int, int, bytes]] = {}
+    for sname, spath in sheet_paths.items():
+        decoded = decode_png_alpha(spath)
+        if decoded is not None:
+            decoded_sheets[sname] = decoded
+
+    animations = manifest.get("animations", {})
+    if not isinstance(animations, dict):
+        return warnings
+
+    first_frame_silhouettes: dict[str, list[bool]] = {}
+    for aname, anim in animations.items():
+        if not isinstance(anim, dict):
+            continue
+        sheet_ref = anim.get("sheet")
+        row = anim.get("row")
+        frames = anim.get("frames")
+        if (
+            sheet_ref not in decoded_sheets
+            or sheet_ref not in sheet_specs
+            or not isinstance(row, int)
+            or isinstance(row, bool)
+            or row < 0
+            or not isinstance(frames, int)
+            or isinstance(frames, bool)
+            or frames < 1
+        ):
+            continue
+
+        img_w, img_h, alpha = decoded_sheets[sheet_ref]
+        fw, fh, dir_rows = sheet_specs[sheet_ref]
+        if frames * fw > img_w or (row + dir_rows) * fh > img_h:
+            continue
+
+        for dir_offset in range(dir_rows):
+            r_idx = row + dir_offset
+            empty_cols: list[int] = []
+            clipped_cols: list[int] = []
+            uniq_hashes: set[bytes] = set()
+            for col in range(frames):
+                cell = _cell_alpha(alpha, img_w, col, r_idx, fw, fh)
+                if not any(cell):
+                    empty_cols.append(col)
+                    continue
+                uniq_hashes.add(cell)
+                border_opaque = (
+                    sum(1 for x in range(fw) if cell[x] > 128)
+                    + sum(1 for x in range(fw) if cell[(fh - 1) * fw + x] > 128)
+                    + sum(1 for y in range(fh) if cell[y * fw] > 128)
+                    + sum(1 for y in range(fh) if cell[y * fw + (fw - 1)] > 128)
+                )
+                if border_opaque >= 8:
+                    clipped_cols.append(col)
+                if dir_offset == 0 and col == 0:
+                    sil = _normalized_silhouette(cell, fw, fh)
+                    if sil is not None:
+                        first_frame_silhouettes[aname] = sil
+
+            row_tag = f"{aname}" if dir_rows == 1 else f"{aname}[dir={dir_offset}]"
+            if empty_cols:
+                warnings.append(
+                    f"[quality:animations.{row_tag}] empty transparent frame(s): {empty_cols}"
+                )
+            if clipped_cols:
+                warnings.append(
+                    f"[quality:animations.{row_tag}] opaque pixels clipped against cell border in frame(s): {clipped_cols}"
+                )
+            if frames >= 4 and len(uniq_hashes) * 2 <= frames:
+                warnings.append(
+                    f"[quality:animations.{row_tag}] low frame variety "
+                    f"({len(uniq_hashes)}/{frames} unique alpha silhouettes)"
+                )
+
+    for a1, a2 in (
+        ("idle", "walk"),
+        ("idle", "run"),
+        ("idle", "stretch"),
+        ("sit", "sleep"),
+        ("sit", "purr"),
+    ):
+        if a1 in first_frame_silhouettes and a2 in first_frame_silhouettes:
+            iou = _silhouette_iou(first_frame_silhouettes[a1], first_frame_silhouettes[a2])
+            if iou >= 0.95:
+                warnings.append(
+                    f"[quality:animations.{a1}/{a2}] frame 0 silhouettes are nearly identical "
+                    f"(IoU={iou:.2f}); avoid reusing the same static cutout across distinct poses"
+                )
+
+    return warnings
+
+
+def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str], list[str], dict]:
     errors: list[str] = []
+    warnings: list[str] = []
     summary: dict = {}
 
     if not pack_dir.exists() or not pack_dir.is_dir():
-        return [f"[dir] '{pack_dir}' does not exist or is not a directory"], summary
+        return [f"[dir] '{pack_dir}' does not exist or is not a directory"], warnings, summary
 
     root = pack_dir.resolve()
     manifest_path = resolve_safe_file(root, "pack.toml", "pack.toml", errors)
     if manifest_path is None:
-        return errors, summary
+        return errors, warnings, summary
 
     try:
         manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return [f"[pack.toml] failed to parse TOML: {exc}"], summary
+        return [f"[pack.toml] failed to parse TOML: {exc}"], warnings, summary
 
     if manifest.get("schema_version") != SCHEMA_VERSION:
         errors.append(
@@ -263,14 +702,23 @@ def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str]
         if not is_finite(dot_rim) or float(dot_rim) < 0.0:
             errors.append("[cursor.dot_rim] must be >= 0")
 
+    # 3D procedural rig
+    rig_declared = "rig" in manifest
+    rig_summary = (
+        validate_rig_spec(manifest["rig"], errors, warnings) if rig_declared else None
+    )
+
     # Sheets
-    sheets = manifest.get("sheets")
+    sheets = manifest.get("sheets", {})
     sheet_dims: dict[str, tuple[int, int]] = {}
     sheet_specs: dict[str, tuple[int, int, int]] = {}
+    sheet_paths: dict[str, Path] = {}
     total_pixels = 0
-    if not isinstance(sheets, dict) or not sheets:
-        errors.append("[sheets] at least one sprite sheet must be declared")
+    if not isinstance(sheets, dict):
+        errors.append("[sheets] must be a table")
         sheets = {}
+    elif not sheets and not rig_declared:
+        errors.append("[sheets] at least one sprite sheet must be declared")
 
     for sname, spec in sheets.items():
         if not isinstance(spec, dict):
@@ -307,6 +755,7 @@ def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str]
                             f"[sheets.{sname}] image size {w}x{h} exceeds {MAX_SHEET_DIMENSION}x{MAX_SHEET_DIMENSION}"
                         )
                     sheet_dims[sname] = (w, h)
+                    sheet_paths[sname] = resolved
                     total_pixels += w * h
         if fw and fh:
             sheet_specs[sname] = (fw, fh, dir_rows)
@@ -325,6 +774,7 @@ def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str]
             resolve_safe_file(root, rel, f"sounds.{k}", errors)
 
     # Optional icon.png check
+    icon_resolved: Path | None = None
     icon_candidate = root / "icon.png"
     if icon_candidate.exists() or icon_candidate.is_symlink():
         icon_resolved = resolve_safe_file(root, "icon.png", "icon.png", errors)
@@ -333,16 +783,22 @@ def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str]
                 read_image_dimensions(icon_resolved)
             except ValueError as exc:
                 errors.append(f"[icon.png] {exc}")
+                icon_resolved = None
 
     # Animations
     animations = manifest.get("animations")
-    if not isinstance(animations, dict):
-        errors.append("[animations] table is required")
+    if animations is None:
+        animations = {}
+        if not rig_declared:
+            errors.append("[animations] table is required")
+    elif not isinstance(animations, dict):
+        errors.append("[animations] must be a table")
         animations = {}
 
-    for required in ("idle", "walk"):
-        if required not in animations:
-            errors.append(f"[animations.{required}] required animation '{required}' is missing")
+    if not rig_declared:
+        for required in ("idle", "walk"):
+            if required not in animations:
+                errors.append(f"[animations.{required}] required animation '{required}' is missing")
 
     for aname, anim in animations.items():
         if aname not in VALID_ACTIONS:
@@ -420,17 +876,23 @@ def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str]
             f"[size] total pack size {total_bytes} bytes exceeds archive limit ({MAX_ARCHIVE_BYTES} bytes)"
         )
 
+    if not errors:
+        warnings.extend(
+            inspect_quality_warnings(root, manifest, sheet_paths, sheet_specs, icon_resolved)
+        )
+
     summary = {
         "id": pack_id,
         "name": name,
         "name_zh": meta.get("name_zh"),
+        "rig": rig_summary,
         "sheets": len(sheets),
         "animations": sorted(animations.keys()),
         "sounds": sorted(sounds.keys()),
         "total_pixels": total_pixels,
         "total_bytes": total_bytes,
     }
-    return errors, summary
+    return errors, warnings, summary
 
 
 def package_pack(pack_dir: Path, output_path: Path) -> int:
@@ -464,9 +926,16 @@ def main() -> int:
         action="store_true",
         help="Skip the built-in pack ID collision check (for inspecting exported templates)",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail with exit code 1 if any validation or quality warnings are reported",
+    )
     args = parser.parse_args()
 
-    errors, summary = validate_pack_dir(args.pack_dir, allow_builtin_id=args.allow_builtin_id)
+    errors, warnings, summary = validate_pack_dir(
+        args.pack_dir, allow_builtin_id=args.allow_builtin_id
+    )
     if errors:
         print(f"INVALID PetPack ({len(errors)} issue(s)):", file=sys.stderr)
         for err in errors:
@@ -476,10 +945,24 @@ def main() -> int:
     print(f"VALID PetPack: {summary['id']} ({summary['name']})")
     if summary.get("name_zh"):
         print(f"  name_zh:    {summary['name_zh']}")
-    print(f"  sheets:     {summary['sheets']} ({summary['total_pixels']:,} px)")
-    print(f"  animations: {', '.join(summary['animations'])}")
+    if summary.get("rig"):
+        rig = summary["rig"]
+        print(
+            f"  rig:        {rig['preset']} "
+            f"(pattern={rig['pattern']}, voice={rig['voice']})"
+        )
+    if summary["sheets"] or not summary.get("rig"):
+        print(f"  sheets:     {summary['sheets']} ({summary['total_pixels']:,} px)")
+        print(f"  animations: {', '.join(summary['animations'])}")
     print(f"  sounds:     {', '.join(summary['sounds']) if summary['sounds'] else '(fallback synthesized cues)'}")
     print(f"  size:       {summary['total_bytes']:,} bytes")
+
+    if warnings:
+        print(f"WARNINGS ({len(warnings)} issue(s)):", file=sys.stderr)
+        for warn in warnings:
+            print(f"  - {warn}", file=sys.stderr)
+        if args.strict:
+            return 1
 
     if args.package is not None:
         zip_size = package_pack(args.pack_dir, args.package)

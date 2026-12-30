@@ -10,7 +10,7 @@ use tiny_skia::{
     PixmapPaint, PixmapRef, Point, Rect, SpreadMode, Transform,
 };
 
-use crate::{ProceduralCoat, Rig3dOptions, Rig3dRenderer};
+use crate::{ProceduralCoat, ProceduralStyle, Rig3dOptions, Rig3dRenderer};
 
 /// Renders the studio squircle badge background and soft 22° turntable floor disc.
 fn new_studio_badge_pixmap(size: u32) -> Option<Pixmap> {
@@ -110,6 +110,11 @@ fn new_studio_badge_pixmap(size: u32) -> Option<Pixmap> {
 
 /// Renders the studio app icon `Pixmap` for a built-in 3D procedural pet coat.
 pub fn render_studio_app_icon_pixmap(coat: ProceduralCoat, size: u32) -> Option<Pixmap> {
+    render_studio_style_app_icon_pixmap(ProceduralStyle::from_coat(coat), size)
+}
+
+/// Renders the studio app icon `Pixmap` for any data-driven procedural style.
+pub fn render_studio_style_app_icon_pixmap(style: ProceduralStyle, size: u32) -> Option<Pixmap> {
     let size = size.clamp(16, 1024);
     let mut pm = new_studio_badge_pixmap(size)?;
     let s = size as f32;
@@ -122,7 +127,7 @@ pub fn render_studio_app_icon_pixmap(coat: ProceduralCoat, size: u32) -> Option<
         y: s * 0.77,
         scale: s / 145.0,
         dpi_scale: 1.0,
-        coat,
+        coat: ProceduralCoat::Black,
         outline: true,
         rim: true,
         shadow: true,
@@ -130,7 +135,7 @@ pub fn render_studio_app_icon_pixmap(coat: ProceduralCoat, size: u32) -> Option<
         debug_bones: false,
         view_bounds: Some([0.0, 0.0, s, s]),
     };
-    let _ = rig.draw(&mut pm, &pose, &opts);
+    let _ = rig.draw_with_style(&mut pm, &pose, &opts, Some(style));
     Some(pm)
 }
 
@@ -138,8 +143,8 @@ pub fn render_studio_app_icon_pixmap(coat: ProceduralCoat, size: u32) -> Option<
 /// - Built-in procedural packs use the full-resolution 3D vector `Rig3dRenderer`.
 /// - Custom sprite packs cleanly aspect-fit their `icon` (or first `idle` frame) onto the studio badge.
 pub fn render_pack_app_icon_pixmap(pack: &LoadedPetPack, size: u32) -> Option<Pixmap> {
-    if let Some(coat) = ProceduralCoat::from_pack_id(pack.id()) {
-        return render_studio_app_icon_pixmap(coat, size);
+    if let Some(style) = ProceduralStyle::from_pack(pack) {
+        return render_studio_style_app_icon_pixmap(style, size);
     }
     let frame = pack.icon.as_ref().or_else(|| {
         pack.clips
@@ -322,7 +327,11 @@ pub fn pixmap_to_straight_rgba(pm: &Pixmap) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use petxcursor_pack::builtin_pack_ids;
+    use petxcursor_pack::{
+        builtin_pack_ids, builtin_pack_light, LoadedPetPack, RigPreset, RigSpec,
+        BUILTIN_BLACK_CAT_ID,
+    };
+    use std::collections::BTreeMap;
 
     #[test]
     fn renders_valid_png_and_ico_for_all_builtin_pets() {
@@ -357,5 +366,44 @@ mod tests {
         assert_eq!(data[3], 0);
         let center_idx = ((24 * 36) + 18) * 4 + 3;
         assert_eq!(data[center_idx], 255);
+    }
+
+    #[test]
+    fn custom_rig_pack_renders_as_full_resolution_studio_icon() {
+        let spec = RigSpec {
+            preset: RigPreset::Hamster,
+            cheek_blush: Some("#F2A6A0".to_string()),
+            ..RigSpec::default()
+        };
+        let mut manifest = builtin_pack_light(BUILTIN_BLACK_CAT_ID)
+            .expect("builtin manifest")
+            .manifest;
+        manifest.meta.id = "custom-golden-hamster".to_string();
+        manifest.rig = Some(spec.clone());
+        manifest.sheets.clear();
+        manifest.animations.clear();
+        let pack = LoadedPetPack {
+            manifest,
+            clips: BTreeMap::new(),
+            icon: None,
+            total_pixels: 0,
+            source_path: None,
+        };
+
+        let pm = render_pack_app_icon_pixmap(&pack, 128).expect("custom rig icon");
+        let direct =
+            render_studio_style_app_icon_pixmap(ProceduralStyle::from_rig_spec(&spec), 128)
+                .expect("direct styled icon");
+        assert_eq!(pm.width(), 128);
+        assert_eq!(pm.height(), 128);
+        assert_eq!(pm.data(), direct.data());
+        let mut opaque = 0usize;
+        for px in pm.data().as_chunks::<4>().0 {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+            if px[3] > 200 {
+                opaque += 1;
+            }
+        }
+        assert!(opaque > 8_000);
     }
 }

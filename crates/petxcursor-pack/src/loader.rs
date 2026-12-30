@@ -4,8 +4,8 @@ use crate::builtin::{
     builtin_summaries, BUILTIN_BLACK_CAT_ID,
 };
 use crate::manifest::{
-    validate_manifest, validate_relative_asset_path, validate_sheet_bounds, PackManifest,
-    ValidationIssue, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION,
+    is_valid_pack_id, validate_manifest, validate_relative_asset_path, validate_sheet_bounds,
+    PackManifest, ValidationIssue, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION,
 };
 use image::ImageReader;
 use petxcursor_core::state_machine::PetAction;
@@ -108,6 +108,7 @@ pub fn scan_pack_summary(dir: &Path) -> Result<PackSummary, PackError> {
         builtin: false,
         source_path: Some(root),
         animation_count: manifest.animations.len(),
+        rig: manifest.rig,
     })
 }
 
@@ -395,6 +396,7 @@ pub fn scan_archive_summary(path: &Path) -> Result<PackSummary, PackError> {
         builtin: false,
         source_path: Some(path.to_path_buf()),
         animation_count: manifest.animations.len(),
+        rig: manifest.rig,
     })
 }
 
@@ -462,6 +464,66 @@ pub fn import_pack_to_dir(source: &Path, packs_dir: &Path) -> Result<PackSummary
     })?;
 
     scan_pack_summary(&final_dir)
+}
+
+/// Removes an installed custom pack (unpacked directory or matching archive) from `packs_dir`.
+/// Built-in pack IDs are protected and cannot be deleted.
+pub fn delete_pack_from_dir(pack_id: &str, packs_dir: &Path) -> Result<(), PackError> {
+    if builtin_pack_ids().contains(&pack_id) {
+        return Err(PackError::Validation(vec![ValidationIssue::new(
+            "meta.id",
+            format!("cannot delete built-in pack '{pack_id}'"),
+            format!("不能删除内置宠物包 '{pack_id}'"),
+        )]));
+    }
+    if !is_valid_pack_id(pack_id) {
+        return Err(PackError::Validation(vec![ValidationIssue::new(
+            "meta.id",
+            format!("invalid pack id '{pack_id}'"),
+            format!("非法的宠物包 ID '{pack_id}'"),
+        )]));
+    }
+
+    let entries = fs::read_dir(packs_dir).map_err(|source| PackError::Io {
+        path: packs_dir.to_path_buf(),
+        source,
+    })?;
+    let mut removed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let matches = if file_type.is_dir() {
+            path.file_name().and_then(|name| name.to_str()) == Some(pack_id)
+                || scan_pack_summary(&path).is_ok_and(|summary| summary.meta.id == pack_id)
+        } else if file_type.is_file() && is_archive_extension(&path) {
+            scan_archive_summary(&path).is_ok_and(|summary| summary.meta.id == pack_id)
+        } else {
+            false
+        };
+        if !matches {
+            continue;
+        }
+        let result = if file_type.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        result.map_err(|source| PackError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        removed = true;
+    }
+
+    if !removed {
+        return Err(PackError::Io {
+            path: packs_dir.join(pack_id),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "custom pet pack not found"),
+        });
+    }
+    Ok(())
 }
 
 /// Formats a `PackError` into user-readable localized diagnostic lines for the settings UI.
@@ -899,6 +961,62 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
+    fn write_rig_only_pack(root: &Path, id: &str) {
+        fs::create_dir_all(root.join("sounds")).expect("mkdir sounds");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([217, 146, 66, 255]))
+            .save(root.join("icon.png"))
+            .expect("save icon");
+        fs::write(root.join("sounds/squeak.wav"), b"RIFFdemo").expect("write sound");
+        fs::write(
+            root.join("pack.toml"),
+            format!(
+                r##"
+schema_version = 1
+
+[meta]
+id = "{id}"
+name = "Golden Hamster"
+name_zh = "金丝熊"
+
+[rig]
+preset = "hamster"
+fur = "#D99242"
+rim = "#9A5B22"
+eye = "#1B130D"
+nose = "#E9969D"
+secondary = "#FAF1E2"
+inner_ear = "#F0C4BE"
+cheek_blush = "#F2A6A0"
+tail_shape = "pom"
+voice = "squeak"
+
+[sounds]
+squeak = "sounds/squeak.wav"
+"##
+            ),
+        )
+        .expect("write manifest");
+    }
+
+    #[test]
+    fn bundled_orange_cat_3d_example_loads() {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.agents/skills/create-petpack/examples/orange-cat-3d");
+        let pack = load_pack_from_dir(&example).expect("bundled orange cat 3d example loads");
+        assert_eq!(pack.id(), "orange-cat-3d");
+        assert_eq!(pack.manifest.meta.name, "Marmalade Cat (3D Example)");
+        assert_eq!(
+            pack.manifest.meta.name_zh.as_deref(),
+            Some("小橘猫（3D 示例）")
+        );
+        assert!(pack.is_procedural());
+        assert!(pack.clips.is_empty());
+        let rig = pack.manifest.rig.as_ref().expect("rig spec");
+        assert_eq!(rig.preset, crate::manifest::RigPreset::Cat);
+        assert_eq!(rig.voice, Some(crate::manifest::RigVoice::Cat));
+        assert_eq!(rig.pattern, Some(crate::manifest::CoatPattern::Tabby));
+    }
+
     #[test]
     fn builtin_cats_load_and_export_round_trip() {
         for id in [BUILTIN_BLACK_CAT_ID, BUILTIN_ORANGE_CAT_ID] {
@@ -1252,5 +1370,153 @@ fps = 6.0
         }
         let reimported = import_pack_to_dir(&archive_path, &packs_dir).expect("reimport archive");
         assert_eq!(reimported.meta.id, "custom-mochi-cat");
+    }
+
+    #[test]
+    fn delete_pack_from_dir_removes_only_matching_custom_packs() {
+        let dir = tempdir().expect("tempdir");
+        let packs_dir = dir.path().join("packs");
+
+        let builtin_export = dir.path().join("exported-black");
+        export_pack_template(BUILTIN_BLACK_CAT_ID, &builtin_export).expect("export");
+        let toml_path = builtin_export.join("pack.toml");
+        let updated = fs::read_to_string(&toml_path)
+            .expect("read manifest")
+            .replace(BUILTIN_BLACK_CAT_ID, "custom-removable-cat");
+        fs::write(&toml_path, updated).expect("rewrite manifest");
+        import_pack_to_dir(&builtin_export, &packs_dir).expect("import dir pack");
+
+        let installed_dir = packs_dir.join("custom-removable-cat");
+        assert!(installed_dir.is_dir());
+
+        let archive_path = packs_dir.join("custom-removable-cat.petpack");
+        {
+            let file = fs::File::create(&archive_path).expect("create archive");
+            let mut zw = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("pack.toml", opts).expect("entry");
+            zw.write_all(&fs::read(&toml_path).expect("read"))
+                .expect("write");
+            zw.start_file("sprites/sheet.png", opts).expect("entry");
+            zw.write_all(&fs::read(builtin_export.join("sprites/sheet.png")).expect("read"))
+                .expect("write");
+            zw.start_file("icon.png", opts).expect("entry");
+            zw.write_all(&fs::read(builtin_export.join("icon.png")).expect("read"))
+                .expect("write");
+            zw.finish().expect("finish");
+        }
+        assert!(archive_path.is_file());
+
+        assert!(matches!(
+            delete_pack_from_dir(BUILTIN_BLACK_CAT_ID, &packs_dir),
+            Err(PackError::Validation(_))
+        ));
+        assert!(matches!(
+            delete_pack_from_dir("../escape", &packs_dir),
+            Err(PackError::Validation(_))
+        ));
+        assert!(matches!(
+            delete_pack_from_dir("missing-custom-pack", &packs_dir),
+            Err(PackError::Io { .. })
+        ));
+
+        delete_pack_from_dir("custom-removable-cat", &packs_dir).expect("delete custom pack");
+        assert!(!installed_dir.exists());
+        assert!(!archive_path.exists());
+        assert!(!list_all_pack_summaries(Some(&packs_dir))
+            .iter()
+            .any(|summary| summary.meta.id == "custom-removable-cat"));
+    }
+
+    #[test]
+    fn rig_only_pack_loads_imports_lists_and_deletes() {
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("golden-hamster");
+        write_rig_only_pack(&source, "custom-golden-hamster");
+
+        let loaded = load_pack_from_dir(&source).expect("load rig-only dir");
+        assert!(loaded.is_procedural());
+        assert!(loaded.clips.is_empty());
+        assert_eq!(loaded.total_pixels, 0);
+        assert!(loaded.icon.is_some());
+        assert_eq!(
+            loaded.manifest.rig.as_ref().map(|rig| rig.preset),
+            Some(crate::manifest::RigPreset::Hamster)
+        );
+
+        let summary = scan_pack_summary(&source).expect("scan rig-only dir");
+        assert!(summary.is_procedural());
+        assert!(summary.rig.is_some());
+
+        let packs_dir = dir.path().join("packs");
+        let imported = import_pack_to_dir(&source, &packs_dir).expect("import rig-only dir");
+        assert_eq!(imported.meta.id, "custom-golden-hamster");
+        assert!(imported.is_procedural());
+        assert!(packs_dir.join("custom-golden-hamster/icon.png").is_file());
+        assert!(packs_dir
+            .join("custom-golden-hamster/sounds/squeak.wav")
+            .is_file());
+
+        let listed = list_all_pack_summaries(Some(&packs_dir));
+        let listed_rig = listed
+            .iter()
+            .find(|summary| summary.meta.id == "custom-golden-hamster")
+            .expect("listed rig-only pack");
+        assert!(listed_rig.is_procedural());
+        assert!(listed_rig.rig.is_some());
+
+        delete_pack_from_dir("custom-golden-hamster", &packs_dir).expect("delete rig-only pack");
+        assert!(!packs_dir.join("custom-golden-hamster").exists());
+        assert!(!list_all_pack_summaries(Some(&packs_dir))
+            .iter()
+            .any(|summary| summary.meta.id == "custom-golden-hamster"));
+    }
+
+    #[test]
+    fn rig_only_archive_loads_imports_and_lists() {
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join("golden-hamster");
+        write_rig_only_pack(&source, "custom-archive-hamster");
+        let archive_path = dir.path().join("golden-hamster.petpack");
+        {
+            let file = fs::File::create(&archive_path).expect("create archive");
+            let mut zw = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            for rel in ["pack.toml", "icon.png", "sounds/squeak.wav"] {
+                zw.start_file(rel, opts).expect("archive entry");
+                zw.write_all(&fs::read(source.join(rel)).expect("read source"))
+                    .expect("write archive entry");
+            }
+            zw.finish().expect("finish archive");
+        }
+
+        let loaded = load_pack_from_archive(&archive_path).expect("load rig-only archive");
+        assert!(loaded.is_procedural());
+        assert!(loaded.clips.is_empty());
+        assert_eq!(loaded.total_pixels, 0);
+        assert!(loaded.icon.is_some());
+
+        let summary = scan_archive_summary(&archive_path).expect("scan rig-only archive");
+        assert!(summary.is_procedural());
+
+        let packs_dir = dir.path().join("packs");
+        let imported =
+            import_pack_to_dir(&archive_path, &packs_dir).expect("import rig-only archive");
+        assert!(imported.is_procedural());
+        assert!(packs_dir.join("custom-archive-hamster/icon.png").is_file());
+        assert!(packs_dir
+            .join("custom-archive-hamster/sounds/squeak.wav")
+            .is_file());
+        assert!(list_all_pack_summaries(Some(&packs_dir))
+            .iter()
+            .any(|summary| {
+                summary.meta.id == "custom-archive-hamster" && summary.is_procedural()
+            }));
+        let installed_archive = packs_dir.join("custom-archive-hamster.petpack");
+        fs::copy(&archive_path, &installed_archive).expect("install archive copy");
+        delete_pack_from_dir("custom-archive-hamster", &packs_dir)
+            .expect("delete rig-only directory and archive");
+        assert!(!packs_dir.join("custom-archive-hamster").exists());
+        assert!(!installed_archive.exists());
     }
 }

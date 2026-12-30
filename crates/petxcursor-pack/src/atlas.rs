@@ -1,4 +1,4 @@
-use crate::manifest::{DirectionMode, PackManifest, PackMeta};
+use crate::manifest::{DirectionMode, PackManifest, PackMeta, RigSpec};
 use petxcursor_core::state_machine::{resolve_action, PetAction};
 use petxcursor_core::Direction8;
 use std::collections::BTreeMap;
@@ -169,22 +169,33 @@ impl LoadedPetPack {
         &self.manifest.meta.id
     }
 
+    pub fn is_procedural(&self) -> bool {
+        self.manifest.rig.is_some() || crate::builtin::builtin_pack_ids().contains(&self.id())
+    }
+
     pub fn has_action(&self, action: PetAction) -> bool {
         self.clips.contains_key(&action)
     }
 
     /// Resolves a requested action through the canonical fallback chain, returning the clip and playback multiplier.
+    /// Only sprite-backed packs may call this; rig-only procedural packs have no animation clips.
+    #[track_caller]
     pub fn resolve_clip(&self, requested: PetAction) -> (&AnimationClip, f32) {
+        assert!(
+            !self.clips.is_empty(),
+            "rig-only procedural packs have no sprite clips; render them with Rig3dRenderer"
+        );
         let resolved = resolve_action(requested, |a| self.clips.contains_key(&a));
         let clip = self
             .clips
             .get(&resolved.resolved)
             .or_else(|| self.clips.get(&PetAction::Idle))
-            .expect("validated pet pack always contains idle animation");
+            .expect("sprite pet pack must contain an idle animation");
         (clip, resolved.speed_multiplier)
     }
 
     /// Samples the appropriate frame for the given semantic action, facing direction, and elapsed time.
+    /// Only sprite-backed packs may call this; rig-only procedural packs have no sprite frames.
     pub fn sample_frame(
         &self,
         action: PetAction,
@@ -224,6 +235,13 @@ pub struct PackSummary {
     pub builtin: bool,
     pub source_path: Option<PathBuf>,
     pub animation_count: usize,
+    pub rig: Option<RigSpec>,
+}
+
+impl PackSummary {
+    pub fn is_procedural(&self) -> bool {
+        self.rig.is_some() || self.builtin
+    }
 }
 
 /// Single-active-pack cache ensuring the resident process holds at most one decoded atlas in RAM.

@@ -2,8 +2,8 @@
 
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
-    LoadedPetPack, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-    BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+    LoadedPetPack, RigPreset, RigVoice, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use rodio::buffer::SamplesBuffer;
@@ -116,6 +116,7 @@ pub enum VoiceSpecies {
     #[default]
     Cat,
     Dog,
+    Squeak,
 }
 
 #[inline]
@@ -128,7 +129,22 @@ pub fn voice_species_for_pack_id(pack_id: &str) -> VoiceSpecies {
 
 #[inline]
 fn voice_species_for_pack(pack: Option<&LoadedPetPack>) -> VoiceSpecies {
-    pack.map_or(VoiceSpecies::Cat, |p| voice_species_for_pack_id(p.id()))
+    let Some(pack) = pack else {
+        return VoiceSpecies::Cat;
+    };
+    if let Some(rig) = pack.manifest.rig.as_ref() {
+        let voice = rig.voice.unwrap_or(match rig.preset {
+            RigPreset::Cat => RigVoice::Cat,
+            RigPreset::Shiba | RigPreset::Mameshiba => RigVoice::Dog,
+            RigPreset::Hamster => RigVoice::Squeak,
+        });
+        return match voice {
+            RigVoice::Cat => VoiceSpecies::Cat,
+            RigVoice::Dog => VoiceSpecies::Dog,
+            RigVoice::Squeak => VoiceSpecies::Squeak,
+        };
+    }
+    voice_species_for_pack_id(pack.id())
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +160,7 @@ enum AudioCommand {
     PlayCue {
         cue: SoundCue,
         loud: Option<f32>,
-        is_dog: bool,
+        species: VoiceSpecies,
         wav_path: Option<PathBuf>,
         volume: f32,
         pitch_mult: f32,
@@ -382,14 +398,17 @@ impl AudioBackend for RodioBackend {
         let purr_fn: fn(f32) -> Vec<f32> = match species {
             VoiceSpecies::Cat => synthesize_purr_loop,
             VoiceSpecies::Dog => synthesize_dog_pant_loop,
+            VoiceSpecies::Squeak => synthesize_squeak_purr_loop,
         };
         let roll_fn: fn(f32) -> Vec<f32> = match species {
             VoiceSpecies::Cat => synthesize_roll_loop,
             VoiceSpecies::Dog => synthesize_dog_roll_loop,
+            VoiceSpecies::Squeak => synthesize_squeak_roll_loop,
         };
         let sleep_fn: fn(f32) -> Vec<f32> = match species {
             VoiceSpecies::Cat => synthesize_sleep_loop,
             VoiceSpecies::Dog => synthesize_dog_sleep_loop,
+            VoiceSpecies::Squeak => synthesize_squeak_sleep_loop,
         };
         Self::sync_single_loop(
             &self.handle,
@@ -557,7 +576,7 @@ impl AudioController {
         self.dispatch_command(AudioCommand::PlayCue {
             cue: SoundCue::Meow,
             loud: Some(loud),
-            is_dog: species == VoiceSpecies::Dog,
+            species,
             wav_path: resolve_pack_sound_path(pack, Some(PetAction::Meow), "meow"),
             volume: vol,
             pitch_mult,
@@ -645,7 +664,7 @@ impl AudioController {
         self.dispatch_command(AudioCommand::PlayCue {
             cue,
             loud: None,
-            is_dog: species == VoiceSpecies::Dog,
+            species,
             wav_path: resolve_pack_sound_path(pack, action, cue.pack_key()),
             volume: self.volume,
             pitch_mult,
@@ -753,7 +772,7 @@ fn audio_worker_loop(
             Ok(AudioCommand::PlayCue {
                 cue,
                 loud,
-                is_dog,
+                species,
                 wav_path,
                 volume,
                 pitch_mult,
@@ -761,7 +780,7 @@ fn audio_worker_loop(
                 let payload = resolve_worker_payload(
                     cue,
                     loud,
-                    is_dog,
+                    species,
                     wav_path.as_deref(),
                     pitch_mult,
                     &mut wav_cache,
@@ -846,7 +865,7 @@ fn audio_worker_loop(
 fn resolve_worker_payload(
     cue: SoundCue,
     loud: Option<f32>,
-    is_dog: bool,
+    species: VoiceSpecies,
     wav_path: Option<&Path>,
     pitch_mult: f32,
     wav_cache: &mut HashMap<PathBuf, Option<Arc<[u8]>>>,
@@ -856,14 +875,10 @@ fn resolve_worker_payload(
             return AudioPayload::WavBytes(bytes);
         }
     }
-    let species = if is_dog {
-        VoiceSpecies::Dog
-    } else {
-        VoiceSpecies::Cat
-    };
-    let pcm = match (cue, loud) {
-        (SoundCue::Meow, Some(loud)) if is_dog => synthesize_bark(pitch_mult, loud),
-        (SoundCue::Meow, Some(loud)) => synthesize_meow(pitch_mult, loud),
+    let pcm = match (cue, loud, species) {
+        (SoundCue::Meow, Some(loud), VoiceSpecies::Cat) => synthesize_meow(pitch_mult, loud),
+        (SoundCue::Meow, Some(loud), VoiceSpecies::Dog) => synthesize_bark(pitch_mult, loud),
+        (SoundCue::Meow, Some(loud), VoiceSpecies::Squeak) => synthesize_squeak(pitch_mult, loud),
         _ => synthesize_cue_for_species(cue, pitch_mult, species),
     };
     AudioPayload::SynthPcm(Arc::from(pcm))
@@ -888,7 +903,7 @@ fn load_wav_cached(
 }
 
 /// Deterministic, pleasant procedural pet sound synthesizer (44.1 kHz mono f32)
-/// with species-distinct voices (Cat vs. Shiba Dog) and coat-pitch scaling.
+/// with species-distinct voices (Cat, Shiba Dog, and Hamster Squeak) and coat-pitch scaling.
 pub fn synthesize_cue_for_species(
     cue: SoundCue,
     pitch_mult: f32,
@@ -916,6 +931,16 @@ pub fn synthesize_cue_for_species(
         (VoiceSpecies::Dog, SoundCue::Rub) => synthesize_dog_rub(p),
         (VoiceSpecies::Dog, SoundCue::Drop) => synthesize_dog_drop(p),
         (VoiceSpecies::Dog, SoundCue::Sleep) => synthesize_dog_sleep_sigh(p),
+        (VoiceSpecies::Squeak, SoundCue::Meow) => synthesize_squeak(p, 0.65),
+        (VoiceSpecies::Squeak, SoundCue::Purr) => synthesize_squeak_purr_burst(p),
+        (VoiceSpecies::Squeak, SoundCue::Paw) => synthesize_squeak_paw(p),
+        (VoiceSpecies::Squeak, SoundCue::Tap) => synthesize_squeak_tap(p),
+        (VoiceSpecies::Squeak, SoundCue::Roll) => synthesize_squeak_roll_burst(p),
+        (VoiceSpecies::Squeak, SoundCue::Alert) => synthesize_squeak_alert(p),
+        (VoiceSpecies::Squeak, SoundCue::Wake) => synthesize_squeak_wake(p),
+        (VoiceSpecies::Squeak, SoundCue::Rub) => synthesize_squeak_rub(p),
+        (VoiceSpecies::Squeak, SoundCue::Drop) => synthesize_squeak_drop(p),
+        (VoiceSpecies::Squeak, SoundCue::Sleep) => synthesize_squeak_sleep_sigh(p),
     }
 }
 
@@ -1510,6 +1535,241 @@ fn synthesize_sleep_sigh(pitch_mult: f32) -> Vec<f32> {
     out
 }
 
+fn squeak_pitch(pitch_mult: f32) -> f32 {
+    if pitch_mult.is_finite() {
+        pitch_mult.clamp(0.72, 1.35)
+    } else {
+        1.0
+    }
+}
+
+fn squeak_loudness(loud: f32) -> f32 {
+    if loud.is_finite() {
+        loud.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+fn add_squeak_gap(out: &mut Vec<f32>, dur_s: f32) {
+    out.resize(out.len() + (SAMPLE_RATE as f32 * dur_s) as usize, 0.0);
+}
+
+/// Soft rounded chirp syllable shared by Squeak vocalisations.
+fn render_squeak_chirp(out: &mut Vec<f32>, dur_s: f32, f0: f32, f1: f32, f2: f32, gain: f32) {
+    let len = (SAMPLE_RATE as f32 * dur_s.max(0.01)).max(16.0) as usize;
+    let mut phase = 0.0_f32;
+    for i in 0..len {
+        let u = i as f32 / len as f32;
+        let env = (PI * u).sin().powf(1.35);
+        let freq = if u < 0.42 {
+            f0 + (f1 - f0) * (u / 0.42)
+        } else {
+            f1 + (f2 - f1) * ((u - 0.42) / 0.58)
+        };
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        let tone = 0.88 * phase.sin() + 0.12 * (2.0 * phase).sin();
+        out.push((tone * env * gain).clamp(-0.92, 0.92));
+    }
+}
+
+/// Soft rounded pat for light Squeak movement cues.
+fn render_squeak_pat(out: &mut Vec<f32>, dur_s: f32, f_start: f32, f_end: f32, gain: f32) {
+    let len = (SAMPLE_RATE as f32 * dur_s.max(0.005)).max(16.0) as usize;
+    let mut phase = 0.0_f32;
+    for i in 0..len {
+        let u = i as f32 / len as f32;
+        let env = (PI * u).sin().powf(1.6);
+        let freq = f_start + (f_end - f_start) * u;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        let tone = 0.86 * phase.sin() + 0.14 * (2.0 * phase).sin();
+        out.push((tone * env * gain).clamp(-0.92, 0.92));
+    }
+}
+
+fn synthesize_squeak(pitch_mult: f32, loud: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let l = squeak_loudness(loud);
+    let gain = 0.26 + 0.09 * l;
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.24) as usize);
+    render_squeak_chirp(
+        &mut out,
+        0.105 + 0.025 * l,
+        760.0 * p,
+        1260.0 * p,
+        1020.0 * p,
+        gain,
+    );
+    if l > 0.55 {
+        add_squeak_gap(&mut out, 0.032);
+        render_squeak_chirp(
+            &mut out,
+            0.075,
+            880.0 * p,
+            1210.0 * p,
+            980.0 * p,
+            gain * 0.72,
+        );
+    }
+    add_squeak_gap(&mut out, 0.018);
+    out
+}
+
+fn synthesize_squeak_purr_burst(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.36) as usize);
+    for (idx, scale) in [0.94_f32, 1.06, 0.98, 1.04].into_iter().enumerate() {
+        render_squeak_chirp(
+            &mut out,
+            0.055,
+            690.0 * scale * p,
+            1010.0 * scale * p,
+            870.0 * scale * p,
+            0.18,
+        );
+        if idx < 3 {
+            add_squeak_gap(&mut out, 0.042);
+        }
+    }
+    add_squeak_gap(&mut out, 0.012);
+    out
+}
+
+fn synthesize_squeak_purr_loop(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let total = SAMPLE_RATE as usize;
+    let mut out = Vec::with_capacity(total);
+    for idx in 0..8 {
+        let scale = if idx % 2 == 0 { 0.96 } else { 1.04 };
+        render_squeak_chirp(
+            &mut out,
+            0.075,
+            660.0 * scale * p,
+            940.0 * scale * p,
+            820.0 * scale * p,
+            0.16,
+        );
+        add_squeak_gap(&mut out, 0.05);
+    }
+    out.resize(total, 0.0);
+    out
+}
+
+fn synthesize_squeak_paw(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.10) as usize);
+    render_squeak_pat(&mut out, 0.030, 360.0 * p, 260.0 * p, 0.21);
+    add_squeak_gap(&mut out, 0.018);
+    render_squeak_pat(&mut out, 0.035, 330.0 * p, 240.0 * p, 0.19);
+    add_squeak_gap(&mut out, 0.010);
+    out
+}
+
+fn synthesize_squeak_tap(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.06) as usize);
+    render_squeak_pat(&mut out, 0.045, 480.0 * p, 340.0 * p, 0.19);
+    add_squeak_gap(&mut out, 0.008);
+    out
+}
+
+fn synthesize_squeak_roll_burst(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.19) as usize);
+    render_squeak_pat(&mut out, 0.045, 300.0 * p, 230.0 * p, 0.18);
+    add_squeak_gap(&mut out, 0.018);
+    render_squeak_pat(&mut out, 0.040, 340.0 * p, 260.0 * p, 0.18);
+    add_squeak_gap(&mut out, 0.018);
+    render_squeak_pat(&mut out, 0.050, 280.0 * p, 210.0 * p, 0.17);
+    add_squeak_gap(&mut out, 0.008);
+    out
+}
+
+fn synthesize_squeak_roll_loop(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let total = (SAMPLE_RATE / 2) as usize;
+    let mut out = Vec::with_capacity(total);
+    for idx in 0..4 {
+        let scale = if idx % 2 == 0 { 0.96 } else { 1.05 };
+        render_squeak_pat(&mut out, 0.055, 280.0 * scale * p, 205.0 * scale * p, 0.15);
+        add_squeak_gap(&mut out, 0.070);
+    }
+    out.resize(total, 0.0);
+    out
+}
+
+fn synthesize_squeak_alert(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.12) as usize);
+    render_squeak_pat(&mut out, 0.035, 520.0 * p, 420.0 * p, 0.22);
+    add_squeak_gap(&mut out, 0.018);
+    render_squeak_pat(&mut out, 0.040, 580.0 * p, 450.0 * p, 0.19);
+    add_squeak_gap(&mut out, 0.010);
+    out
+}
+
+fn synthesize_squeak_wake(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.15) as usize);
+    render_squeak_pat(&mut out, 0.110, 420.0 * p, 560.0 * p, 0.19);
+    add_squeak_gap(&mut out, 0.015);
+    out
+}
+
+fn synthesize_squeak_rub(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.10) as usize);
+    render_squeak_pat(&mut out, 0.035, 310.0 * p, 220.0 * p, 0.17);
+    add_squeak_gap(&mut out, 0.015);
+    render_squeak_pat(&mut out, 0.035, 290.0 * p, 210.0 * p, 0.16);
+    add_squeak_gap(&mut out, 0.010);
+    out
+}
+
+fn synthesize_squeak_drop(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let mut out = Vec::with_capacity((SAMPLE_RATE as f32 * 0.10) as usize);
+    render_squeak_pat(&mut out, 0.085, 350.0 * p, 200.0 * p, 0.21);
+    add_squeak_gap(&mut out, 0.012);
+    out
+}
+
+fn synthesize_squeak_sleep_sigh(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let total = (SAMPLE_RATE as f32 * 0.28) as usize;
+    let mut out = Vec::with_capacity(total);
+    let mut rng = 0x51EA_6501_u32;
+    let mut lp = 0.0_f32;
+    let mut phase = 0.0_f32;
+    for i in 0..total {
+        let u = i as f32 / total as f32;
+        let env = (PI * u).sin().powf(1.4);
+        let freq = (210.0 - 65.0 * u) * p;
+        phase += 2.0 * PI * freq / SAMPLE_RATE as f32;
+        let tone = 0.82 * phase.sin() + 0.18 * (2.0 * phase).sin();
+        let breath = next_breath_sample(&mut rng, &mut lp, 0.05);
+        let sample = (tone * 0.78 + breath * 0.22) * env * 0.20;
+        out.push(sample.clamp(-0.6, 0.6));
+    }
+    out
+}
+
+fn synthesize_squeak_sleep_loop(pitch_mult: f32) -> Vec<f32> {
+    let p = squeak_pitch(pitch_mult);
+    let total = (SAMPLE_RATE * 2) as usize;
+    let mut out = Vec::with_capacity(total);
+    let base_hz = (165.0 * p).round().max(110.0);
+    for i in 0..total {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let breath = (0.5 - 0.5 * (2.0 * PI * 0.5 * t).cos()).powf(1.6);
+        let flutter = 0.55 + 0.45 * (2.0 * PI * 6.0 * t).sin();
+        let tone =
+            0.82 * (2.0 * PI * base_hz * t).sin() + 0.18 * (2.0 * PI * base_hz * 2.0 * t).sin();
+        out.push((tone * flutter * breath * 0.16).clamp(-0.5, 0.5));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1711,7 +1971,7 @@ mod tests {
 
     #[test]
     fn procedural_sound_synthesizer_produces_bounded_nonzero_pcm() {
-        for species in [VoiceSpecies::Cat, VoiceSpecies::Dog] {
+        for species in [VoiceSpecies::Cat, VoiceSpecies::Dog, VoiceSpecies::Squeak] {
             for cue in [
                 SoundCue::Meow,
                 SoundCue::Purr,
@@ -1726,11 +1986,21 @@ mod tests {
             ] {
                 let pcm = synthesize_cue_for_species(cue, 1.0, species);
                 assert!(pcm.len() > 1000, "{species:?} cue {cue:?} too short");
+                assert!(
+                    pcm.iter().all(|v| v.is_finite()),
+                    "{species:?} cue {cue:?} contains non-finite samples"
+                );
                 let peak = pcm.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
                 assert!(
                     peak > 0.05 && peak <= 1.0,
                     "{species:?} cue {cue:?} peak={peak}"
                 );
+                if species == VoiceSpecies::Squeak {
+                    assert!(
+                        peak <= 0.5,
+                        "Squeak cue {cue:?} should stay polite, peak={peak}"
+                    );
+                }
             }
         }
         assert_eq!(
@@ -1784,6 +2054,89 @@ mod tests {
         assert_ne!(synthesize_bark(1.0, 0.3), synthesize_bark(1.0, 0.9));
     }
 
+    fn pack_with_rig(preset: RigPreset, voice: Option<RigVoice>) -> LoadedPetPack {
+        let mut pack =
+            petxcursor_pack::builtin_pack_light(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        pack.manifest.rig = Some(petxcursor_pack::RigSpec {
+            preset,
+            voice,
+            ..Default::default()
+        });
+        pack.manifest.sheets.clear();
+        pack.manifest.animations.clear();
+        pack.clips.clear();
+        pack.icon = None;
+        pack
+    }
+
+    #[test]
+    fn squeak_voice_derives_from_rig_and_stays_distinct_and_bounded() {
+        assert_eq!(voice_species_for_pack(None), VoiceSpecies::Cat);
+        for (preset, voice, expected) in [
+            (RigPreset::Cat, None, VoiceSpecies::Cat),
+            (RigPreset::Shiba, None, VoiceSpecies::Dog),
+            (RigPreset::Mameshiba, None, VoiceSpecies::Dog),
+            (RigPreset::Hamster, None, VoiceSpecies::Squeak),
+            (RigPreset::Hamster, Some(RigVoice::Cat), VoiceSpecies::Cat),
+            (RigPreset::Cat, Some(RigVoice::Dog), VoiceSpecies::Dog),
+            (RigPreset::Cat, Some(RigVoice::Squeak), VoiceSpecies::Squeak),
+        ] {
+            let pack = pack_with_rig(preset, voice);
+            assert_eq!(voice_species_for_pack(Some(&pack)), expected);
+        }
+
+        let mut cache = HashMap::new();
+        let AudioPayload::SynthPcm(loud_meow) = resolve_worker_payload(
+            SoundCue::Meow,
+            Some(0.9),
+            VoiceSpecies::Squeak,
+            None,
+            1.0,
+            &mut cache,
+        ) else {
+            panic!("missing wav should fall back to squeak synthesis");
+        };
+        assert!(loud_meow.iter().all(|v| v.is_finite()));
+        let loud_peak = loud_meow.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert!(loud_peak > 0.05 && loud_peak <= 0.5);
+        assert_ne!(&*loud_meow, synthesize_meow(1.0, 0.9).as_slice());
+        assert_ne!(&*loud_meow, synthesize_bark(1.0, 0.9).as_slice());
+
+        for cue in [
+            SoundCue::Meow,
+            SoundCue::Purr,
+            SoundCue::Paw,
+            SoundCue::Tap,
+            SoundCue::Roll,
+            SoundCue::Alert,
+            SoundCue::Wake,
+            SoundCue::Rub,
+            SoundCue::Drop,
+            SoundCue::Sleep,
+        ] {
+            let squeak = synthesize_cue_for_species(cue, 1.0, VoiceSpecies::Squeak);
+            let cat = synthesize_cue_for_species(cue, 1.0, VoiceSpecies::Cat);
+            let dog = synthesize_cue_for_species(cue, 1.0, VoiceSpecies::Dog);
+            let peak = squeak.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+            assert!(squeak.iter().all(|v| v.is_finite()));
+            assert!(peak > 0.05 && peak <= 0.5, "cue {cue:?} peak={peak}");
+            assert_ne!(squeak, cat, "Squeak vs Cat must differ for {cue:?}");
+            assert_ne!(squeak, dog, "Squeak vs Dog must differ for {cue:?}");
+        }
+
+        let purr = synthesize_squeak_purr_loop(1.0);
+        let roll = synthesize_squeak_roll_loop(1.0);
+        let sleep = synthesize_squeak_sleep_loop(1.0);
+        assert!(!purr.is_empty() && !roll.is_empty() && !sleep.is_empty());
+        for loop_pcm in [&purr, &roll, &sleep] {
+            assert!(loop_pcm.iter().all(|v| v.is_finite() && v.abs() <= 0.5));
+        }
+        assert_ne!(purr, synthesize_purr_loop(1.0));
+        assert_ne!(purr, synthesize_dog_pant_loop(1.0));
+        assert_ne!(roll, synthesize_roll_loop(1.0));
+        assert_ne!(sleep, synthesize_sleep_loop(1.0));
+    }
+
     #[test]
     fn worker_caches_pack_wav_bytes_and_falls_back_to_synthesis() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1794,7 +2147,7 @@ mod tests {
         let AudioPayload::WavBytes(bytes) = resolve_worker_payload(
             SoundCue::Meow,
             Some(0.8),
-            false,
+            VoiceSpecies::Cat,
             Some(&wav),
             1.0,
             &mut cache,
@@ -1807,7 +2160,7 @@ mod tests {
         let AudioPayload::WavBytes(cached) = resolve_worker_payload(
             SoundCue::Meow,
             Some(0.8),
-            false,
+            VoiceSpecies::Cat,
             Some(&wav),
             1.0,
             &mut cache,
@@ -1820,7 +2173,7 @@ mod tests {
         let AudioPayload::SynthPcm(pcm) = resolve_worker_payload(
             SoundCue::Meow,
             Some(0.8),
-            true,
+            VoiceSpecies::Dog,
             Some(&missing),
             1.0,
             &mut cache,

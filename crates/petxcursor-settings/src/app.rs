@@ -1,14 +1,15 @@
 use crate::fonts;
 use crate::i18n::Lang;
 use crate::ipc_client::SettingsIpcBridge;
-use crate::preview::{render_coat_avatar_image, PetPreviewState};
+use crate::preview::{render_style_avatar_image, PetPreviewState};
 use crate::theme::{layout, palette};
 use crate::widgets::{
     centered_column, coat_avatar_button, compact_pill_button, draw_cat_logo_mark,
     ghost_circle_button, ghost_circle_button_tinted, hairline_section, header_pill_button,
-    paint_circular_avatar, paint_close_icon, paint_speaker_icon, paint_truncated_text, pill_button,
-    pointer_style_picker, segmented_control, segmented_control_sized, segmented_control_width,
-    studio_slider, studio_text_input, studio_toggle, AvatarRingState,
+    paint_circular_avatar, paint_close_icon, paint_speaker_icon, paint_trash_icon,
+    paint_truncated_text, pill_button, pointer_style_picker, segmented_control,
+    segmented_control_sized, segmented_control_width, studio_slider, studio_text_input,
+    studio_toggle, AvatarRingState,
 };
 use crate::SoundAuditionCallback;
 use egui::{
@@ -22,13 +23,15 @@ use petxcursor_core::config::{
 use petxcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
-    builtin_pack_light, export_pack_template, format_pack_error, import_pack_to_dir,
-    list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack, PackSummary,
-    BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID,
-    BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+    builtin_pack_light, delete_pack_from_dir, export_pack_template, format_pack_error,
+    import_pack_to_dir, list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack,
+    PackSummary, RigVoice, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
+    BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{apply_app_icon_png, Autostart, PlatformAutostart};
-use petxcursor_render::{pixmap_to_straight_rgba, render_pack_app_icon_pixmap, ProceduralCoat};
+use petxcursor_render::{
+    pixmap_to_straight_rgba, render_pack_app_icon_pixmap, ProceduralCoat, ProceduralStyle,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,7 +52,7 @@ enum StudioView {
 #[derive(Debug, Clone)]
 enum FeedbackBanner {
     Success(String),
-    Error(Vec<String>),
+    Error { title: String, lines: Vec<String> },
 }
 
 /// Main `eframe::App` powering the warm minimalist `--settings` studio window.
@@ -73,6 +76,7 @@ pub struct SettingsApp {
     autostart: Option<PlatformAutostart>,
     autostart_status_note: Option<String>,
     feedback: Option<FeedbackBanner>,
+    pending_delete_pack_id: Option<String>,
     hotkey_draft: String,
     hotkey_valid: bool,
     blacklist_draft: String,
@@ -129,6 +133,7 @@ impl SettingsApp {
             autostart,
             autostart_status_note: None,
             feedback: None,
+            pending_delete_pack_id: None,
             hotkey_draft,
             hotkey_valid: true,
             blacklist_draft: String::new(),
@@ -182,6 +187,7 @@ impl SettingsApp {
         self.packs = list_all_pack_summaries(self.packs_dir.as_deref());
         self.icon_textures.clear();
         self.app_icon_textures.clear();
+        self.last_applied_app_icon_pack_id = None;
     }
 
     fn select_pack(&mut self, pack_id: &str) {
@@ -217,6 +223,7 @@ impl SettingsApp {
 
     fn handle_import_path(&mut self, source: &Path) {
         let lang = self.lang();
+        self.pending_delete_pack_id = None;
         let target_dir = self
             .packs_dir
             .clone()
@@ -226,6 +233,8 @@ impl SettingsApp {
                 let pack_id = summary.meta.id.clone();
                 let display_name = pack_display_name(&summary, lang);
                 info!(pack_id = %pack_id, source = %source.display(), "imported custom PetPack v1");
+                self.icon_textures.remove(&pack_id);
+                self.app_icon_textures.remove(&pack_id);
                 self.refresh_pack_list();
                 self.active_pack = load_pack_for_preview(&pack_id, self.packs_dir.as_deref());
                 self.preview.invalidate_render_cache();
@@ -247,9 +256,73 @@ impl SettingsApp {
                 warn!(source = %source.display(), error = %err, "pet pack import validation failed");
                 let lines = format_pack_error(&err, lang.is_zh());
                 self.active_view = StudioView::Packs;
-                self.feedback = Some(FeedbackBanner::Error(lines));
+                self.feedback = Some(FeedbackBanner::Error {
+                    title: lang
+                        .t("宠物包校验失败", "Pack validation failed")
+                        .to_string(),
+                    lines,
+                });
             }
         }
+    }
+
+    fn handle_delete_pack(&mut self, pack_id: &str) {
+        let lang = self.lang();
+        let Some(packs_dir) = self.packs_dir.clone() else {
+            self.pending_delete_pack_id = None;
+            return;
+        };
+        let Some(summary) = self
+            .packs
+            .iter()
+            .find(|summary| !summary.builtin && summary.meta.id == pack_id)
+            .cloned()
+        else {
+            self.pending_delete_pack_id = None;
+            return;
+        };
+        let display_name = pack_display_name(&summary, lang);
+        match delete_pack_from_dir(pack_id, &packs_dir) {
+            Ok(()) => {
+                info!(pack_id = %pack_id, "deleted custom PetPack v1");
+                let active_changed = self.config.active_pack_id == pack_id;
+                let icon_changed = self.config.app_icon_pack_id.as_deref() == Some(pack_id);
+                if active_changed {
+                    self.config.active_pack_id = BUILTIN_BLACK_CAT_ID.to_string();
+                }
+                if icon_changed {
+                    self.config.app_icon_pack_id = None;
+                }
+                self.icon_textures.remove(pack_id);
+                self.app_icon_textures.remove(pack_id);
+                self.refresh_pack_list();
+                if active_changed {
+                    self.active_pack = load_pack_for_preview(
+                        &self.config.active_pack_id,
+                        self.packs_dir.as_deref(),
+                    );
+                    self.preview.invalidate_render_cache();
+                }
+                if active_changed || icon_changed {
+                    self.on_config_changed(true);
+                }
+                self.ipc.send(&SettingsToMain::ReloadPacks { select: None });
+                self.feedback = Some(FeedbackBanner::Success(if lang.is_zh() {
+                    format!("已删除：{display_name}")
+                } else {
+                    format!("Deleted: {display_name}")
+                }));
+            }
+            Err(err) => {
+                warn!(pack_id = %pack_id, error = %err, "failed to delete custom PetPack v1");
+                let lines = format_pack_error(&err, lang.is_zh());
+                self.feedback = Some(FeedbackBanner::Error {
+                    title: lang.t("删除失败", "Delete failed").to_string(),
+                    lines,
+                });
+            }
+        }
+        self.pending_delete_pack_id = None;
     }
 
     fn handle_export_template(&mut self) {
@@ -280,7 +353,12 @@ impl SettingsApp {
             }
             Err(err) => {
                 let lines = format_pack_error(&err, lang.is_zh());
-                self.feedback = Some(FeedbackBanner::Error(lines));
+                self.feedback = Some(FeedbackBanner::Error {
+                    title: lang
+                        .t("宠物包校验失败", "Pack validation failed")
+                        .to_string(),
+                    lines,
+                });
             }
         }
     }
@@ -344,12 +422,23 @@ impl SettingsApp {
             return Some(tex.id());
         }
 
-        let color_img = if let Some(coat) = ProceduralCoat::from_pack_id(pack_id) {
-            render_coat_avatar_image(coat, 128)?
+        let summary_style = self
+            .packs
+            .iter()
+            .find(|summary| summary.meta.id == pack_id)
+            .and_then(ProceduralStyle::from_summary)
+            .or_else(|| ProceduralCoat::from_pack_id(pack_id).map(ProceduralStyle::from_coat));
+        let loaded = if summary_style.is_none() {
+            source_path.and_then(|path| load_pack(path).ok())
         } else {
-            let icon_frame = source_path
-                .and_then(|p| load_pack(p).ok())
-                .and_then(|p| p.icon)?;
+            None
+        };
+        let style = summary_style.or_else(|| loaded.as_ref().and_then(ProceduralStyle::from_pack));
+
+        let color_img = if let Some(style) = style {
+            render_style_avatar_image(style, 128)?
+        } else {
+            let icon_frame = loaded.and_then(|p| p.icon)?;
             ColorImage::from_rgba_premultiplied(
                 [icon_frame.width as usize, icon_frame.height as usize],
                 &icon_frame.premul_rgba,
@@ -1067,23 +1156,22 @@ impl SettingsApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        let is_dog = matches!(
-                                            self.config.active_pack_id.as_str(),
-                                            BUILTIN_SHIBA_YELLOW_ID | BUILTIN_SHIBA_BLACK_ID
-                                        );
+                                        let voice =
+                                            ProceduralStyle::from_pack(&self.active_pack)
+                                                .map(|style| style.profile.voice)
+                                                .unwrap_or(RigVoice::Cat);
+                                        let (meow_zh, meow_en, purr_zh, purr_en) = match voice {
+                                            RigVoice::Dog => ("汪叫", "Bark", "喘气", "Pant"),
+                                            RigVoice::Squeak => {
+                                                ("吱吱", "Squeak", "呼噜", "Chirp")
+                                            }
+                                            RigVoice::Cat => ("喵叫", "Meow", "呼噜", "Purr"),
+                                        };
                                         let cues = [
                                             (PetAction::Fall, "摔倒", "Fall"),
                                             (PetAction::Roll, "翻滚", "Roll"),
-                                            if is_dog {
-                                                (PetAction::Meow, "汪叫", "Bark")
-                                            } else {
-                                                (PetAction::Meow, "喵叫", "Meow")
-                                            },
-                                            if is_dog {
-                                                (PetAction::Purr, "喘气", "Pant")
-                                            } else {
-                                                (PetAction::Purr, "呼噜", "Purr")
-                                            },
+                                            (PetAction::Meow, meow_zh, meow_en),
+                                            (PetAction::Purr, purr_zh, purr_en),
                                             (PetAction::PawLeft, "拍爪", "Pat"),
                                         ];
                                         for (action, zh, en) in cues {
@@ -1546,6 +1634,7 @@ impl SettingsApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if pill_button(ui, lang.t("刷新", "Refresh"), false).clicked() {
+                                self.pending_delete_pack_id = None;
                                 self.refresh_pack_list();
                             }
                         });
@@ -1602,7 +1691,7 @@ impl SettingsApp {
                                         });
                                     });
                             }
-                            FeedbackBanner::Error(lines) => {
+                            FeedbackBanner::Error { title, lines } => {
                                 egui::Frame::NONE
                                     .fill(palette::ERROR_BG)
                                     .corner_radius(CornerRadius::same(14))
@@ -1611,14 +1700,9 @@ impl SettingsApp {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(
-                                                    lang.t(
-                                                        "宠物包校验失败",
-                                                        "Pack validation failed",
-                                                    ),
-                                                )
-                                                .strong()
-                                                .color(palette::ERROR_FG),
+                                                RichText::new(title)
+                                                    .strong()
+                                                    .color(palette::ERROR_FG),
                                             );
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1657,13 +1741,32 @@ impl SettingsApp {
                         self.feedback = None;
                     }
 
+                    if self.pending_delete_pack_id.as_deref().is_some_and(|id| {
+                        !self
+                            .packs
+                            .iter()
+                            .any(|summary| !summary.builtin && summary.meta.id == id)
+                    }) {
+                        self.pending_delete_pack_id = None;
+                    }
+                    if self.pending_delete_pack_id.is_some()
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        self.pending_delete_pack_id = None;
+                        ui.ctx().request_repaint();
+                    }
+
                     ui.add_space(10.0);
 
                     // Borderless warm studio pack grid (2 columns, uniform 14px gap).
                     let summaries = self.packs.clone();
                     let active_id = self.config.active_pack_id.clone();
                     let effective_icon_id = self.config.effective_app_icon_pack_id().to_string();
+                    let pending_delete_id = self.pending_delete_pack_id.clone();
                     let mut clicked_set_icon: Option<String> = None;
+                    let mut clicked_delete: Option<String> = None;
+                    let mut confirm_delete: Option<String> = None;
+                    let mut cancel_delete = false;
                     let gap = 14.0_f32;
                     let tile_w = ((max_w - gap) * 0.5).max(260.0);
                     let tile_h = 94.0_f32;
@@ -1676,13 +1779,15 @@ impl SettingsApp {
                             for summary in row_pair {
                                 let is_active = summary.meta.id == active_id;
                                 let is_app_icon = summary.meta.id == effective_icon_id;
+                                let is_confirming_delete = !summary.builtin
+                                    && pending_delete_id.as_deref()
+                                        == Some(summary.meta.id.as_str());
                                 let tex = self.ensure_pack_avatar(
                                     ui.ctx(),
                                     &summary.meta.id,
                                     summary.source_path.as_deref(),
                                 );
-                                let is_3d =
-                                    ProceduralCoat::from_pack_id(&summary.meta.id).is_some();
+                                let is_3d = summary.is_procedural();
 
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(tile_w, tile_h),
@@ -1690,7 +1795,9 @@ impl SettingsApp {
                                 );
                                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                                let bg = if is_active {
+                                let bg = if is_confirming_delete {
+                                    Color32::from_rgb(0xFA, 0xF3, 0xF2)
+                                } else if is_active {
                                     palette::PAPER
                                 } else if resp.is_pointer_button_down_on() {
                                     palette::WARM_HOVER
@@ -1716,14 +1823,30 @@ impl SettingsApp {
                                     },
                                 );
 
-                                // Optically centered, safely truncated name & metadata.
-                                let text_x = rect.min.x + 94.0;
+                                // Right-aligned inline action pills all share `rect.center().y` and 26px height,
+                                // keeping the primary `设为图标` pill locked to one crisp column across all cards.
+                                let pill_h = 26.0_f32;
+                                let action_gap = 8.0_f32;
                                 let badge_w = if lang.is_zh() { 68.0 } else { 66.0 };
-                                let right_reserve = 26.0 + badge_w;
-                                let text_max_w = (rect.max.x - right_reserve - text_x).max(60.0);
+                                let delete_d = pill_h;
+                                let confirm_w = if lang.is_zh() { 68.0 } else { 64.0 };
+                                let cancel_w = if lang.is_zh() { 48.0 } else { 54.0 };
+
+                                let text_x = rect.min.x + 94.0;
+                                let right_reserve = if is_confirming_delete {
+                                    26.0 + confirm_w + action_gap + cancel_w
+                                } else if !summary.builtin {
+                                    26.0 + badge_w + action_gap + delete_d
+                                } else {
+                                    26.0 + badge_w
+                                };
+                                let text_max_w = (rect.max.x - right_reserve - text_x).max(0.0);
 
                                 let name = pack_display_name(summary, lang);
-                                let subtitle = if is_3d {
+                                let subtitle = if is_confirming_delete {
+                                    lang.t("将移除本机宠物包文件", "Removes installed pack files")
+                                        .to_string()
+                                } else if is_3d {
                                     lang.t("3D 程序化 · 16 种动作", "3D Procedural · 16 actions")
                                         .to_string()
                                 } else {
@@ -1735,93 +1858,250 @@ impl SettingsApp {
                                     )
                                 };
 
-                                let name_font = fonts::semibold_font(15.0);
-                                let sub_font = egui::FontId::proportional(12.5);
-                                let name_h = ui
-                                    .painter()
-                                    .layout_no_wrap(name.clone(), name_font.clone(), palette::INK)
-                                    .size()
-                                    .y;
-                                let sub_h = ui
-                                    .painter()
-                                    .layout_no_wrap(
-                                        subtitle.clone(),
-                                        sub_font.clone(),
-                                        palette::INK_MUTED,
-                                    )
-                                    .size()
-                                    .y;
-                                let line_gap = 4.0_f32;
-                                let block_top = rect.center().y - (name_h + line_gap + sub_h) * 0.5;
-
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    egui::pos2(text_x, block_top),
-                                    egui::Align2::LEFT_TOP,
-                                    &name,
-                                    name_font,
-                                    palette::INK,
-                                    text_max_w,
-                                );
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    egui::pos2(text_x, block_top + name_h + line_gap),
-                                    egui::Align2::LEFT_TOP,
-                                    &subtitle,
-                                    sub_font,
-                                    palette::INK_MUTED,
-                                    text_max_w,
-                                );
-
-                                let badge_label = if is_app_icon {
-                                    lang.t("当前图标", "Logo")
-                                } else {
-                                    lang.t("设为图标", "Set logo")
-                                };
-                                let badge_rect = egui::Rect::from_center_size(
-                                    egui::pos2(rect.max.x - 16.0 - badge_w * 0.5, rect.center().y),
-                                    Vec2::new(badge_w, 26.0),
-                                );
-                                let badge_resp = ui
-                                    .interact(
-                                        badge_rect,
-                                        ui.scope_id().with(("pack_logo_btn", &summary.meta.id)),
-                                        egui::Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let badge_bg = if is_app_icon {
-                                    palette::AMBER
-                                } else if badge_resp.hovered() {
-                                    palette::WARM_HOVER
-                                } else {
-                                    Color32::from_rgb(0xE6, 0xE6, 0xE1)
-                                };
-                                ui.painter().rect_filled(
-                                    badge_rect,
-                                    CornerRadius::same(13),
-                                    badge_bg,
-                                );
-                                ui.painter().text(
-                                    badge_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    badge_label,
-                                    egui::FontId::proportional(11.5),
-                                    if is_app_icon || badge_resp.hovered() {
-                                        palette::INK
+                                if text_max_w >= 16.0 {
+                                    let name_font = fonts::semibold_font(15.0);
+                                    let sub_font = egui::FontId::proportional(12.5);
+                                    let name_h = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            name.clone(),
+                                            name_font.clone(),
+                                            palette::INK,
+                                        )
+                                        .size()
+                                        .y;
+                                    let sub_color = if is_confirming_delete {
+                                        palette::ERROR_FG
                                     } else {
                                         palette::INK_MUTED
-                                    },
-                                );
+                                    };
+                                    let sub_h = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            subtitle.clone(),
+                                            sub_font.clone(),
+                                            sub_color,
+                                        )
+                                        .size()
+                                        .y;
+                                    let line_gap = 4.0_f32;
+                                    let block_top =
+                                        rect.center().y - (name_h + line_gap + sub_h) * 0.5;
 
-                                if badge_resp.clicked() {
-                                    clicked_set_icon = Some(summary.meta.id.clone());
-                                } else if resp.clicked() && !is_active {
-                                    clicked_pack = Some(summary.meta.id.clone());
+                                    paint_truncated_text(
+                                        ui.painter(),
+                                        egui::pos2(text_x, block_top),
+                                        egui::Align2::LEFT_TOP,
+                                        &name,
+                                        name_font,
+                                        palette::INK,
+                                        text_max_w,
+                                    );
+                                    paint_truncated_text(
+                                        ui.painter(),
+                                        egui::pos2(text_x, block_top + name_h + line_gap),
+                                        egui::Align2::LEFT_TOP,
+                                        &subtitle,
+                                        sub_font,
+                                        sub_color,
+                                        text_max_w,
+                                    );
+                                }
+
+                                if is_confirming_delete {
+                                    let confirm_rect = egui::Rect::from_center_size(
+                                        egui::pos2(
+                                            rect.max.x - 16.0 - confirm_w * 0.5,
+                                            rect.center().y,
+                                        ),
+                                        Vec2::new(confirm_w, pill_h),
+                                    );
+                                    let cancel_rect = egui::Rect::from_center_size(
+                                        egui::pos2(
+                                            confirm_rect.min.x - action_gap - cancel_w * 0.5,
+                                            rect.center().y,
+                                        ),
+                                        Vec2::new(cancel_w, pill_h),
+                                    );
+                                    let confirm_resp = ui
+                                        .interact(
+                                            confirm_rect,
+                                            ui.scope_id()
+                                                .with(("pack_delete_confirm", &summary.meta.id)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let cancel_resp = ui
+                                        .interact(
+                                            cancel_rect,
+                                            ui.scope_id()
+                                                .with(("pack_delete_cancel", &summary.meta.id)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                    let cancel_bg = if cancel_resp.hovered() {
+                                        palette::WARM_HOVER
+                                    } else {
+                                        Color32::from_rgb(0xE6, 0xE6, 0xE1)
+                                    };
+                                    ui.painter().rect_filled(
+                                        cancel_rect,
+                                        CornerRadius::same(13),
+                                        cancel_bg,
+                                    );
+                                    ui.painter().text(
+                                        cancel_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        lang.t("取消", "Cancel"),
+                                        egui::FontId::proportional(11.5),
+                                        if cancel_resp.hovered() {
+                                            palette::INK
+                                        } else {
+                                            palette::INK_SUBTLE
+                                        },
+                                    );
+
+                                    let confirm_bg = if confirm_resp.hovered() {
+                                        Color32::from_rgb(0xEC, 0xCE, 0xCB)
+                                    } else {
+                                        palette::ERROR_BG
+                                    };
+                                    ui.painter().rect_filled(
+                                        confirm_rect,
+                                        CornerRadius::same(13),
+                                        confirm_bg,
+                                    );
+                                    ui.painter().text(
+                                        confirm_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        lang.t("确认删除", "Delete"),
+                                        egui::FontId::proportional(11.5),
+                                        palette::ERROR_FG,
+                                    );
+
+                                    if confirm_resp.clicked() {
+                                        confirm_delete = Some(summary.meta.id.clone());
+                                    } else if cancel_resp.clicked() || resp.clicked() {
+                                        cancel_delete = true;
+                                    }
+                                } else {
+                                    let badge_label = if is_app_icon {
+                                        lang.t("当前图标", "Logo")
+                                    } else {
+                                        lang.t("设为图标", "Set logo")
+                                    };
+                                    let badge_rect = egui::Rect::from_center_size(
+                                        egui::pos2(
+                                            rect.max.x - 16.0 - badge_w * 0.5,
+                                            rect.center().y,
+                                        ),
+                                        Vec2::new(badge_w, pill_h),
+                                    );
+                                    let badge_resp = ui
+                                        .interact(
+                                            badge_rect,
+                                            ui.scope_id().with(("pack_logo_btn", &summary.meta.id)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let badge_bg = if is_app_icon {
+                                        palette::AMBER
+                                    } else if badge_resp.hovered() {
+                                        palette::WARM_HOVER
+                                    } else {
+                                        Color32::from_rgb(0xE6, 0xE6, 0xE1)
+                                    };
+                                    ui.painter().rect_filled(
+                                        badge_rect,
+                                        CornerRadius::same(13),
+                                        badge_bg,
+                                    );
+                                    ui.painter().text(
+                                        badge_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        badge_label,
+                                        egui::FontId::proportional(11.5),
+                                        if is_app_icon || badge_resp.hovered() {
+                                            palette::INK
+                                        } else {
+                                            palette::INK_MUTED
+                                        },
+                                    );
+
+                                    let mut delete_clicked = false;
+                                    if !summary.builtin {
+                                        let delete_rect = egui::Rect::from_center_size(
+                                            egui::pos2(
+                                                badge_rect.min.x - action_gap - delete_d * 0.5,
+                                                rect.center().y,
+                                            ),
+                                            Vec2::splat(delete_d),
+                                        );
+                                        let delete_resp = ui
+                                            .interact(
+                                                delete_rect,
+                                                ui.scope_id()
+                                                    .with(("pack_delete_btn", &summary.meta.id)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(
+                                                lang.t("删除已导入宠物", "Delete imported pet"),
+                                            );
+                                        let delete_bg = if delete_resp.hovered() {
+                                            palette::ERROR_BG
+                                        } else {
+                                            Color32::from_rgb(0xE6, 0xE6, 0xE1)
+                                        };
+                                        ui.painter().circle_filled(
+                                            delete_rect.center(),
+                                            delete_d * 0.5,
+                                            delete_bg,
+                                        );
+                                        paint_trash_icon(
+                                            ui.painter(),
+                                            delete_rect.center(),
+                                            5.5,
+                                            if delete_resp.hovered() {
+                                                palette::ERROR_FG
+                                            } else {
+                                                palette::INK_MUTED
+                                            },
+                                        );
+                                        delete_clicked = delete_resp.clicked();
+                                    }
+
+                                    if delete_clicked {
+                                        clicked_delete = Some(summary.meta.id.clone());
+                                    } else if badge_resp.clicked() {
+                                        clicked_set_icon = Some(summary.meta.id.clone());
+                                        cancel_delete = true;
+                                    } else if resp.clicked() {
+                                        cancel_delete = true;
+                                        if !is_active {
+                                            clicked_pack = Some(summary.meta.id.clone());
+                                        }
+                                    }
                                 }
                             }
                         });
                     }
 
+                    let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
+                    if let Some(pack_id) = confirm_delete {
+                        self.handle_delete_pack(&pack_id);
+                        ui.ctx().request_repaint();
+                    } else if let Some(pack_id) = clicked_delete {
+                        self.pending_delete_pack_id = Some(pack_id);
+                        self.feedback = None;
+                        ui.ctx().request_repaint();
+                    } else if (cancel_delete || primary_clicked)
+                        && self.pending_delete_pack_id.is_some()
+                    {
+                        self.pending_delete_pack_id = None;
+                        ui.ctx().request_repaint();
+                    }
                     if let Some(pack_id) = clicked_set_icon {
                         self.config.app_icon_pack_id = Some(pack_id);
                         self.on_config_changed(true);
@@ -1896,10 +2176,15 @@ impl eframe::App for SettingsApp {
                         bottom: 22,
                     }),
             )
-            .show(ui, |ui| match self.active_view {
-                StudioView::Stage => self.render_stage_view(ui),
-                StudioView::Settings => self.render_settings_view(ui),
-                StudioView::Packs => self.render_packs_view(ui),
+            .show(ui, |ui| {
+                if self.active_view != StudioView::Packs {
+                    self.pending_delete_pack_id = None;
+                }
+                match self.active_view {
+                    StudioView::Stage => self.render_stage_view(ui),
+                    StudioView::Settings => self.render_settings_view(ui),
+                    StudioView::Packs => self.render_packs_view(ui),
+                }
             });
     }
 
@@ -2238,5 +2523,33 @@ mod tests {
         assert!(!is_valid_hotkey_spec(""));
         assert!(!is_valid_hotkey_spec("Ctrl+Alt"));
         assert!(!is_valid_hotkey_spec("Ctrl+InvalidKey"));
+    }
+
+    #[test]
+    fn rig_only_pack_resolves_for_window_icon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pack_dir = dir.path().join("custom-rig-hamster");
+        std::fs::create_dir_all(&pack_dir).expect("mkdir rig pack");
+        std::fs::write(
+            pack_dir.join("pack.toml"),
+            r##"schema_version = 1
+
+[meta]
+id = "custom-rig-hamster"
+name = "Golden Hamster"
+
+[rig]
+preset = "hamster"
+fur = "#D99242"
+voice = "squeak"
+"##,
+        )
+        .expect("write rig manifest");
+
+        let icon = build_window_icon_data("custom-rig-hamster", Some(dir.path()))
+            .expect("custom rig window icon");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 32));
     }
 }

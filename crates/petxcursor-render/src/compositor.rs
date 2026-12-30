@@ -1,7 +1,8 @@
 use crate::cursor_draw::{draw_cursor, CursorDrawParams};
 use crate::effects::{draw_effects, PositionedEffect};
 use crate::rig3d::{
-    draw_click_ripple, draw_distant_hotspot_dot, ProceduralCoat, Rig3dOptions, Rig3dRenderer,
+    draw_click_ripple, draw_distant_hotspot_dot, ProceduralCoat, ProceduralStyle, Rig3dOptions,
+    Rig3dRenderer,
 };
 use crate::skeleton3d::SkeletonDebug;
 use petxcursor_core::controller::ClickRipple;
@@ -227,6 +228,16 @@ impl Compositor {
         pose: &CatPose,
         req: &ProceduralRenderRequest,
     ) -> Result<PixmapRef<'_>, RenderError> {
+        self.render_procedural_with_style(pose, req, None)
+    }
+
+    /// Renders a procedural 3D frame with an optional custom `[rig]` style.
+    pub fn render_procedural_with_style(
+        &mut self,
+        pose: &CatPose,
+        req: &ProceduralRenderRequest,
+        custom_style: Option<ProceduralStyle>,
+    ) -> Result<PixmapRef<'_>, RenderError> {
         let (lw, lh) = req.logical_size;
         if lw == 0 || lh == 0 || lw > MAX_LOGICAL_CANVAS_SIZE || lh > MAX_LOGICAL_CANVAS_SIZE {
             return Err(RenderError::InvalidCanvasSize(lw, lh));
@@ -285,7 +296,9 @@ impl Compositor {
             debug_bones: req.debug_bones,
             view_bounds: Some([0.0, 0.0, lw as f32, lh as f32]),
         };
-        let skel_debug = self.rig3d.draw(pixmap, pose, &opts);
+        let skel_debug = self
+            .rig3d
+            .draw_with_style(pixmap, pose, &opts, custom_style);
         self.last_skeleton = Some(skel_debug);
 
         // 3. Fade the complete cat frame before compositing cursor layers so pointers stay crisp.
@@ -514,7 +527,10 @@ mod tests {
     use petxcursor_core::pointer_physics::PointerPhysicsSnapshot;
     use petxcursor_core::state_machine::{OverlayEffect, PetAction};
     use petxcursor_core::Direction8;
-    use petxcursor_pack::{builtin_pack, BUILTIN_BLACK_CAT_ID};
+    use petxcursor_pack::{
+        builtin_pack, CoatPattern, EarShape, RigPreset, RigSpec, RigVoice, TailShape,
+        BUILTIN_BLACK_CAT_ID,
+    };
 
     #[test]
     fn compositor_reuses_pixmap_and_renders_valid_premultiplied_pixels() {
@@ -988,6 +1004,156 @@ mod tests {
             under != baseline,
             "under-pet cursor should remain visible outside the cat silhouette"
         );
+    }
+
+    fn custom_procedural_req(
+        logical_size: (u32, u32),
+        pet_pos: Vec2,
+        pet_scale: f32,
+        fx: bool,
+    ) -> ProceduralRenderRequest {
+        ProceduralRenderRequest {
+            logical_size,
+            dpi_scale: 1.0,
+            pet_pos,
+            pet_scale,
+            coat: ProceduralCoat::Black,
+            outline: true,
+            rim: true,
+            shadow: true,
+            fx,
+            debug_bones: false,
+            pet_opacity: PetOpacityParams::default(),
+            under_pet_cursor: None,
+            cursor_overlay: None,
+            distant_hotspot: None,
+            click_ripples: Vec::new(),
+        }
+    }
+
+    fn assert_valid_premul(frame: &PixmapRef<'_>, min_visible: usize) -> usize {
+        let mut visible = 0usize;
+        for px in frame.data().as_chunks::<4>().0 {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+            if px[3] > 32 {
+                visible += 1;
+            }
+        }
+        assert!(
+            visible >= min_visible,
+            "expected at least {min_visible} visible pixels, got {visible}"
+        );
+        visible
+    }
+
+    fn hamster_style(blush: Option<&str>) -> ProceduralStyle {
+        ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            voice: Some(RigVoice::Squeak),
+            ear_shape: Some(EarShape::Round),
+            tail_shape: Some(TailShape::Pom),
+            cheek_blush: blush.map(str::to_string),
+            ..RigSpec::default()
+        })
+    }
+
+    #[test]
+    fn custom_rig_renders_hamster_round_pom_blush_and_squeak_bubble_cleanly() {
+        use petxcursor_core::clips::{eval_clip, ClipId, DEFAULT_PAW_YAW};
+
+        let style = hamster_style(Some("#F2A6A0"));
+        let mut pose = eval_clip(ClipId::Meow, 0.45, DEFAULT_PAW_YAW);
+        pose.root.yaw = DEFAULT_PAW_YAW;
+        pose.fx.meow = 1.0;
+        pose.fx.loud = 0.9;
+        pose.fx.boil = 0.35;
+        pose.fx.phase = 0.4;
+
+        let mut compositor = Compositor::new();
+        let with_fx = custom_procedural_req((300, 300), Vec2::new(150.0, 205.0), 1.35, true);
+        let frame = compositor
+            .render_procedural_with_style(&pose, &with_fx, Some(style))
+            .expect("custom hamster render");
+        assert_valid_premul(&frame, 2_000);
+        let with_fx_pixels = frame.data().to_vec();
+        assert!(compositor.last_skeleton().is_some());
+
+        let no_fx = custom_procedural_req((300, 300), Vec2::new(150.0, 205.0), 1.35, false);
+        let baseline = compositor
+            .render_procedural_with_style(&pose, &no_fx, Some(style))
+            .expect("custom hamster baseline render");
+        let baseline_pixels = baseline.data().to_vec();
+        let mut bubble_pixels = 0usize;
+        for y in 0..130usize {
+            for x in 0..300usize {
+                let i = (y * 300 + x) * 4;
+                if with_fx_pixels[i..i + 4] != baseline_pixels[i..i + 4]
+                    && with_fx_pixels[i + 3] > 8
+                {
+                    bubble_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            bubble_pixels > 250,
+            "expected a visible SQUEAK speech cloud, changed pixels={bubble_pixels}"
+        );
+
+        let mut no_blush_style = style;
+        no_blush_style.cheek_blush = None;
+        let no_blush_data = compositor
+            .render_procedural_with_style(&pose, &no_fx, Some(no_blush_style))
+            .expect("custom hamster without blush")
+            .data()
+            .to_vec();
+        let blush_pixels = baseline_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(no_blush_data.as_chunks::<4>().0.iter())
+            .filter(|(with_blush, without_blush)| with_blush != without_blush)
+            .count();
+        assert!(
+            blush_pixels > 20,
+            "expected cheek blush to change visible pixels, changed={blush_pixels}"
+        );
+    }
+
+    #[test]
+    fn custom_rig_long_ears_and_hidden_tail_render_in_direct_renderer() {
+        use petxcursor_core::clips::{eval_clip, ClipId, DEFAULT_PAW_YAW};
+
+        let style = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Cat,
+            voice: Some(RigVoice::Cat),
+            ear_shape: Some(EarShape::Long),
+            ear_height: Some(32.0),
+            tail_shape: Some(TailShape::None),
+            tail_len: Some(0.0),
+            pattern: Some(CoatPattern::Solid),
+            cheek_blush: Some("#F2A6A0".to_string()),
+            ..RigSpec::default()
+        });
+        let mut pose = eval_clip(ClipId::Sit, 0.25, DEFAULT_PAW_YAW);
+        pose.root.yaw = DEFAULT_PAW_YAW;
+        let opts = Rig3dOptions {
+            x: 130.0,
+            y: 195.0,
+            scale: 1.2,
+            dpi_scale: 1.0,
+            coat: ProceduralCoat::Black,
+            outline: true,
+            rim: true,
+            shadow: true,
+            fx: true,
+            debug_bones: false,
+            view_bounds: Some([0.0, 0.0, 260.0, 260.0]),
+        };
+        let mut pm = Pixmap::new(260, 260).expect("pixmap");
+        let mut renderer = Rig3dRenderer::new();
+        let debug = renderer.draw_with_style(&mut pm, &pose, &opts, Some(style));
+        assert_eq!(debug.tail.len(), 14);
+        assert_valid_premul(&pm.as_ref(), 1_500);
     }
 
     #[test]

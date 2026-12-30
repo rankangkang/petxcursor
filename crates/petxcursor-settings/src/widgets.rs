@@ -898,6 +898,31 @@ pub fn paint_close_icon(painter: &Painter, center: Pos2, r: f32, color: Color32)
     );
 }
 
+/// Crisp vector trash-can icon for destructive pack actions.
+pub fn paint_trash_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    let s = r / 6.0;
+    let st = Stroke::new((1.5 * s).max(1.3), color);
+    let p = |x: f32, y: f32| Pos2::new(center.x + x * s, center.y + y * s);
+
+    painter.line_segment([p(-4.2, -3.0), p(4.2, -3.0)], st);
+    painter.line_segment([p(-1.6, -5.0), p(1.6, -5.0)], st);
+    painter.line_segment([p(-1.6, -5.0), p(-1.6, -3.0)], st);
+    painter.line_segment([p(1.6, -5.0), p(1.6, -3.0)], st);
+    painter.add(Shape::line(
+        vec![
+            p(-3.2, -3.0),
+            p(-2.6, 4.4),
+            p(-1.8, 5.4),
+            p(1.8, 5.4),
+            p(2.6, 4.4),
+            p(3.2, -3.0),
+        ],
+        st,
+    ));
+    painter.line_segment([p(-1.0, -1.2), p(-0.8, 3.2)], st);
+    painter.line_segment([p(1.0, -1.2), p(0.8, 3.2)], st);
+}
+
 /// Vector speaker icon (sound on waves or muted X).
 pub fn paint_speaker_icon(painter: &Painter, center: Pos2, r: f32, color: Color32, muted: bool) {
     let s = r / 9.0;

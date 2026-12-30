@@ -10,6 +10,7 @@ pub use app_icon::{
     pixmap_to_straight_rgba, render_pack_app_icon_ico, render_pack_app_icon_pixmap,
     render_pack_app_icon_png, render_paw_mark_pixmap, render_sprite_app_icon_pixmap,
     render_studio_app_icon_ico, render_studio_app_icon_pixmap, render_studio_app_icon_png,
+    render_studio_style_app_icon_pixmap,
 };
 pub use compositor::{
     rgba_to_bgra_in_place, Compositor, PetOpacityParams, ProceduralRenderRequest, RenderError,
@@ -18,10 +19,11 @@ pub use compositor::{
 pub use cursor_draw::{draw_cursor, CursorDrawParams};
 pub use effects::{draw_effects, PositionedEffect};
 pub use rig3d::{
-    draw_click_ripple, draw_distant_hotspot_dot, CoatPalette, ProceduralCoat, Rig3dOptions,
-    Rig3dRenderer,
+    draw_click_ripple, draw_distant_hotspot_dot, CoatPalette, ProceduralCoat, ProceduralStyle,
+    Rig3dOptions, Rig3dRenderer,
 };
 pub use skeleton3d::{
-    project_22, solve_skeleton, solve_skeleton_for_species, ProjectedPt, SkeletonDebug,
+    eval_ear_slice_for_profile, project_22, solve_skeleton, solve_skeleton_for_profile,
+    solve_skeleton_for_species, tail_radius_for_profile, ProjectedPt, RigProfile, SkeletonDebug,
     SolvedSkeleton, SpeciesRig, Vec3,
 };
