@@ -1,4 +1,4 @@
-# PetPack v1 Specification Reference
+# PetPack v1 & v2 Specification Reference
 
 Verified directly against `crates/petxcursor-pack/src/manifest.rs`, `loader.rs`, `atlas.rs`, `crates/petxcursor-render/src/rig3d.rs`, `skeleton3d.rs`, `app_icon.rs`, `crates/petxcursor-core/src/state_machine.rs`, and `crates/petxcursor-app/src/audio.rs`.
 
@@ -10,7 +10,7 @@ A pack can be loaded from either:
 
 ```text
 my-rig-pet/                        # Track 1: 3D procedural rig
-├── pack.toml                      # [meta] + [rig] (UTF-8 TOML, schema_version = 1)
+├── pack.toml                      # [meta] + [rig] (UTF-8 TOML, schema_version = 1 or 2)
 └── sounds/                        # Optional WAV / OGG / MP3 overrides
     └── meow.ogg
 
@@ -27,12 +27,12 @@ On import into **petxcursor**, validated packs are installed to `<data_local_dir
 
 ## 2. Two-Track Architecture & Minimal Manifests
 
-PetPack v1 has two runtime tracks:
+PetPack v1 and v2 have two runtime tracks:
 
 | Track | Required content | Runtime | Best for |
 | :--- | :--- | :--- | :--- |
-| **Track 1 — 3D Procedural Rig Pack** | `[meta]` + `[rig]` | Native 60 FPS 3D vector engine (`Rig3dRenderer` + `CatController`) | Quadrupeds, soft round animals, and mascots |
-| **Track 2 — 2D Sprite Sheet Pack** | `[meta]` + `[sheets.*]` + `idle` & `walk` animations | Pre-baked sprite compositor | Arbitrary non-quadrupeds, custom shapes, anime/mecha/pixel styles |
+| **Track 1 — 3D Procedural Rig Pack** | `[meta]` + `[rig]` | Native 60 FPS 3D vector engine (`Rig3dRenderer` + `CatController`) | `quadruped`, `critter`, and `floater` archetypes; soft animals, birds, floating spirits, slimes, and composable mascots |
+| **Track 2 — 2D Sprite Sheet Pack** | `[meta]` + `[sheets.*]` + `idle` & `walk` animations | Pre-baked sprite compositor | Pixel art, hand-drawn 2D illustration, anime/mecha styles, and exotic topologies such as snakes or octopuses |
 
 ### 2A. Track 2 — 2D Sprite Sheet Pack (`[sheets]` + `[animations]`)
 
@@ -95,11 +95,11 @@ loop = true
 
 `idle` + `walk` alone is strictly for format smoke tests. A real ship-ready 2D pack should provide distinct poses (10+ rows) instead of warping one static cutout. Even with many frames and `4_dir`/`8_dir` rows, a pre-baked sprite pack cannot match Track 1's continuous 360° vector turning, live leg IK, gaze tracking, or live 3D avatar.
 
-### 2B. 3D Procedural Rig Pack (`[rig]`)
+### 2B. PetPack v1 3D Rig (`[rig]`, `schema_version = 1`)
 
 A `[rig]` table opens the native 60 FPS 3D vector path (`Rig3dRenderer` + `CatController`): 360° smooth turning, full 16+ animations (16 native clips plus drag alias), 2-bone leg IK, analytical ground shadow, live 3D avatar, auto-generated crisp studio app icon, and built-in `cat`/`dog`/`squeak` synthesized voices. It requires **zero art assets**. No `[sheets]`, `[animations]`, or `icon.png` are needed; `[sheets]` and `[animations]` are optional and are validated only when present and non-empty.
 
-**Anatomical boundary**: `[rig]` parameterizes one shared quadruped skeleton and gait (proportions, ear/tail silhouette, muzzle, coat pattern, palette, voice). It fits cats, dogs/shibas, foxes, red pandas, and similar 4-legged furry pets; fundamentally different body plans or locomotion (birds, fish, slimes, bipedal characters, authentic upright rodents, or arbitrary custom meshes) belong on Track 2 (`[sheets]`).
+**v1 anatomical boundary**: `schema_version = 1` parameterizes one shared quadruped skeleton and gait (proportions, ear/tail silhouette, muzzle, coat pattern, palette, voice). It fits cats, dogs/shibas, foxes, red pandas, and similar 4-legged furry pets. Section 2C adds `critter`/`floater` archetypes, composable parts, markings, custom faces, and secondary motion under `schema_version = 2`.
 
 Minimal rig pack:
 
@@ -123,7 +123,7 @@ All `[rig]` fields are optional. `preset` defaults to `"cat"`; omitted fields in
 #### Native Presets and Anatomy Fields
 
 `preset` allowed values: `"cat"`, `"shiba"`, `"mameshiba"`, `"hamster"` (default `"cat"`).
-`ear_shape` allowed values: `"pointed"`, `"shiba"`, `"round"`, `"long"`.
+`ear_shape` allowed values in v1: `"pointed"`, `"shiba"`, `"round"`, `"long"` (`"none"` is v2-only).
 `tail_shape` allowed values: `"cat"`, `"shiba"`, `"pom"`, `"none"`.
 `pattern` allowed values: `"solid"`, `"tabby"`, `"tuxedo"`, `"calico"`, `"urajiro"`, `"shiba_black"`.
 
@@ -181,6 +181,137 @@ The selected voice drives the synthesized cue bank (cat meow/purr, dog bark/pant
 - Unknown keys inside `[rig]` (for example `ear_shap`) are reported as warnings; `--strict` turns warnings into a non-zero exit so typos are caught.
 - The bundled [orange-cat-3d example](../examples/orange-cat-3d/pack.toml) is a complete, ready-to-import rig-only pack.
 
+### 2C. PetPack v2 3D Rig Specification (`[rig]`, `schema_version = 2`)
+
+`schema_version = 2` keeps every v1 field and adds three body archetypes, face overrides, composable 3D parts, surface markings, and secondary part motion.
+
+The exact v1/v2 boundary: if `schema_version = 1` and any of `archetype`, `walk_stance`, `cheek_puff`, `torso_pear`, `leg_scale`, `hide_front_limbs`, `ear_shape = "none"`, `[rig.face]`, non-empty `[[rig.parts]]`, or non-empty `[[rig.markings]]` is present, validation fails with a message to upgrade to `schema_version = 2`. Any value other than `1` or `2` is rejected.
+
+#### Archetypes, Stances, and Body Fields
+
+| Field | Type / valid values | Default and behavior |
+| :--- | :--- | :--- |
+| `archetype` | `"quadruped"` \| `"critter"` \| `"floater"` | `"quadruped"`. `critter` uses an upright/round torso with two front leg chains and two hind leg chains; `floater` removes all leg chains. |
+| `walk_stance` | `"scurry"` \| `"biped"` \| `"float"` \| `"bounce"` | `"scurry"` for `quadruped`/`critter`; `"float"` for `floater`. Intended pairings: quadruped → scurry; critter → scurry or biped; floater → float or bounce. An explicit value overrides the default. |
+| `cheek_puff` | finite `[0.0, 1.5]` | `0.0` quadruped/floater; `0.9` critter. Values `> 0.01` add two cheek ellipsoids and one cheek span. |
+| `torso_pear` | finite `[0.0, 1.5]` | `0.0` quadruped; `0.45` floater; `0.55` critter. |
+| `leg_scale` | finite `[0.35, 1.4]` | `1.0` quadruped/floater; `0.58` critter. |
+| `hide_front_limbs` | boolean | `false`. Hides the two front limb ellipsoid/spans while keeping the solved IK bones available for attached parts and paw effects. Ignored for legless `floater`. |
+| `ear_shape = "none"` | v2-only enum addition | Removes ear geometry (and its `14` normal / `26` hi-detail ellipsoids and `4` spans). |
+
+Archetype defaults apply before explicit `[rig]` overrides:
+
+- `critter`: `walk_stance = "scurry"`, `cheek_puff = 0.9`, `torso_pear = 0.55`, `leg_scale = 0.58`, `skull_radii = [26.5, 21.5, 22.0]`, `ear_shape = "round"`, `ear_height = 8.8`, `tail_shape = "pom"`, `tail_len = 9.5`, `tail_r0 = 4.2`, `tail_r1 = 4.6`, `has_muzzle = false`.
+- `floater`: `walk_stance = "float"`, `cheek_puff = 0.0`, `torso_pear = 0.45`, `skull_radii = [24.0, 20.5, 21.5]`, `head_scale = 0.94`, `ear_shape = "none"`, `tail_shape = "none"`, `has_muzzle = false`.
+
+#### `[rig.face]`
+
+All fields are optional. Unknown keys emit warnings and fail under `--strict`.
+
+| Field | Type / valid range | Default |
+| :--- | :--- | :---: |
+| `eye_az` | finite `[0.15, 0.90]` | `0.485` |
+| `eye_el` | finite `[-0.35, 0.55]` | `0.12` |
+| `nose_style` | `"default"` \| `"none"` \| `"button"` \| `"beak"` | `"default"` |
+| `nose_scale` | finite `[0.4, 2.2]` | `1.0` |
+| `mouth_el` | finite `[-0.55, 0.15]` | `-0.34` |
+| `whiskers` | boolean | `false` |
+
+#### `[[rig.parts]]` — Composable 3D Parts
+
+Limits: at most `16` entries; after `mirror_x` expansion at most `24` parts and at most `64` extra ellipsoids. A plain ellipsoid contributes `1`; a capsule chain contributes its `segments` count (`2..=6`, default `4`), and a mirrored part counts twice.
+
+| Field | Type / valid range | Default / notes |
+| :--- | :--- | :--- |
+| `bone` | `"head"` \| `"chest"` \| `"pelvis"` \| `"tail"` \| `"leg_fl"` \| `"leg_fr"` \| `"leg_bl"` \| `"leg_br"` | Required. The part follows this solved bone frame, including pose, head tilt, and leg IK. |
+| `mode` | `"fused"` \| `"solid"` | `"fused"`. Fused parts blend smoothly with attached anatomy; solid parts keep a distinct outline/rim and get their own part span. |
+| `shape` | `"ellipsoid"` \| `"capsule_chain"` | `"ellipsoid"`. |
+| `pos` | 3 finite numbers, each `[-45.0, 45.0]` | Required, bone-local center. |
+| `radii` | 3 finite numbers, each `[0.5, 28.0]` | Required, local X/Y/Z radii. |
+| `end` | 3 finite numbers, each `[-45.0, 45.0]` | Required for `capsule_chain`; optional for ellipsoid (motion/compiler defaults to `pos`). |
+| `end_scale` | finite `[0.15, 2.0]` | `0.7`. Radius multiplier at the capsule end, linearly interpolated from `1.0`. |
+| `segments` | integer `2..=6` | `4`. Capsule ellipsoid count; validated whenever present. |
+| `melt` | finite `[0.0, 10.0]` | `2.5`. Smooth-union blend radius for fused parts. |
+| `color` | `#RRGGBB` or `#RRGGBBAA` | Required for `solid`; optional for `fused`. Omitted fused color inherits the coat. |
+| `rim` | `#RRGGBB` or `#RRGGBBAA` | Optional; solid parts default to a darkened copy of `color`. |
+| `mirror_x` | boolean | `false`. Emits a second copy with X negated. |
+| `motion` | `[rig.parts.motion]` table | Optional secondary motion, documented below. |
+
+**Bone-local coordinate systems** (all use `[x, y, z]`):
+
+- `head`: origin at skull center; `+X` lateral, `+Y` skull-up, `+Z` toward the face. Axes follow skull orientation and include `head_scale`.
+- `chest`, `pelvis`: origin at the respective joint; orthonormal root-relative `+X` lateral, `+Y` up, `+Z` forward.
+- `tail`: origin at tail base (`tail[0]`); `+Z` along the tail direction, `+X` root-lateral projected perpendicular to `+Z`, `+Y = Z × X`.
+- `leg_fl`, `leg_fr`, `leg_bl`, `leg_br`: origin at that leg's hip; `+Z` points from hip toward paw, `+X` is root-lateral projected perpendicular to `+Z`, `+Y = Z × X`. Front limbs remain solvable when `hide_front_limbs = true`.
+
+`mirror_x` negates `pos.x`, `end.x`, and the X components of `sway` and `flap` on the mirrored copy.
+
+##### `[rig.parts.motion]`
+
+Motion uses a continuous animation phase; `speed_gain` scales amplitude with movement speed. Unknown keys emit warnings and fail under `--strict`.
+
+| Field | Type / valid range | Default | Effect |
+| :--- | :--- | :---: | :--- |
+| `freq` | finite `[0.25, 6.0]` | `1.0` | Oscillation frequency multiplier. |
+| `phase_offset` | finite `[-6.2832, 6.2832]` | `0.0` | Phase offset in radians. |
+| `sway` | 3 finite numbers, each `[-8.0, 8.0]` | `[0, 0, 0]` | Bone-local translation applied to the whole part. |
+| `flap` | 3 finite numbers, each `[-12.0, 12.0]` | `[0, 0, 0]` | Extra tip motion on a capsule chain's `end`, or extra translation of an ellipsoid. |
+| `speed_gain` | finite `[0.0, 3.0]` | `1.0` | Extra amplitude multiplier from normalized movement speed. |
+| `anti_phase` | boolean | `false` | Inverts oscillation phase on the mirrored X copy (alternating wiggle instead of symmetric flap). |
+
+#### `[[rig.markings]]` — 3D Surface Markings
+
+Limits: at most `16` entries; after `mirror_x` expansion at most `24`. Markings add no geometry to the LOD budget. Unsupported keys emit warnings and fail under `--strict`.
+
+| Field | Type / valid range | Default / notes |
+| :--- | :--- | :--- |
+| `target` | `"head"` \| `"body"` \| `"tail"` \| `"legs"` | Required. Selects the coordinate system and surface group. |
+| `shape` | `"ellipsoid"` \| `"band"` | `"ellipsoid"`. |
+| `color` | `#RRGGBB` or `#RRGGBBAA` | Required. Alpha multiplies marking strength. |
+| `pos` | ellipsoid: 3 numbers, each `[-2.5, 2.5]` | Default `[0, 0, 0]`. Target-local center; ignored for bands. |
+| `radii` | ellipsoid: 3 numbers, each `[0.05, 3.0]` | Default `[0, 0, 0]`, which fails validation: supply positive radii for ellipsoid markings. Ignored for bands. |
+| `axis` | `"x"` \| `"y"` \| `"z"` | `"y"`. Band axis only. |
+| `min` | finite `[-2.0, 2.0]` | Required for bands. |
+| `max` | finite `[-2.0, 2.0]` | Required for bands; must satisfy `min < max`. |
+| `softness` | finite `[0.02, 0.6]` | `0.1`. Smooth edge width in target-local units. |
+| `mirror_x` | boolean | `false`. Mirrors ellipsoid `pos.x`; bands remain unchanged in the renderer, though both copies count toward the expanded limit. |
+
+**Marking-local coordinate systems**:
+
+- `head`: normalized skull coordinates `[x / skull_rx, y / skull_ry, z / skull_rz]` relative to skull center. `+X` lateral, `+Y` up, `+Z` toward the face; surfaces lie near the unit sphere (front center `[0, 0, 1]`, forehead `[0, 1, 0]`, belly of chin negative Y).
+- `body`: `[lateral / local_body_radius, vertical / local_body_radius, spine_u]`. The first two axes are normalized sideways/up offsets from the closest spine point; `spine_u = 0` is pelvis/rump and `spine_u = 1` is chest/neck. A belly patch uses `y < 0`; a band on `z` follows the spine from rump to chest.
+- `tail`: `[0.0, 0.0, tail_u]` only: `tail_u = 0` at base, `1` at tip. Use `pos = [0, 0, tail_u]` for ellipsoids or `axis = "z"` for bands such as tail tips.
+- `legs`: `[lateral / (10 + leg_plump), leg_u, front_flag]`. `leg_u = 0` is the hip and `1` is the toe tip; `front_flag = +1` selects front legs and `-1` selects hind legs. A band on `axis = "y"` creates socks on both sides; an ellipsoid targeting only front or hind legs should set `z` near `+1` or `-1`.
+
+#### Dual-LOD Budgets (`224` Ellipsoids / `48` Spans)
+
+The renderer assembles two LODs and rejects either if it exceeds **224 ellipsoids** or **48 spans**. The validator and `--preview-rig` print both counts:
+
+| Contribution | Normal LOD | Hi-detail LOD |
+| :--- | :---: | :---: |
+| Torso + neck + skull base | `spine 5 + 1 + neck 3 + skull 1 = 10` | `spine 10 + 1 + neck 8 + skull 1 = 20` |
+| Each visible leg chain | `4 + 2 = 6` ellipsoids, `1` span | `8 + 2 = 10` ellipsoids, `1` span |
+| Tail (unless `none`) | `12 + 1 = 13` ellipsoids, `1` span | `12 + 1 + 12 = 25` ellipsoids, `1` span |
+| Muzzle (when `has_muzzle`) | `4` ellipsoids, `1` span | `6` ellipsoids, `1` span |
+| Cheek puffs (when `cheek_puff > 0.01`) | `2` ellipsoids, `1` span | `2` ellipsoids, `1` span |
+| Ears (unless `none`) | `2 × (6 + 1) = 14` ellipsoids, `4` spans | `2 × (12 + 1) = 26` ellipsoids, `4` spans |
+| Each expanded part copy | `1` ellipsoid, or `segments` for capsule chain; `1` span | Same part geometry count; `1` span |
+| Body + skull baseline spans | `2` | `2` |
+
+`leg_chains` is `0` for `floater`, `2` when `hide_front_limbs = true`, otherwise `4`. Markings and face settings do not add ellipsoids or spans; only parts do.
+
+#### Offline `--preview-rig` Verification CLI
+
+```bash
+petxcursor --preview-rig <pack-dir-or-builtin-id> --out <output-dir>
+cargo run -p petxcursor-app -- --preview-rig <pack-dir> --out <output-dir>
+```
+
+- Accepts a pack directory, `.petpack`/`.zip`, `pack.toml`, or built-in ID.
+- Prints `archetype`, `walk_stance`, and normal/hi-detail ellipsoid/span counts against `224 / 48`; exits non-zero if loading, rendering, or either budget fails.
+- Writes four PNGs to `<output-dir>`: `turntable-idle.png`, `turntable-walk.png`, `poses-sheet.png`, and `silhouette-compare.png`.
+- Before packaging a rig pack, inspect **all four PNGs**, especially `silhouette-compare.png`, and iterate on geometry/colors/motion until the silhouette and animation read clearly.
+
 ## 3. Reserved Built-in Pack IDs (Do Not Reuse)
 
 Importing a pack with any of these IDs is rejected:
@@ -232,7 +363,7 @@ For Track 2, valid keys under `[animations.<action>]` (and valid values for `nex
 | `fall` | No | `fall` &rarr; `idle` | `DizzyStars` |
 | `meow` | No | `meow` &rarr; `idle` | `MeowBubble` |
 
-Note: Built-in sprite packs (see the bundled reference example in [examples/orange-cat/](../examples/orange-cat/)) ship 10 rows at `128×128` (`1024×1280` sheet):
+Note: Built-in sprite packs ship 10 rows at `128×128` (`1024×1280` sheet); [examples/orange-cat/](../examples/orange-cat/) mirrors that layout with the import-safe example ID `orange-cat-example`:
 `0: idle (6f, 8fps)` · `1: walk (8f, 14fps)` · `2: run (6f, 18fps)` · `3: sit (6f, 6fps)` · `4: stretch (6f, 8fps, next="sit")` · `5: sleep (4f, 4fps)` · `6: paw_left (4f, 16fps, next="idle")` · `7: paw_right (4f, 16fps, next="idle")` · `8: purr (6f, 10fps)` · `9: fall (6f, 12fps, next="idle")`.
 
 ### Resolution, Frame Count & Multi-Sheet Capacity

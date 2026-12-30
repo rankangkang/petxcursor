@@ -87,7 +87,7 @@
   </table>
 </div>
 
-> 想换上自己的角色？直接把 `PetPack v1` 目录或 `.petpack` / `.zip` 压缩包拖进 **偏好设置 &rarr; 宠物包** 即可。
+> 想换上自己的角色？直接把 `PetPack v1`/`v2` 目录或 `.petpack` / `.zip` 压缩包拖进 **偏好设置 &rarr; 宠物包** 即可。
 
 ---
 
@@ -162,6 +162,14 @@ petxcursor --export-icon ./icon.png --pack builtin-calico-cat --size 512
 cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
 ```
 
+**PetPack v1 &amp; v2** 还支持零美术资源的 3D 程序化宠物包，直接在 `pack.toml` 中声明 `quadruped`、`critter`、`floater` 三种体型，以及可组合部件、3D 纹饰、自定义表情和次级运动。打包前先渲染并检查四张离线验证图：
+
+```bash
+cargo run -p petxcursor-app -- --preview-rig .agents/skills/create-petpack/examples/emperor-penguin-v2 --out ./rig-preview
+```
+
+`--preview-rig` 会生成 `turntable-idle.png`、`turntable-walk.png`、`poses-sheet.png` 和 `silhouette-compare.png`。
+
 > **用 AI 创建宠物包：** 本仓库内置了 [`create-petpack`](.agents/skills/create-petpack/SKILL.md) Agent Skill（兼容 Antigravity、Codex、Claude Code 等支持 `SKILL.md` 的工具），并附带零依赖校验与打包脚本 `validate_and_package.py`。
 
 通过 [`skills.sh`](https://skills.sh) CLI 一键全局安装，然后直接让 AI 按该 skill 制作你的专属宠物：
@@ -181,7 +189,7 @@ npx skills add rankangkang/petxcursor --skill create-petpack -g -a claude-code c
 
 ```text
 my-cat-pack/
-├── pack.toml            # 必填清单文件（schema_version = 1）
+├── pack.toml            # 必填清单文件（schema_version = 1 或 2）
 ├── icon.png             # 可选卡片 / 应用图标缩略图
 ├── sprites/
 │   └── sheet.png        # PNG 或 WebP 精灵图
@@ -195,6 +203,7 @@ my-cat-pack/
 <summary><strong>清单规范、动作降级链与导入安全限制</strong></summary>
 
 - **最少动作要求**：仅 `animations.idle` 与 `animations.walk` 必填。未提供的动作（`run`、`sit`、`stretch`、`lie_down`、`sleep`、`wake`、`paw_left`、`paw_right`、`paw_both`、`drag`、`roll`、`purr`、`fall`、`meow`）会自动沿规范降级链平滑回退，并保留程序化特效。
+- **3D 骨骼规范**：`schema_version = 1` 保留原四足骨骼；`schema_version = 2` 新增 `quadruped`/`critter`/`floater` 体型、`[[rig.parts]]`、`[[rig.markings]]`、`[rig.face]` 和次级运动。两级 LOD 均限制为 `224` 个椭球与 `48` 个跨度。
 - **支持的方向布局**：`"1_flip"`（单行自动水平翻转）、`"2_lr"`、`"4_dir"`、`"8_dir"`。
 - **安全校验**：阻止路径穿越、符号链接逃逸、压缩炸弹（单文件 `16 MiB` / 总包 `64 MiB`）、超大精灵图（上限 `4096 × 4096`）与超额像素预算（`32M px`），并提供双语报错诊断。
 
@@ -221,7 +230,7 @@ flowchart LR
 | Crate | 职责 |
 | :--- | :--- |
 | `petxcursor-core` | 跟随物理、16 动作状态机、光标形变与恢复守卫、黑名单/全屏策略、原子 TOML 配置、IPC 协议。 |
-| `petxcursor-pack` | `PetPack v1` 清单与归档加载器（含安全校验）、图集缓存、6 只内置宠物、图标渲染与模板导出。 |
+| `petxcursor-pack` | `PetPack v1/v2` 清单与归档加载器（含安全校验）、图集缓存、6 只内置宠物、图标渲染与模板导出。 |
 | `petxcursor-render` | 纯 CPU `tiny-skia` 局部合成器、3D 程序化骨骼与毛色渲染、圆角徽章应用图标生成器、抗锯齿光标与特效。 |
 | `petxcursor-platform` | 跨平台抽象（`PlatformOverlay`、`CursorController`、`InputSampler`、`ForegroundMonitor`、`Autostart`），含 macOS（`objc2`）、Windows（`windows`）与 `stub` 后端。 |
 | `petxcursor-settings` | 按需启动的 `eframe + egui` 设置界面（**舞台** / **偏好** / **宠物包**），支持实时预览与拖拽导入。 |

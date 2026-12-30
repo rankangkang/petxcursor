@@ -1,7 +1,7 @@
 schema_version = 1
 
 [meta]
-id = "builtin-orange-cat"
+id = "orange-cat-example"
 name = "Marmalade Cat"
 name_zh = "小橘猫"
 author = "petxcursor"
