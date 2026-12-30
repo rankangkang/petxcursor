@@ -1,6 +1,7 @@
 pub mod blacklist;
 pub mod clips;
 pub(crate) mod clips_critter;
+pub(crate) mod clips_floater;
 pub mod config;
 pub mod controller;
 pub mod cursor_morph;

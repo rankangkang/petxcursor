@@ -1506,10 +1506,12 @@ pub fn eval_critter_clip(stance: WalkStance, clip: ClipId, q: f64, yaw: f64) -> 
         ClipId::Walk => match stance {
             WalkStance::Scurry => pose_critter_walk_scurry(q),
             WalkStance::Biped => pose_critter_walk_biped(q),
+            WalkStance::Float | WalkStance::Bounce => pose_critter_walk_scurry(q),
         },
         ClipId::Run => match stance {
             WalkStance::Scurry => pose_critter_run_scurry(q),
             WalkStance::Biped => pose_critter_run_biped(q),
+            WalkStance::Float | WalkStance::Bounce => pose_critter_run_scurry(q),
         },
         ClipId::Sit => pose_critter_sit(q),
         ClipId::Loading => pose_critter_loading(q),

@@ -13,8 +13,8 @@ use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
 use petxcursor_core::{RigArchetype, WalkStance};
 use petxcursor_pack::{
     parse_hex_rgba, CoatPattern, EarShape, MarkingAxis, MarkingShape, MarkingTarget, NoseStyle,
-    PackSummary, PartBlendMode, PartShape, RigBone, RigFaceSpec, RigMarkingSpec, RigPartSpec,
-    RigPreset, RigSpec, RigVoice, TailShape,
+    PackSummary, PartBlendMode, PartMotionSpec, PartShape, RigBone, RigFaceSpec, RigMarkingSpec,
+    RigPartSpec, RigPreset, RigSpec, RigVoice, TailShape,
 };
 use tiny_skia::{Color, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -95,7 +95,13 @@ fn lod_assembly_counts(
         0
     };
     let cheek_ellipsoids = if profile.cheek_puff > 0.01 { 2 } else { 0 };
-    let leg_chains = if profile.hide_front_limbs { 2 } else { 4 };
+    let leg_chains = if profile.archetype == RigArchetype::Floater {
+        0
+    } else if profile.hide_front_limbs {
+        2
+    } else {
+        4
+    };
     let ellipsoids = spine_steps
         + 1
         + neck_steps
@@ -435,6 +441,18 @@ pub struct CompiledPart {
     pub end_scale: f64,
     pub segments: u8,
     pub melt: f64,
+    pub motion: Option<CompiledPartMotion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CompiledPartMotion {
+    pub freq: f64,
+    pub phase_offset: f64,
+    pub sway: [f64; 3],
+    pub flap: [f64; 3],
+    pub speed_gain: f64,
+    pub anti_phase: bool,
+    pub mirrored: bool,
 }
 
 impl CompiledPart {
@@ -515,6 +533,14 @@ impl CompiledRigExtras {
             || !self.body_markings.is_empty()
             || !self.tail_markings.is_empty()
             || !self.leg_markings.is_empty()
+    }
+
+    pub fn has_part_motion(&self) -> bool {
+        self.fused_parts.iter().any(|part| part.motion.is_some())
+            || self
+                .solid_parts
+                .iter()
+                .any(|part| part.part.motion.is_some())
     }
 }
 
@@ -645,6 +671,29 @@ fn hash_rig_face_spec(hash: &mut u64, face: Option<&RigFaceSpec>) {
     }
 }
 
+fn hash_rig_part_motion_spec(hash: &mut u64, motion: Option<PartMotionSpec>) {
+    let Some(motion) = motion else {
+        return;
+    };
+    hash_mix_u64(hash, 1);
+    hash_mix_opt_f32(hash, motion.freq);
+    hash_mix_opt_f32(hash, motion.phase_offset);
+    hash_mix_u64(hash, u64::from(motion.sway.is_some()));
+    if let Some(sway) = motion.sway {
+        for value in sway {
+            hash_mix_f32(hash, value);
+        }
+    }
+    hash_mix_u64(hash, u64::from(motion.flap.is_some()));
+    if let Some(flap) = motion.flap {
+        for value in flap {
+            hash_mix_f32(hash, value);
+        }
+    }
+    hash_mix_opt_f32(hash, motion.speed_gain);
+    hash_mix_u64(hash, u64::from(motion.anti_phase));
+}
+
 fn hash_rig_part_spec(hash: &mut u64, part: &RigPartSpec) {
     hash_mix_u64(hash, bone_tag(part.bone));
     hash_mix_u64(hash, blend_mode_tag(part.mode));
@@ -666,6 +715,7 @@ fn hash_rig_part_spec(hash: &mut u64, part: &RigPartSpec) {
     hash_mix_opt_f32(hash, part.melt);
     hash_mix_opt_str(hash, part.color.as_deref());
     hash_mix_opt_str(hash, part.rim.as_deref());
+    hash_rig_part_motion_spec(hash, part.motion);
     hash_mix_u64(hash, u64::from(part.mirror_x));
 }
 
@@ -721,6 +771,20 @@ fn hash_compiled_part(hash: &mut u64, part: &CompiledPart) {
     hash_mix_f64(hash, part.end_scale);
     hash_mix_u64(hash, u64::from(part.segments));
     hash_mix_f64(hash, part.melt);
+    if let Some(motion) = part.motion {
+        hash_mix_u64(hash, 1);
+        hash_mix_f64(hash, motion.freq);
+        hash_mix_f64(hash, motion.phase_offset);
+        for value in motion.sway {
+            hash_mix_f64(hash, value);
+        }
+        for value in motion.flap {
+            hash_mix_f64(hash, value);
+        }
+        hash_mix_f64(hash, motion.speed_gain);
+        hash_mix_u64(hash, u64::from(motion.anti_phase));
+        hash_mix_u64(hash, u64::from(motion.mirrored));
+    }
 }
 
 fn hash_compiled_marking(hash: &mut u64, marking: &CompiledMarking) {
@@ -820,6 +884,15 @@ fn body_radii(profile: &RigProfile, spine_len: f64, up: f64) -> (f64, f64, f64, 
                 * (0.62 + 0.38 * body_chub)
                 * 0.84,
         )
+    } else if profile.archetype == RigArchetype::Floater {
+        let vol = clamp_f64((28.0 / spine_len.max(8.0)).powf(0.25), 0.93, 1.13) * body_chub;
+        (
+            mix_f64(18.0, 19.2, up) * vol,
+            mix_f64(16.5, 17.8, up) * vol,
+            mix_f64(14.5, 15.6, up) * vol,
+            mix_f64(if profile.has_muzzle { 11.0 } else { 8.5 }, 9.0, up)
+                * (0.72 + 0.28 * body_chub),
+        )
     } else {
         let vol_scale = base_vol * body_chub;
         (
@@ -838,6 +911,27 @@ fn body_radii(profile: &RigProfile, spine_len: f64, up: f64) -> (f64, f64, f64, 
 
 fn compile_part_geometry(spec: &RigPartSpec, mirror_x: bool) -> CompiledPart {
     let sx = if mirror_x { -1.0 } else { 1.0 };
+    let motion = spec.motion.map(|m| {
+        let sway = m.sway.unwrap_or([0.0; 3]);
+        let flap = m.flap.unwrap_or([0.0; 3]);
+        CompiledPartMotion {
+            freq: f64::from(m.freq.unwrap_or(1.0)),
+            phase_offset: f64::from(m.phase_offset.unwrap_or(0.0)),
+            sway: [
+                f64::from(sway[0]) * sx,
+                f64::from(sway[1]),
+                f64::from(sway[2]),
+            ],
+            flap: [
+                f64::from(flap[0]) * sx,
+                f64::from(flap[1]),
+                f64::from(flap[2]),
+            ],
+            speed_gain: f64::from(m.speed_gain.unwrap_or(1.0)),
+            anti_phase: m.anti_phase,
+            mirrored: mirror_x,
+        }
+    });
     CompiledPart {
         bone: spec.bone,
         shape: spec.shape,
@@ -857,6 +951,7 @@ fn compile_part_geometry(spec: &RigPartSpec, mirror_x: bool) -> CompiledPart {
         end_scale: f64::from(spec.end_scale.unwrap_or(0.7)),
         segments: spec.segments.unwrap_or(4).clamp(2, 6),
         melt: f64::from(spec.melt.unwrap_or(2.5)),
+        motion,
     }
 }
 
@@ -1079,6 +1174,12 @@ impl ProceduralStyle {
             .map_or(ResolvedFaceConfig::default(), |extras| extras.face)
     }
 
+    pub fn has_part_motion(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.has_part_motion())
+    }
+
     pub fn cache_hash(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         let p = &self.profile;
@@ -1120,10 +1221,13 @@ impl ProceduralStyle {
         let archetype_tag = match p.archetype {
             RigArchetype::Quadruped => 0,
             RigArchetype::Critter => 1,
+            RigArchetype::Floater => 2,
         };
         let walk_stance_tag = match p.walk_stance {
             WalkStance::Scurry => 0,
             WalkStance::Biped => 1,
+            WalkStance::Float => 2,
+            WalkStance::Bounce => 3,
         };
         let pattern_tag = match self.pattern {
             CoatPattern::Solid => 0,
@@ -1236,6 +1340,10 @@ pub struct Rig3dOptions {
     pub debug_bones: bool,
     /// Optional logical canvas bounds `[min_x, min_y, max_x, max_y]` for clamping `"MEOW!"` bubble.
     pub view_bounds: Option<[f32; 4]>,
+    /// Monotonic continuous phase in radians for secondary part motion.
+    pub anim_phase: f64,
+    /// Normalized movement speed in `0.0..=1.0` for secondary part motion.
+    pub speed_norm: f64,
 }
 
 impl Default for Rig3dOptions {
@@ -1252,6 +1360,8 @@ impl Default for Rig3dOptions {
             fx: true,
             debug_bones: false,
             view_bounds: None,
+            anim_phase: 0.0,
+            speed_norm: 0.0,
         }
     }
 }
@@ -1573,7 +1683,14 @@ impl Rig3dRenderer {
         )
     }
 
-    fn push_compiled_part(&mut self, part: u8, skel: &SolvedSkeleton, part_spec: &CompiledPart) {
+    fn push_compiled_part(
+        &mut self,
+        part: u8,
+        skel: &SolvedSkeleton,
+        part_spec: &CompiledPart,
+        anim_phase: f64,
+        speed_norm: f64,
+    ) {
         let (origin, ax_x, ax_y, ax_z) = skel.bone_frame(part_spec.bone);
         let world = |local: [f64; 3]| {
             origin
@@ -1581,15 +1698,33 @@ impl Rig3dRenderer {
                 .add_scaled(ax_y, local[1])
                 .add_scaled(ax_z, local[2])
         };
+        let mut pos = part_spec.pos;
+        let mut end = part_spec.end.unwrap_or(part_spec.pos);
+        if let Some(motion) = part_spec.motion {
+            let phase_sign = if motion.mirrored && motion.anti_phase {
+                -1.0
+            } else {
+                1.0
+            };
+            let s = (anim_phase * motion.freq + motion.phase_offset).sin()
+                * (1.0 + motion.speed_gain * speed_norm)
+                * phase_sign;
+            for axis in 0..3 {
+                pos[axis] += motion.sway[axis] * s;
+                end[axis] += (motion.sway[axis] + motion.flap[axis]) * s;
+                if part_spec.shape == PartShape::Ellipsoid {
+                    pos[axis] += motion.flap[axis] * s;
+                }
+            }
+        }
         if part_spec.shape == PartShape::CapsuleChain {
-            let end = part_spec.end.unwrap_or(part_spec.pos);
             let segments = usize::from(part_spec.segments.max(2));
             for j in 0..segments {
                 let u = j as f64 / (segments - 1) as f64;
                 let center = world([
-                    mix_f64(part_spec.pos[0], end[0], u),
-                    mix_f64(part_spec.pos[1], end[1], u),
-                    mix_f64(part_spec.pos[2], end[2], u),
+                    mix_f64(pos[0], end[0], u),
+                    mix_f64(pos[1], end[1], u),
+                    mix_f64(pos[2], end[2], u),
                 ]);
                 let scale = mix_f64(1.0, part_spec.end_scale, u);
                 self.push_axis_ellipsoid(
@@ -1606,7 +1741,7 @@ impl Rig3dRenderer {
         } else {
             self.push_axis_ellipsoid(
                 part,
-                world(part_spec.pos),
+                world(pos),
                 ax_x,
                 ax_y,
                 ax_z,
@@ -1624,6 +1759,8 @@ impl Rig3dRenderer {
         pose: &CatPose,
         extras: Option<&CompiledRigExtras>,
         hi_detail: bool,
+        anim_phase: f64,
+        speed_norm: f64,
     ) {
         self.count = 0;
         self.spans.clear();
@@ -1690,87 +1827,89 @@ impl Rig3dRenderer {
         });
         self.chest_at = body_start + spine_steps;
 
-        // 4 Legs + anisotropic foot ellipsoids
+        // 4 Legs + anisotropic foot ellipsoids (legless Floater uses a fused dome/blob).
         let leg_steps = if hi_detail { 8 } else { 4 };
-        for (li, leg) in skel.legs.iter().enumerate() {
-            // Hidden front limbs stay solved in `skel` for leg-attached parts and paw FX.
-            if profile.hide_front_limbs && li < 2 {
-                continue;
+        if profile.archetype != RigArchetype::Floater {
+            for (li, leg) in skel.legs.iter().enumerate() {
+                // Hidden front limbs stay solved in `skel` for leg-attached parts and paw FX.
+                if profile.hide_front_limbs && li < 2 {
+                    continue;
+                }
+                let part = 1 + li as u8;
+                let anchor = leg
+                    .hip
+                    .lerp(if leg.front { skel.chest } else { skel.pelvis }, 0.22);
+                let leg_start = self.count;
+                let ctl = Vec3::new(
+                    leg.knee.x * 1.7 - (leg.hip.x + leg.paw.x) * 0.35,
+                    leg.knee.y * 1.7 - (leg.hip.y + leg.paw.y) * 0.35,
+                    leg.knee.z * 1.7 - (leg.hip.z + leg.paw.z) * 0.35,
+                );
+                let leg_plump = profile.leg_plump;
+                let r0 = if leg.front {
+                    7.4 + leg_plump
+                } else {
+                    mix_f64(8.6, 12.0, up) + leg_plump
+                };
+                let r1 = if leg.front {
+                    6.4 + leg_plump * 0.8
+                } else {
+                    mix_f64(7.2, 9.5, up) + leg_plump * 0.8
+                };
+                let r2 = 5.1 + leg_plump * 0.55;
+                let stubby = is_critter || profile.leg_scale < 0.85;
+                let limb_k = if stubby {
+                    (0.68 + 0.18 * profile.leg_scale.clamp(0.35, 1.2)).clamp(0.72, 0.90)
+                } else {
+                    1.0
+                };
+                let foot_k = if stubby { limb_k.max(0.80) } else { 1.0 };
+                let (r0, r1, r2) = if stubby {
+                    (r0 * limb_k, r1 * limb_k, r2 * limb_k)
+                } else {
+                    (r0, r1, r2)
+                };
+                for j in 0..=leg_steps {
+                    let u = j as f64 / leg_steps as f64;
+                    let om = 1.0 - u;
+                    let r = om * om * r0 + 2.0 * u * om * r1 + u * u * r2;
+                    let c = Vec3::quad_bezier(anchor, ctl, leg.paw, u);
+                    push_sphere(self, part, c, r, Some(floor_y));
+                }
+                let fdir = xf.vec(leg.dir);
+                let (fa, fb, fc) = if stubby {
+                    let fa_r = 4.5 * foot_k;
+                    let fb_r = 7.0 * foot_k;
+                    let fc_r = 5.2 * foot_k;
+                    let fa = fa_r * fa_r;
+                    (fa, fb_r * fb_r - fa, fc_r * fc_r - fa)
+                } else {
+                    let fa = 4.5_f64 * 4.5;
+                    (fa, 7.0_f64 * 7.0 - fa, 5.2_f64 * 5.2 - fa)
+                };
+                let fside_l = Vec3::new(0.0, 1.0, 0.0)
+                    .cross(leg.dir)
+                    .norm_or(Vec3::new(1.0, 0.0, 0.0));
+                let fside = xf.vec(fside_l);
+                self.push_ellipsoid(
+                    part,
+                    leg.foot,
+                    m_xx * fa + fdir.x * fdir.x * fb + fside.x * fside.x * fc,
+                    m_xy * fa + fdir.x * fdir.y * fb + fside.x * fside.y * fc,
+                    m_xz * fa + fdir.x * fdir.z * fb + fside.x * fside.z * fc,
+                    m_yy * fa + fdir.y * fdir.y * fb + fside.y * fside.y * fc,
+                    m_yz * fa + fdir.y * fdir.z * fb + fside.y * fside.z * fc,
+                    m_zz * fa + fdir.z * fdir.z * fb + fside.z * fside.z * fc,
+                    Some(floor_y),
+                );
+                self.spans.push(PartSpan {
+                    part,
+                    a: leg_start,
+                    b: self.count - 1,
+                    rim: 1,
+                    melt: 0.0,
+                });
             }
-            let part = 1 + li as u8;
-            let anchor = leg
-                .hip
-                .lerp(if leg.front { skel.chest } else { skel.pelvis }, 0.22);
-            let leg_start = self.count;
-            let ctl = Vec3::new(
-                leg.knee.x * 1.7 - (leg.hip.x + leg.paw.x) * 0.35,
-                leg.knee.y * 1.7 - (leg.hip.y + leg.paw.y) * 0.35,
-                leg.knee.z * 1.7 - (leg.hip.z + leg.paw.z) * 0.35,
-            );
-            let leg_plump = profile.leg_plump;
-            let r0 = if leg.front {
-                7.4 + leg_plump
-            } else {
-                mix_f64(8.6, 12.0, up) + leg_plump
-            };
-            let r1 = if leg.front {
-                6.4 + leg_plump * 0.8
-            } else {
-                mix_f64(7.2, 9.5, up) + leg_plump * 0.8
-            };
-            let r2 = 5.1 + leg_plump * 0.55;
-            let stubby = is_critter || profile.leg_scale < 0.85;
-            let limb_k = if stubby {
-                (0.68 + 0.18 * profile.leg_scale.clamp(0.35, 1.2)).clamp(0.72, 0.90)
-            } else {
-                1.0
-            };
-            let foot_k = if stubby { limb_k.max(0.80) } else { 1.0 };
-            let (r0, r1, r2) = if stubby {
-                (r0 * limb_k, r1 * limb_k, r2 * limb_k)
-            } else {
-                (r0, r1, r2)
-            };
-            for j in 0..=leg_steps {
-                let u = j as f64 / leg_steps as f64;
-                let om = 1.0 - u;
-                let r = om * om * r0 + 2.0 * u * om * r1 + u * u * r2;
-                let c = Vec3::quad_bezier(anchor, ctl, leg.paw, u);
-                push_sphere(self, part, c, r, Some(floor_y));
-            }
-            let fdir = xf.vec(leg.dir);
-            let (fa, fb, fc) = if stubby {
-                let fa_r = 4.5 * foot_k;
-                let fb_r = 7.0 * foot_k;
-                let fc_r = 5.2 * foot_k;
-                let fa = fa_r * fa_r;
-                (fa, fb_r * fb_r - fa, fc_r * fc_r - fa)
-            } else {
-                let fa = 4.5_f64 * 4.5;
-                (fa, 7.0_f64 * 7.0 - fa, 5.2_f64 * 5.2 - fa)
-            };
-            let fside_l = Vec3::new(0.0, 1.0, 0.0)
-                .cross(leg.dir)
-                .norm_or(Vec3::new(1.0, 0.0, 0.0));
-            let fside = xf.vec(fside_l);
-            self.push_ellipsoid(
-                part,
-                leg.foot,
-                m_xx * fa + fdir.x * fdir.x * fb + fside.x * fside.x * fc,
-                m_xy * fa + fdir.x * fdir.y * fb + fside.x * fside.y * fc,
-                m_xz * fa + fdir.x * fdir.z * fb + fside.x * fside.z * fc,
-                m_yy * fa + fdir.y * fdir.y * fb + fside.y * fside.y * fc,
-                m_yz * fa + fdir.y * fdir.z * fb + fside.y * fside.z * fc,
-                m_zz * fa + fdir.z * fdir.z * fb + fside.z * fside.z * fc,
-                Some(floor_y),
-            );
-            self.spans.push(PartSpan {
-                part,
-                a: leg_start,
-                b: self.count - 1,
-                rim: 1,
-                melt: 0.0,
-            });
         }
 
         // Tail
@@ -1951,7 +2090,7 @@ impl Rig3dRenderer {
             for compiled in &extras.fused_parts {
                 let parent = bone_parent_part(compiled.bone);
                 let start = self.count;
-                self.push_compiled_part(parent, skel, compiled);
+                self.push_compiled_part(parent, skel, compiled, anim_phase, speed_norm);
                 if self.count > start {
                     self.spans.push(PartSpan {
                         part: parent,
@@ -1965,7 +2104,7 @@ impl Rig3dRenderer {
             for (idx, solid) in extras.solid_parts.iter().take(MAX_SOLID_PARTS).enumerate() {
                 let part = PART_SOLID_BASE + idx as u8;
                 let start = self.count;
-                self.push_compiled_part(part, skel, &solid.part);
+                self.push_compiled_part(part, skel, &solid.part, anim_phase, speed_norm);
                 if self.count > start {
                     self.spans.push(PartSpan {
                         part,
@@ -2455,7 +2594,7 @@ impl Rig3dRenderer {
         let up = skel.up;
         let crouch = (1.0 - smoothstep_f64(17.0, 24.0, skel.pelvis.y - root_y))
             * (1.0 - smoothstep_f64(0.2, 0.6, pose.root.roll.abs()));
-        if crouch > 0.02 {
+        if crouch > 0.02 && skel.profile.archetype != RigArchetype::Floater {
             let critter_upright = skel.profile.archetype == RigArchetype::Critter && up > 0.35;
             let mut paw_info: [(usize, f64, bool); 4] = [(0, 0.0, false); 4];
             let mut pi = 0usize;
@@ -2537,10 +2676,12 @@ impl Rig3dRenderer {
                 self.part_sdf[PART_SKULL as usize][idx]
             };
             let mut m = Self::smin_f32(body, skull, 4.0);
-            for leg_sdf in &self.part_sdf[1..=4] {
-                let v = Self::smin_f32(body, leg_sdf[idx], leg_melt);
-                if v < m {
-                    m = v;
+            if skel.profile.archetype != RigArchetype::Floater {
+                for leg_sdf in &self.part_sdf[1..=4] {
+                    let v = Self::smin_f32(body, leg_sdf[idx], leg_melt);
+                    if v < m {
+                        m = v;
+                    }
                 }
             }
             let ears = self.part_sdf[PART_EAR_L as usize][idx]
@@ -2783,6 +2924,10 @@ impl Rig3dRenderer {
     ) {
         let width = (1.0 / eff_scale.max(0.25)).max(0.85);
         let is_critter = skel.profile.archetype == RigArchetype::Critter;
+        let is_fused_body = matches!(
+            skel.profile.archetype,
+            RigArchetype::Critter | RigArchetype::Floater
+        );
         let mut pb = PathBuilder::new();
         let mut spans_buf = [PartSpan {
             part: 0,
@@ -2800,9 +2945,9 @@ impl Rig3dRenderer {
                 continue;
             }
             let rim_mode = sp.rim;
-            // Critters are intentionally fused mochi forms; skull/ear/tail contours cut hard rings
-            // across the scurry back and rump. Keep only restrained local paw creases.
-            if is_critter && (rim_mode >= 2 || sp.part == PART_TAIL) {
+            // Critters and Floaters are intentionally fused forms; skull/ear/tail contours cut
+            // hard rings across their dome. Keep only restrained local paw creases for Critters.
+            if is_fused_body && (rim_mode >= 2 || sp.part == PART_TAIL) {
                 continue;
             }
             let critter_paw_anchor = if is_critter && rim_mode == 1 && (1..=4).contains(&sp.part) {
@@ -5012,7 +5157,14 @@ impl Rig3dRenderer {
             .pre_scale(opts.scale * dpi, opts.scale * dpi);
 
         // Coarse ellipsoid assembly for shadow
-        self.assemble_ellipsoids(&skel, pose, style.extras.as_deref(), false);
+        self.assemble_ellipsoids(
+            &skel,
+            pose,
+            style.extras.as_deref(),
+            false,
+            opts.anim_phase,
+            opts.speed_norm,
+        );
         if opts.shadow {
             self.draw_shadow(pixmap, pose, xf, hi_detail);
         }
@@ -5024,7 +5176,14 @@ impl Rig3dRenderer {
 
         // Upgrade ellipsoid assembly for high-DPI LOD
         if hi_detail {
-            self.assemble_ellipsoids(&skel, pose, style.extras.as_deref(), true);
+            self.assemble_ellipsoids(
+                &skel,
+                pose,
+                style.extras.as_deref(),
+                true,
+                opts.anim_phase,
+                opts.speed_norm,
+            );
         }
         self.compute_support(dir_step);
         self.build_sdf(eff_scale, dir_step, &skel, pose);
@@ -5253,7 +5412,7 @@ pub fn draw_distant_hotspot_dot(pixmap: &mut Pixmap, x: f32, y: f32, alpha: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use petxcursor_pack::{builtin_pack_light, PackSummary, BUILTIN_BLACK_CAT_ID};
+    use petxcursor_pack::{builtin_pack_light, PackSummary, PartMotionSpec, BUILTIN_BLACK_CAT_ID};
     use std::collections::{BTreeMap, HashSet};
 
     #[test]
@@ -5311,10 +5470,10 @@ mod tests {
             assert!(budget.hi_detail_spans <= MAX_SPANS);
 
             let skel = solve_skeleton_for_profile(&pose, style.profile);
-            renderer.assemble_ellipsoids(&skel, &pose, None, false);
+            renderer.assemble_ellipsoids(&skel, &pose, None, false, 0.0, 0.0);
             assert_eq!(renderer.count, budget.normal_ellipsoids, "{coat:?}");
             assert_eq!(renderer.spans.len(), budget.normal_spans, "{coat:?}");
-            renderer.assemble_ellipsoids(&skel, &pose, None, true);
+            renderer.assemble_ellipsoids(&skel, &pose, None, true, 0.0, 0.0);
             assert_eq!(renderer.count, budget.hi_detail_ellipsoids, "{coat:?}");
             assert_eq!(renderer.spans.len(), budget.hi_detail_spans, "{coat:?}");
 
@@ -5423,10 +5582,10 @@ mod tests {
         let mut renderer = Rig3dRenderer::new();
         for pose in [idle, walk] {
             let skel = solve_skeleton_for_profile(&pose, style.profile);
-            renderer.assemble_ellipsoids(&skel, &pose, None, false);
+            renderer.assemble_ellipsoids(&skel, &pose, None, false, 0.0, 0.0);
             assert_eq!(renderer.count, budget.normal_ellipsoids);
             assert_eq!(renderer.spans.len(), budget.normal_spans);
-            renderer.assemble_ellipsoids(&skel, &pose, None, true);
+            renderer.assemble_ellipsoids(&skel, &pose, None, true, 0.0, 0.0);
             assert_eq!(renderer.count, budget.hi_detail_ellipsoids);
             assert_eq!(renderer.spans.len(), budget.hi_detail_spans);
         }
@@ -5486,12 +5645,26 @@ mod tests {
             assert_eq!(hidden_skel.legs[0].paw, visible_skel.legs[0].paw);
             assert_eq!(hidden_skel.legs[1].foot, visible_skel.legs[1].foot);
 
-            renderer.assemble_ellipsoids(&hidden_skel, &pose, hidden.extras.as_deref(), false);
+            renderer.assemble_ellipsoids(
+                &hidden_skel,
+                &pose,
+                hidden.extras.as_deref(),
+                false,
+                0.0,
+                0.0,
+            );
             assert_eq!(renderer.count, hidden_budget.normal_ellipsoids);
             assert_eq!(renderer.spans.len(), hidden_budget.normal_spans);
             assert!(renderer.spans.iter().all(|sp| sp.part != 1 && sp.part != 2));
 
-            renderer.assemble_ellipsoids(&hidden_skel, &pose, hidden.extras.as_deref(), true);
+            renderer.assemble_ellipsoids(
+                &hidden_skel,
+                &pose,
+                hidden.extras.as_deref(),
+                true,
+                0.0,
+                0.0,
+            );
             assert_eq!(renderer.count, hidden_budget.hi_detail_ellipsoids);
             assert_eq!(renderer.spans.len(), hidden_budget.hi_detail_spans);
         }
@@ -5518,6 +5691,7 @@ mod tests {
                 melt: None,
                 color: Some("#D24740".to_string()),
                 rim: Some("#751C1C".to_string()),
+                motion: None,
                 mirror_x: false,
             }],
             ..RigSpec::default()
@@ -5541,14 +5715,14 @@ mod tests {
         );
         let mut renderer = Rig3dRenderer::new();
         let idle_skel = solve_skeleton_for_profile(&idle, style.profile);
-        renderer.assemble_ellipsoids(&idle_skel, &idle, style.extras.as_deref(), false);
+        renderer.assemble_ellipsoids(&idle_skel, &idle, style.extras.as_deref(), false, 0.0, 0.0);
         assert_eq!(renderer.count, budget.normal_ellipsoids);
         assert_eq!(renderer.spans.len(), budget.normal_spans);
         let last = renderer.count - 1;
         let idle_pos = (renderer.px[last], renderer.py[last]);
 
         let walk_skel = solve_skeleton_for_profile(&walk, style.profile);
-        renderer.assemble_ellipsoids(&walk_skel, &walk, style.extras.as_deref(), false);
+        renderer.assemble_ellipsoids(&walk_skel, &walk, style.extras.as_deref(), false, 0.0, 0.0);
         let walk_pos = (renderer.px[last], renderer.py[last]);
         assert!(
             (walk_pos.0 - idle_pos.0).hypot(walk_pos.1 - idle_pos.1) > 0.05,
@@ -5575,7 +5749,7 @@ mod tests {
         );
         let skel = solve_skeleton_for_profile(&idle, style.profile);
         let mut renderer = Rig3dRenderer::new();
-        renderer.assemble_ellipsoids(&skel, &idle, None, true);
+        renderer.assemble_ellipsoids(&skel, &idle, None, true, 0.0, 0.0);
         let body_span = renderer.spans[0];
         let body_ranges = [(body_span.a, body_span.b)];
         for (idx, leg) in skel.legs.iter().take(2).enumerate() {
@@ -5663,6 +5837,7 @@ mod tests {
                 melt: None,
                 color: Some("#0E1A29".to_string()),
                 rim: Some("#07111C".to_string()),
+                motion: None,
                 mirror_x: true,
             }],
             markings: vec![
@@ -5741,6 +5916,7 @@ mod tests {
                     melt: Some(2.5),
                     color: None,
                     rim: None,
+                    motion: None,
                     mirror_x: true,
                 },
                 RigPartSpec {
@@ -5755,6 +5931,7 @@ mod tests {
                     melt: None,
                     color: Some("#C83B35".to_string()),
                     rim: Some("#751C1C".to_string()),
+                    motion: None,
                     mirror_x: false,
                 },
                 RigPartSpec {
@@ -5769,6 +5946,7 @@ mod tests {
                     melt: None,
                     color: Some("#D24740".to_string()),
                     rim: Some("#751C1C".to_string()),
+                    motion: None,
                     mirror_x: false,
                 },
             ],
@@ -5878,10 +6056,17 @@ mod tests {
                     0.0,
                 );
                 let skel = solve_skeleton_for_profile(&pose, style.profile);
-                renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), false);
+                renderer.assemble_ellipsoids(
+                    &skel,
+                    &pose,
+                    style.extras.as_deref(),
+                    false,
+                    0.0,
+                    0.0,
+                );
                 assert_eq!(renderer.count, budget.normal_ellipsoids, "{name} {clip:?}");
                 assert_eq!(renderer.spans.len(), budget.normal_spans, "{name} {clip:?}");
-                renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), true);
+                renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), true, 0.0, 0.0);
                 assert_eq!(
                     renderer.count, budget.hi_detail_ellipsoids,
                     "{name} {clip:?}"
@@ -6046,6 +6231,7 @@ mod tests {
                 melt: None,
                 color: Some("#D24740".to_string()),
                 rim: Some("#751C1C".to_string()),
+                motion: None,
                 mirror_x: false,
             }],
             ..RigSpec::default()
@@ -6059,7 +6245,7 @@ mod tests {
         );
         let skel = solve_skeleton_for_profile(&pose, style.profile);
         let mut renderer = Rig3dRenderer::new();
-        renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), true);
+        renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), true, 0.0, 0.0);
         renderer.compute_support(1);
         renderer.build_sdf(2.0, 1, &skel, &pose);
 
@@ -6353,5 +6539,457 @@ mod tests {
             rig: manifest.rig,
         };
         assert_eq!(ProceduralStyle::from_summary(&summary), Some(overridden));
+    }
+
+    fn phase3_floater_spec(walk_stance: WalkStance) -> RigSpec {
+        RigSpec {
+            preset: RigPreset::Cat,
+            archetype: Some(RigArchetype::Floater),
+            walk_stance: Some(walk_stance),
+            pattern: Some(CoatPattern::Solid),
+            fur: Some("#F5F2FF".to_string()),
+            rim: Some("#B9A5E8".to_string()),
+            eye: Some("#191622".to_string()),
+            lid: Some("#191622".to_string()),
+            cheek_blush: Some("#F1A6C0".to_string()),
+            ..RigSpec::default()
+        }
+    }
+
+    #[test]
+    fn floater_dual_lod_budget_matches_legless_assembly_with_custom_parts() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+
+        let mut spec = phase3_floater_spec(WalkStance::Float);
+        spec.parts = vec![
+            RigPartSpec {
+                bone: RigBone::Chest,
+                mode: PartBlendMode::Fused,
+                shape: PartShape::CapsuleChain,
+                pos: [7.0, 12.0, 0.0],
+                radii: [3.0, 3.0, 3.0],
+                end: Some([10.0, 4.0, 2.0]),
+                end_scale: Some(0.6),
+                segments: Some(3),
+                melt: Some(2.0),
+                color: None,
+                rim: None,
+                motion: None,
+                mirror_x: true,
+            },
+            RigPartSpec {
+                bone: RigBone::Head,
+                mode: PartBlendMode::Solid,
+                shape: PartShape::CapsuleChain,
+                pos: [0.0, 22.0, 0.0],
+                radii: [2.5, 2.5, 2.5],
+                end: Some([0.0, 30.0, 0.0]),
+                end_scale: Some(0.7),
+                segments: Some(4),
+                melt: None,
+                color: Some("#4AAE60".to_string()),
+                rim: None,
+                motion: Some(PartMotionSpec {
+                    freq: Some(1.5),
+                    phase_offset: Some(0.4),
+                    sway: Some([0.0, 1.0, 0.0]),
+                    flap: Some([0.0, 2.0, 0.0]),
+                    speed_gain: Some(1.0),
+                    anti_phase: false,
+                }),
+                mirror_x: true,
+            },
+        ];
+        let style = ProceduralStyle::from_rig_spec(&spec);
+        assert_eq!(style.profile.archetype, RigArchetype::Floater);
+        assert_eq!(style.profile.ear_shape, EarShape::None);
+        assert_eq!(style.profile.tail_shape, TailShape::None);
+        let expected = RigBudget {
+            normal_ellipsoids: 24,
+            hi_detail_ellipsoids: 34,
+            normal_spans: 6,
+            hi_detail_spans: 6,
+        };
+        let budget = estimate_rig_budget(&style);
+        assert_eq!(budget, expected);
+        assert_eq!(
+            estimate_rig_budget(&style.profile),
+            RigBudget {
+                normal_ellipsoids: 10,
+                hi_detail_ellipsoids: 20,
+                normal_spans: 2,
+                hi_detail_spans: 2,
+            }
+        );
+        assert_eq!(validate_rig_budget(budget), Ok(()));
+
+        let pose = eval_clip_for_archetype(
+            RigArchetype::Floater,
+            WalkStance::Float,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let skel = solve_skeleton_for_profile(&pose, style.profile);
+        let mut renderer = Rig3dRenderer::new();
+        renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), false, 0.0, 0.0);
+        assert_eq!(renderer.count, expected.normal_ellipsoids);
+        assert_eq!(renderer.spans.len(), expected.normal_spans);
+        assert!(
+            renderer
+                .spans
+                .iter()
+                .all(|sp| sp.part != 1 && sp.part != 2 && sp.part != 3 && sp.part != 4),
+            "Floater must not assemble leg spans"
+        );
+        renderer.assemble_ellipsoids(&skel, &pose, style.extras.as_deref(), true, 0.0, 0.0);
+        assert_eq!(renderer.count, expected.hi_detail_ellipsoids);
+        assert_eq!(renderer.spans.len(), expected.hi_detail_spans);
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn part_motion_cache_hash_tracks_every_spec_field_and_stance() {
+        let mut base_spec = phase3_floater_spec(WalkStance::Float);
+        base_spec.parts = vec![RigPartSpec {
+            bone: RigBone::Head,
+            mode: PartBlendMode::Fused,
+            shape: PartShape::Ellipsoid,
+            pos: [0.0, 18.0, 0.0],
+            radii: [3.0, 4.0, 3.0],
+            end: None,
+            end_scale: None,
+            segments: None,
+            melt: None,
+            color: None,
+            rim: None,
+            motion: Some(PartMotionSpec {
+                freq: Some(1.0),
+                phase_offset: Some(0.0),
+                sway: Some([0.0, 0.0, 0.0]),
+                flap: Some([0.0, 0.0, 0.0]),
+                speed_gain: Some(1.0),
+                anti_phase: false,
+            }),
+            mirror_x: false,
+        }];
+        let base_hash = ProceduralStyle::from_rig_spec(&base_spec).cache_hash();
+        let mut no_motion = base_spec.clone();
+        no_motion.parts[0].motion = None;
+        assert_ne!(
+            ProceduralStyle::from_rig_spec(&no_motion).cache_hash(),
+            base_hash,
+            "presence of PartMotionSpec must affect cache_hash"
+        );
+
+        let mutations: Vec<(&str, Box<dyn Fn(&mut RigSpec)>)> = vec![
+            (
+                "motion.freq",
+                Box::new(|spec| spec.parts[0].motion.as_mut().unwrap().freq = Some(2.5)),
+            ),
+            (
+                "motion.phase_offset",
+                Box::new(|spec| spec.parts[0].motion.as_mut().unwrap().phase_offset = Some(0.75)),
+            ),
+            (
+                "motion.sway",
+                Box::new(|spec| {
+                    spec.parts[0].motion.as_mut().unwrap().sway = Some([1.0, 2.0, 3.0])
+                }),
+            ),
+            (
+                "motion.flap",
+                Box::new(|spec| {
+                    spec.parts[0].motion.as_mut().unwrap().flap = Some([2.0, 1.0, 4.0])
+                }),
+            ),
+            (
+                "motion.speed_gain",
+                Box::new(|spec| spec.parts[0].motion.as_mut().unwrap().speed_gain = Some(2.0)),
+            ),
+            (
+                "motion.anti_phase",
+                Box::new(|spec| spec.parts[0].motion.as_mut().unwrap().anti_phase = true),
+            ),
+        ];
+        let mut hashes = HashSet::from([base_hash]);
+        for (field, mutate) in mutations {
+            let mut spec = base_spec.clone();
+            mutate(&mut spec);
+            let hash = ProceduralStyle::from_rig_spec(&spec).cache_hash();
+            assert_ne!(hash, base_hash, "{field} did not change cache_hash");
+            assert!(
+                hashes.insert(hash),
+                "{field} collided with another cache_hash"
+            );
+        }
+
+        let mut bounce_spec = base_spec.clone();
+        bounce_spec.walk_stance = Some(WalkStance::Bounce);
+        let bounce_hash = ProceduralStyle::from_rig_spec(&bounce_spec).cache_hash();
+        assert_ne!(bounce_hash, base_hash);
+        assert!(hashes.insert(bounce_hash));
+    }
+
+    #[test]
+    fn secondary_part_motion_phase_speed_mirror_and_antiphase_are_deterministic() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+
+        let make_style = |anti_phase: bool| {
+            let mut spec = phase3_floater_spec(WalkStance::Float);
+            spec.parts = vec![RigPartSpec {
+                bone: RigBone::Head,
+                mode: PartBlendMode::Fused,
+                shape: PartShape::Ellipsoid,
+                pos: [14.0, 18.0, 0.0],
+                radii: [2.5, 2.5, 2.5],
+                end: None,
+                end_scale: None,
+                segments: None,
+                melt: None,
+                color: None,
+                rim: None,
+                motion: Some(PartMotionSpec {
+                    freq: Some(1.0),
+                    phase_offset: Some(0.0),
+                    sway: Some([2.0, 0.0, 0.0]),
+                    flap: Some([4.0, 3.0, 0.0]),
+                    speed_gain: Some(1.0),
+                    anti_phase,
+                }),
+                mirror_x: true,
+            }];
+            ProceduralStyle::from_rig_spec(&spec)
+        };
+        let pose = eval_clip_for_archetype(
+            RigArchetype::Floater,
+            WalkStance::Float,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+
+        let style = make_style(false);
+        let extras = style.extras.as_deref().expect("compiled extras");
+        let mirrored_motion = extras.fused_parts[1].motion.expect("mirrored motion");
+        assert_eq!(extras.fused_parts[0].motion.expect("motion").sway[0], 2.0);
+        assert_eq!(mirrored_motion.sway[0], -2.0);
+        assert_eq!(mirrored_motion.flap[0], -4.0);
+        assert!(mirrored_motion.mirrored);
+        assert!(!mirrored_motion.anti_phase);
+
+        let skel = solve_skeleton_for_profile(&pose, style.profile);
+        let mut renderer = Rig3dRenderer::new();
+        renderer.assemble_ellipsoids(&skel, &pose, Some(extras), false, 0.0, 0.0);
+        let last = renderer.count - 1;
+        let rest_x = renderer.px[last];
+        let rest_y = renderer.py[last];
+
+        renderer.assemble_ellipsoids(
+            &skel,
+            &pose,
+            Some(extras),
+            false,
+            std::f64::consts::FRAC_PI_2,
+            0.0,
+        );
+        let moved_x = renderer.px[last];
+        let moved_y = renderer.py[last];
+        assert!(
+            (moved_x - rest_x).abs() > 0.5 && (moved_y - rest_y).abs() > 0.5,
+            "anim_phase change must displace the animated custom part"
+        );
+        let first_moved = (moved_x, moved_y);
+        renderer.assemble_ellipsoids(
+            &skel,
+            &pose,
+            Some(extras),
+            false,
+            std::f64::consts::FRAC_PI_2,
+            0.0,
+        );
+        assert_eq!((renderer.px[last], renderer.py[last]), first_moved);
+
+        let speed_x = renderer.px[last - 1];
+        renderer.assemble_ellipsoids(
+            &skel,
+            &pose,
+            Some(extras),
+            false,
+            std::f64::consts::FRAC_PI_2,
+            1.0,
+        );
+        assert!(
+            (renderer.px[last - 1] - speed_x).abs() > 0.5,
+            "speed_norm must scale secondary motion via speed_gain"
+        );
+
+        let antiphase_style = make_style(true);
+        let anti_extras = antiphase_style.extras.as_deref().expect("antiphase extras");
+        let anti_skel = solve_skeleton_for_profile(&pose, antiphase_style.profile);
+        renderer.assemble_ellipsoids(
+            &anti_skel,
+            &pose,
+            Some(anti_extras),
+            false,
+            std::f64::consts::FRAC_PI_2,
+            0.0,
+        );
+        let a = renderer.count - 2;
+        let b = renderer.count - 1;
+        assert!(
+            (renderer.py[a] - renderer.py[b]).abs() > 3.0,
+            "anti_phase must alternate the mirrored pair's flap"
+        );
+    }
+
+    #[test]
+    fn switching_builtin_black_cat_to_floater_leaves_no_stale_leg_pixels_or_sdf() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+
+        let pose = eval_clip_for_archetype(
+            RigArchetype::Floater,
+            WalkStance::Float,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let options = Rig3dOptions {
+            x: 220.0,
+            y: 320.0,
+            scale: 2.0,
+            dpi_scale: 1.0,
+            outline: true,
+            rim: true,
+            shadow: false,
+            fx: false,
+            anim_phase: 0.65,
+            ..Rig3dOptions::default()
+        };
+        let cat_style = ProceduralStyle::from_coat(ProceduralCoat::Black);
+        let floater_spec = RigSpec {
+            parts: vec![RigPartSpec {
+                bone: RigBone::Head,
+                mode: PartBlendMode::Fused,
+                shape: PartShape::Ellipsoid,
+                pos: [0.0, -16.0, 0.0],
+                radii: [5.0, 2.5, 4.0],
+                end: None,
+                end_scale: None,
+                segments: None,
+                melt: Some(2.0),
+                color: None,
+                rim: None,
+                motion: None,
+                mirror_x: false,
+            }],
+            ..phase3_floater_spec(WalkStance::Float)
+        };
+        let floater_style = ProceduralStyle::from_rig_spec(&floater_spec);
+
+        let mut renderer = Rig3dRenderer::new();
+        let mut cat_pixmap = Pixmap::new(440, 420).expect("cat pixmap");
+        renderer.draw_with_style(&mut cat_pixmap, &pose, &options, Some(cat_style));
+        let mut switched_pixmap = Pixmap::new(440, 420).expect("switched pixmap");
+        renderer.draw_with_style(
+            &mut switched_pixmap,
+            &pose,
+            &options,
+            Some(floater_style.clone()),
+        );
+
+        let n_cells = renderer.gw * renderer.gh;
+        for leg in [1usize, 2, 3, 4] {
+            assert!(
+                renderer.part_sdf[leg][..n_cells]
+                    .iter()
+                    .all(|&value| value == SDF_INF),
+                "stale leg SDF remained in part {leg}"
+            );
+        }
+        assert!(renderer.spans.iter().all(|sp| !(1..=4).contains(&sp.part)));
+
+        let mut fresh_renderer = Rig3dRenderer::new();
+        let mut fresh_pixmap = Pixmap::new(440, 420).expect("fresh pixmap");
+        fresh_renderer.draw_with_style(&mut fresh_pixmap, &pose, &options, Some(floater_style));
+        assert_ne!(
+            cat_pixmap.data(),
+            fresh_pixmap.data(),
+            "switching to Floater should visibly remove cat legs/tail/ears"
+        );
+        assert_eq!(
+            switched_pixmap.data(),
+            fresh_pixmap.data(),
+            "stale leg pixels leaked after switching from builtin-black-cat to Floater"
+        );
+    }
+
+    #[test]
+    fn floater_paw_impact_burst_draws_in_front_of_the_body_not_at_missing_legs() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+
+        let style = ProceduralStyle::from_rig_spec(&phase3_floater_spec(WalkStance::Float));
+        let pose = eval_clip_for_archetype(
+            RigArchetype::Floater,
+            WalkStance::Float,
+            ClipId::PawLeft,
+            0.42,
+            0.0,
+        );
+        let opts = Rig3dOptions {
+            x: 220.0,
+            y: 360.0,
+            scale: 2.0,
+            dpi_scale: 1.0,
+            outline: false,
+            rim: false,
+            shadow: false,
+            fx: true,
+            ..Rig3dOptions::default()
+        };
+        let no_fx = Rig3dOptions { fx: false, ..opts };
+        let mut with_fx = Pixmap::new(440, 440).expect("fx pixmap");
+        let mut without_fx = Pixmap::new(440, 440).expect("base pixmap");
+        let mut renderer = Rig3dRenderer::new();
+        renderer.draw_with_style(&mut with_fx, &pose, &opts, Some(style.clone()));
+        renderer.draw_with_style(&mut without_fx, &pose, &no_fx, Some(style.clone()));
+
+        let skel = solve_skeleton_for_profile(&pose, style.profile);
+        let fwd = skel.xf.dir(Vec3::new(0.0, 0.0, 1.0));
+        let mut expected_pt = skel.chest.add_scaled(fwd, 18.0);
+        expected_pt.y = mix_f64(pose.root.y, skel.chest.y, 0.7);
+        let expected_px = project_22(expected_pt);
+        let expected_x = expected_px.x * f64::from(opts.scale) + f64::from(opts.x);
+        let expected_y = expected_px.y * f64::from(opts.scale) + f64::from(opts.y);
+        let leg_px = project_22(skel.legs[0].foot);
+        let leg_x = leg_px.x * f64::from(opts.scale) + f64::from(opts.x);
+        let leg_y = leg_px.y * f64::from(opts.scale) + f64::from(opts.y);
+
+        let mut near_front = 0usize;
+        let mut near_leg = 0usize;
+        for (idx, (a, b)) in with_fx
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(without_fx.data().as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            let x = (idx % 440) as f64;
+            let y = (idx / 440) as f64;
+            if (x - expected_x).hypot(y - expected_y) < 60.0 {
+                near_front += 1;
+            }
+            if (x - leg_x).hypot(y - leg_y) < 45.0 {
+                near_leg += 1;
+            }
+        }
+        assert!(
+            near_front > 20 && near_front > near_leg,
+            "Floater paw burst should land in front of the chest: front={near_front}, leg={near_leg}"
+        );
     }
 }

@@ -150,10 +150,13 @@ fn main() -> ExitCode {
                     let archetype = match report.archetype {
                         RigArchetype::Quadruped => "quadruped",
                         RigArchetype::Critter => "critter",
+                        RigArchetype::Floater => "floater",
                     };
                     let stance = match report.walk_stance {
                         WalkStance::Scurry => "scurry",
                         WalkStance::Biped => "biped",
+                        WalkStance::Float => "float",
+                        WalkStance::Bounce => "bounce",
                     };
                     println!("petxcursor rig preview: {}", report.pack_id);
                     println!("  archetype: {archetype} | walk_stance: {stance}");

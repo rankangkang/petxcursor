@@ -115,6 +115,8 @@ struct PresentedFrameKey {
 struct ProceduralFrameKey {
     style_hash: u64,
     pose_hash: u64,
+    anim_phase_millirad: i64,
+    speed_norm_bucket: u16,
     origin_x: i32,
     origin_y: i32,
     pet_local_x2: i32,
@@ -1488,9 +1490,20 @@ impl CompanionEngine {
             })
             .collect();
 
+        let animated_parts = style.has_part_motion();
         let key = ProceduralFrameKey {
             style_hash: style.cache_hash(),
             pose_hash: hash_procedural_pose(&tick_out.pose),
+            anim_phase_millirad: if animated_parts {
+                (tick_out.anim_phase * 1000.0).round() as i64
+            } else {
+                0
+            },
+            speed_norm_bucket: if animated_parts {
+                (tick_out.speed_norm * 10_000.0).round() as u16
+            } else {
+                0
+            },
             origin_x: screen_origin.x as i32,
             origin_y: screen_origin.y as i32,
             pet_local_x2: (pet_local.x * 2.0).round() as i32,
@@ -1582,6 +1595,8 @@ impl CompanionEngine {
                     && distant_alpha > 0.02)
                     .then_some((cursor_local, distant_alpha)),
                 click_ripples: local_ripples,
+                anim_phase: tick_out.anim_phase,
+                speed_norm: tick_out.speed_norm,
             };
 
             let pixmap = self

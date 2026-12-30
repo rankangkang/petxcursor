@@ -204,6 +204,26 @@ impl RigProfile {
             profile.tail_r1 = 4.6;
             profile.has_muzzle = false;
         }
+        if spec.archetype == Some(RigArchetype::Floater) {
+            profile.archetype = RigArchetype::Floater;
+            profile.walk_stance = spec.walk_stance.unwrap_or(WalkStance::Float);
+            profile.ear_shape = spec.ear_shape.unwrap_or(EarShape::None);
+            profile.tail_shape = spec.tail_shape.unwrap_or(TailShape::None);
+            profile.has_muzzle = spec.has_muzzle.unwrap_or(false);
+            profile.torso_pear = f64::from(spec.torso_pear.unwrap_or(0.45));
+            profile.cheek_puff = f64::from(spec.cheek_puff.unwrap_or(0.0));
+            profile.skull_radii = spec
+                .skull_radii
+                .map(|radii| {
+                    [
+                        f64::from(radii[0]),
+                        f64::from(radii[1]),
+                        f64::from(radii[2]),
+                    ]
+                })
+                .unwrap_or([24.0, 20.5, 21.5]);
+            profile.head_scale = f64::from(spec.head_scale.unwrap_or(0.94));
+        }
         if let Some(voice) = spec.voice {
             profile.voice = voice;
         }
@@ -1537,6 +1557,46 @@ mod tests {
             short_toe < long_toe * 0.8,
             "critter paw tip extension should be compact: short={short_toe} long={long_toe}"
         );
+    }
+
+    #[test]
+    fn floater_spec_defaults_are_legless_and_respect_v2_overrides() {
+        let floater_spec = RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Floater),
+            ..RigSpec::default()
+        };
+        let floater = RigProfile::from_rig_spec(&floater_spec);
+        assert_eq!(floater.archetype, RigArchetype::Floater);
+        assert_eq!(floater.walk_stance, WalkStance::Float);
+        assert_eq!(floater.ear_shape, EarShape::None);
+        assert_eq!(floater.tail_shape, TailShape::None);
+        assert!(!floater.has_muzzle);
+        assert_eq!(floater.torso_pear, f64::from(0.45_f32));
+        assert_eq!(floater.cheek_puff, 0.0);
+        assert_eq!(floater.skull_radii, [24.0, 20.5, 21.5]);
+        assert_eq!(floater.head_scale, f64::from(0.94_f32));
+
+        let overridden = RigProfile::from_rig_spec(&RigSpec {
+            archetype: Some(RigArchetype::Floater),
+            walk_stance: Some(WalkStance::Bounce),
+            ear_shape: Some(EarShape::Round),
+            tail_shape: Some(TailShape::Pom),
+            has_muzzle: Some(true),
+            torso_pear: Some(0.8),
+            cheek_puff: Some(0.4),
+            skull_radii: Some([22.0, 19.0, 20.0]),
+            head_scale: Some(1.05),
+            ..RigSpec::default()
+        });
+        assert_eq!(overridden.walk_stance, WalkStance::Bounce);
+        assert_eq!(overridden.ear_shape, EarShape::Round);
+        assert_eq!(overridden.tail_shape, TailShape::Pom);
+        assert!(overridden.has_muzzle);
+        assert_eq!(overridden.torso_pear, f64::from(0.8_f32));
+        assert_eq!(overridden.cheek_puff, f64::from(0.4_f32));
+        assert_eq!(overridden.skull_radii, [22.0, 19.0, 20.0]);
+        assert_eq!(overridden.head_scale, f64::from(1.05_f32));
     }
 
     #[test]

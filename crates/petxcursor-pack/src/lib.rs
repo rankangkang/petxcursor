@@ -24,7 +24,7 @@ pub use manifest::{
     parse_hex_rgba, validate_manifest, validate_relative_asset_path, validate_sheet_bounds,
     AnimationSpec, CoatPattern, CursorConfig, DirectionMode, DisplayConfig, EarShape, FilterMode,
     FollowConfig, MarkingAxis, MarkingShape, MarkingTarget, NoseStyle, PackManifest, PackMeta,
-    PartBlendMode, PartShape, RigArchetype, RigBone, RigFaceSpec, RigMarkingSpec, RigPartSpec,
-    RigPreset, RigSpec, RigVoice, ShadowConfig, SheetSpec, TailShape, ValidationIssue, WalkStance,
-    MAX_PACK_PIXELS, MAX_SHEET_DIMENSION, PACK_SCHEMA_VERSION, PACK_SCHEMA_VERSION_V2,
+    PartBlendMode, PartMotionSpec, PartShape, RigArchetype, RigBone, RigFaceSpec, RigMarkingSpec,
+    RigPartSpec, RigPreset, RigSpec, RigVoice, ShadowConfig, SheetSpec, TailShape, ValidationIssue,
+    WalkStance, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION, PACK_SCHEMA_VERSION, PACK_SCHEMA_VERSION_V2,
 };

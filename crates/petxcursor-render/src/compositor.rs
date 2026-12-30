@@ -95,6 +95,10 @@ pub struct ProceduralRenderRequest {
     pub distant_hotspot: Option<(Vec2, f32)>,
     /// Expanding click ripples already translated into local canvas logical coordinates.
     pub click_ripples: Vec<ClickRipple>,
+    /// Monotonic continuous animation phase in radians for secondary part motion.
+    pub anim_phase: f64,
+    /// Normalized movement speed in `0.0..=1.0` for secondary part motion.
+    pub speed_norm: f64,
 }
 
 /// Pure-CPU local canvas compositor backed by a single reusable `tiny_skia::Pixmap`
@@ -295,6 +299,8 @@ impl Compositor {
             fx: req.fx,
             debug_bones: req.debug_bones,
             view_bounds: Some([0.0, 0.0, lw as f32, lh as f32]),
+            anim_phase: req.anim_phase,
+            speed_norm: req.speed_norm,
         };
         let skel_debug = self
             .rig3d
@@ -897,6 +903,8 @@ mod tests {
                     screen_pos: Vec2::new(165.0, 155.0),
                     progress: 0.3,
                 }],
+                anim_phase: 0.0,
+                speed_norm: 0.0,
             };
             let frame = compositor
                 .render_procedural(&pose, &req)
@@ -946,6 +954,8 @@ mod tests {
             cursor_overlay: None,
             distant_hotspot: None,
             click_ripples: Vec::new(),
+            anim_phase: 0.0,
+            speed_norm: 0.0,
         };
         let baseline = compositor
             .render_procedural(&pose, &base_req)
@@ -1028,6 +1038,8 @@ mod tests {
             cursor_overlay: None,
             distant_hotspot: None,
             click_ripples: Vec::new(),
+            anim_phase: 0.0,
+            speed_norm: 0.0,
         }
     }
 
@@ -1148,6 +1160,7 @@ mod tests {
             fx: true,
             debug_bones: false,
             view_bounds: Some([0.0, 0.0, 260.0, 260.0]),
+            ..Rig3dOptions::default()
         };
         let mut pm = Pixmap::new(260, 260).expect("pixmap");
         let mut renderer = Rig3dRenderer::new();
@@ -1246,6 +1259,8 @@ mod tests {
                     cursor_overlay: None,
                     distant_hotspot: None,
                     click_ripples: Vec::new(),
+                    anim_phase: 0.0,
+                    speed_norm: 0.0,
                 };
                 let pose_at = |frame: usize| {
                     let phase = ((frame as f64 / 60.0) % walk_duration) / walk_duration;

@@ -9,6 +9,8 @@ pub const PACK_SCHEMA_VERSION: u32 = 1;
 pub const PACK_SCHEMA_VERSION_V2: u32 = 2;
 pub const MAX_SHEET_DIMENSION: u32 = 4096;
 pub const MAX_PACK_PIXELS: u64 = 32_000_000;
+#[allow(clippy::approx_constant)]
+const PART_MOTION_PHASE_LIMIT: f32 = 6.2832;
 
 pub(crate) fn is_valid_pack_id(id: &str) -> bool {
     !id.is_empty()
@@ -121,6 +123,28 @@ pub enum PartShape {
     CapsuleChain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct PartMotionSpec {
+    /// Oscillation frequency multiplier (`0.25..=6.0`, default `1.0`).
+    #[serde(default)]
+    pub freq: Option<f32>,
+    /// Phase offset in radians (`-6.2832..=6.2832`, default `0.0`).
+    #[serde(default)]
+    pub phase_offset: Option<f32>,
+    /// Sinusoidal bone-local translation sway `[dx, dy, dz]` (`|v| <= 8.0`).
+    #[serde(default)]
+    pub sway: Option<[f32; 3]>,
+    /// Sinusoidal tip flap/swing `[dx, dy, dz]` (`|v| <= 12.0`, applied to `end` of `CapsuleChain`, or shifts `Ellipsoid`).
+    #[serde(default)]
+    pub flap: Option<[f32; 3]>,
+    /// Extra amplitude multiplier scaled by movement speed (`0.0..=3.0`, default `1.0`).
+    #[serde(default)]
+    pub speed_gain: Option<f32>,
+    /// Invert phase on mirrored X copy (`false` = symmetric wing flap; `true` = alternating wiggle).
+    #[serde(default)]
+    pub anti_phase: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RigPartSpec {
     pub bone: RigBone,
@@ -142,6 +166,8 @@ pub struct RigPartSpec {
     pub color: Option<String>,
     #[serde(default)]
     pub rim: Option<String>,
+    #[serde(default)]
+    pub motion: Option<PartMotionSpec>,
     #[serde(default)]
     pub mirror_x: bool,
 }
@@ -699,6 +725,52 @@ fn validate_v2_rig_parts(issues: &mut Vec<ValidationIssue>, rig: &RigSpec) {
             &format!("rig.parts[{idx}].rim"),
             part.rim.as_deref(),
         );
+        if let Some(motion) = part.motion {
+            let motion_field = format!("rig.parts[{idx}].motion");
+            validate_rig_number(
+                issues,
+                &format!("{motion_field}.freq"),
+                motion.freq,
+                0.25,
+                6.0,
+            );
+            validate_rig_number(
+                issues,
+                &format!("{motion_field}.phase_offset"),
+                motion.phase_offset,
+                -PART_MOTION_PHASE_LIMIT,
+                PART_MOTION_PHASE_LIMIT,
+            );
+            if let Some(sway) = motion.sway {
+                for (axis, value) in sway.into_iter().enumerate() {
+                    validate_rig_number(
+                        issues,
+                        &format!("{motion_field}.sway[{axis}]"),
+                        Some(value),
+                        -8.0,
+                        8.0,
+                    );
+                }
+            }
+            if let Some(flap) = motion.flap {
+                for (axis, value) in flap.into_iter().enumerate() {
+                    validate_rig_number(
+                        issues,
+                        &format!("{motion_field}.flap[{axis}]"),
+                        Some(value),
+                        -12.0,
+                        12.0,
+                    );
+                }
+            }
+            validate_rig_number(
+                issues,
+                &format!("{motion_field}.speed_gain"),
+                motion.speed_gain,
+                0.0,
+                3.0,
+            );
+        }
     }
 
     if expanded_parts > 24 {
@@ -946,8 +1018,6 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
     if let Some(rig) = &manifest.rig {
         if manifest.schema_version == PACK_SCHEMA_VERSION {
             for (field, present) in [
-                ("rig.archetype", rig.archetype.is_some()),
-                ("rig.walk_stance", rig.walk_stance.is_some()),
                 ("rig.cheek_puff", rig.cheek_puff.is_some()),
                 ("rig.torso_pear", rig.torso_pear.is_some()),
                 ("rig.leg_scale", rig.leg_scale.is_some()),
@@ -960,6 +1030,40 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
                 if present {
                     issues.push(ValidationIssue::new(
                         field,
+                        format!("{field} requires schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                        format!("{field} 需要设置 schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                    ));
+                }
+            }
+            if let Some(archetype) = rig.archetype {
+                let label = if archetype == RigArchetype::Floater {
+                    "rig.archetype = \"floater\""
+                } else {
+                    "rig.archetype"
+                };
+                issues.push(ValidationIssue::new(
+                    "rig.archetype",
+                    format!("{label} requires schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                    format!("{label} 需要设置 schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                ));
+            }
+            if let Some(stance) = rig.walk_stance {
+                let label = match stance {
+                    WalkStance::Float => "rig.walk_stance = \"float\"",
+                    WalkStance::Bounce => "rig.walk_stance = \"bounce\"",
+                    WalkStance::Scurry | WalkStance::Biped => "rig.walk_stance",
+                };
+                issues.push(ValidationIssue::new(
+                    "rig.walk_stance",
+                    format!("{label} requires schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                    format!("{label} 需要设置 schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                ));
+            }
+            for (idx, part) in rig.parts.iter().enumerate() {
+                if part.motion.is_some() {
+                    let field = format!("rig.parts[{idx}].motion");
+                    issues.push(ValidationIssue::new(
+                        field.clone(),
                         format!("{field} requires schema_version = {PACK_SCHEMA_VERSION_V2}"),
                         format!("{field} 需要设置 schema_version = {PACK_SCHEMA_VERSION_V2}"),
                     ));
@@ -1447,6 +1551,7 @@ hide_front_limbs = true
                     melt: Some(2.5),
                     color: None,
                     rim: None,
+                    motion: None,
                     mirror_x: true,
                 },
                 RigPartSpec {
@@ -1461,6 +1566,7 @@ hide_front_limbs = true
                     melt: None,
                     color: Some("#D94A3A".to_string()),
                     rim: Some("#7A1F1A".to_string()),
+                    motion: None,
                     mirror_x: true,
                 },
             ],
@@ -1559,7 +1665,7 @@ max = 0.75
         )
         .expect("parse phase2 manifest");
         assert_eq!(validate_manifest(&manifest), Vec::new());
-        let rig = manifest.rig.expect("rig");
+        let rig = manifest.rig.clone().expect("rig");
         assert_eq!(rig.ear_shape, Some(EarShape::None));
         let face = rig.face.expect("face");
         assert_eq!(face.nose_style, Some(NoseStyle::Beak));
@@ -1707,5 +1813,144 @@ max = 0.75
         let issues = validate_manifest(&manifest);
         assert!(issues.iter().any(|issue| issue.field == "rig.markings"
             && issue.message.contains("expanded marking count")));
+    }
+
+    #[test]
+    fn v1_rejects_floater_stances_and_part_motion_with_upgrade_hints() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.rig = Some(RigSpec {
+            archetype: Some(RigArchetype::Floater),
+            walk_stance: Some(WalkStance::Float),
+            parts: vec![RigPartSpec {
+                bone: RigBone::Head,
+                mode: PartBlendMode::Fused,
+                shape: PartShape::Ellipsoid,
+                pos: [0.0, 5.0, 0.0],
+                radii: [2.0, 3.0, 2.0],
+                end: None,
+                end_scale: None,
+                segments: None,
+                melt: None,
+                color: None,
+                rim: None,
+                motion: Some(PartMotionSpec::default()),
+                mirror_x: false,
+            }],
+            ..RigSpec::default()
+        });
+        let issues = validate_manifest(&manifest);
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        for expected in [
+            "rig.archetype",
+            "rig.walk_stance",
+            "rig.parts",
+            "rig.parts[0].motion",
+        ] {
+            assert!(fields.contains(&expected), "missing issue for {expected}");
+        }
+        assert!(issues.iter().any(|issue| {
+            issue.field == "rig.archetype"
+                && issue.message.contains("floater")
+                && issue.message_zh.contains("schema_version = 2")
+        }));
+        assert!(issues.iter().any(|issue| {
+            issue.field == "rig.walk_stance"
+                && issue.message.contains("float")
+                && issue.message_zh.contains("schema_version = 2")
+        }));
+        assert!(issues.iter().all(|issue| {
+            !issue.message.is_empty()
+                && !issue.message_zh.is_empty()
+                && (issue.field == "rig.parts"
+                    || (issue.message.contains("schema_version = 2")
+                        && issue.message_zh.contains("schema_version = 2")))
+        }));
+
+        manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        manifest.rig.as_mut().expect("rig").walk_stance = Some(WalkStance::Bounce);
+        assert_eq!(validate_manifest(&manifest), Vec::new());
+    }
+
+    #[test]
+    fn v2_roundtrips_part_motion_and_validates_numeric_ranges() {
+        let manifest: PackManifest = toml::from_str(
+            r##"
+schema_version = 2
+
+[meta]
+id = "test-phase3-floater"
+name = "Phase 3 Floater"
+
+[rig]
+preset = "hamster"
+archetype = "floater"
+walk_stance = "bounce"
+
+[[rig.parts]]
+bone = "head"
+mode = "solid"
+shape = "capsule_chain"
+pos = [0.0, 20.0, 0.0]
+radii = [2.5, 2.5, 2.5]
+end = [0.0, 31.0, 0.0]
+segments = 3
+color = "#4AAE60"
+
+[rig.parts.motion]
+freq = 2.5
+phase_offset = -0.5
+sway = [1.0, -2.0, 0.5]
+flap = [3.0, 4.0, -5.0]
+speed_gain = 2.0
+anti_phase = true
+"##,
+        )
+        .expect("parse phase3 manifest");
+        assert_eq!(validate_manifest(&manifest), Vec::new());
+        let rig = manifest.rig.clone().expect("rig");
+        assert_eq!(rig.archetype, Some(RigArchetype::Floater));
+        assert_eq!(rig.walk_stance, Some(WalkStance::Bounce));
+        let motion = rig.parts[0].motion.expect("part motion");
+        assert_eq!(motion.freq, Some(2.5));
+        assert_eq!(motion.phase_offset, Some(-0.5));
+        assert_eq!(motion.sway, Some([1.0, -2.0, 0.5]));
+        assert_eq!(motion.flap, Some([3.0, 4.0, -5.0]));
+        assert_eq!(motion.speed_gain, Some(2.0));
+        assert!(motion.anti_phase);
+
+        let mut invalid = manifest.clone();
+        let rig = invalid.rig.as_mut().expect("rig");
+        rig.walk_stance = Some(WalkStance::Float);
+        rig.parts[0].motion = Some(PartMotionSpec {
+            freq: Some(0.24),
+            phase_offset: Some(6.3),
+            sway: Some([8.1, -8.1, 0.0]),
+            flap: Some([12.1, 0.0, -12.1]),
+            speed_gain: Some(3.1),
+            anti_phase: false,
+        });
+        let issues = validate_manifest(&invalid);
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        for expected in [
+            "rig.parts[0].motion.freq",
+            "rig.parts[0].motion.phase_offset",
+            "rig.parts[0].motion.sway[0]",
+            "rig.parts[0].motion.sway[1]",
+            "rig.parts[0].motion.flap[0]",
+            "rig.parts[0].motion.flap[2]",
+            "rig.parts[0].motion.speed_gain",
+        ] {
+            assert!(fields.contains(&expected), "missing issue for {expected}");
+        }
+        assert!(issues.iter().all(|issue| {
+            !issue.message.is_empty()
+                && !issue.message_zh.is_empty()
+                && issue.message != issue.message_zh
+        }));
+        let rig = invalid.rig.as_mut().expect("rig");
+        rig.parts[0].motion.as_mut().expect("motion").freq = Some(f32::NAN);
+        assert!(validate_manifest(&invalid)
+            .iter()
+            .any(|issue| issue.field == "rig.parts[0].motion.freq"));
     }
 }

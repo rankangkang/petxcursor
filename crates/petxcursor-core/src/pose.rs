@@ -16,6 +16,8 @@ pub enum RigArchetype {
     /// Plump critter (e.g. hamster, bear, penguin) that can sit/stand upright with front paws at chest
     /// and either crawl/scurry on all fours (`WalkStance::Scurry`) or waddle upright (`WalkStance::Biped`).
     Critter,
+    /// Legless hovering or squishy pet (ghost, slime, jellyfish, cloud) using `Float` or `Bounce`.
+    Floater,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
@@ -26,6 +28,10 @@ pub enum WalkStance {
     Scurry,
     /// Stays upright on hind legs while waddling/hopping (e.g. penguin, chibi).
     Biped,
+    /// Hovers above the ground with a gentle wave (ghost, jellyfish, cloud).
+    Float,
+    /// Rests on the ground and hops with squishy squash/stretch arcs (slime, bouncy blob).
+    Bounce,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

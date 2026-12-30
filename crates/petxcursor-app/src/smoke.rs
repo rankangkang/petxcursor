@@ -11,9 +11,9 @@ use petxcursor_core::state_machine::{
 };
 use petxcursor_core::{Direction8, InputSnapshot, MouseButtons, RigArchetype, Vec2, WalkStance};
 use petxcursor_pack::{
-    builtin_pack, format_pack_error, load_pack, load_pack_from_dir, validate_manifest,
-    LoadedPetPack, NoseStyle, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-    BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+    builtin_pack, format_pack_error, load_pack, load_pack_from_dir, validate_manifest, EarShape,
+    LoadedPetPack, NoseStyle, TailShape, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
+    BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{
     CursorController, InputSampler, PlatformOverlay, ScreenInfo, StubCursorController,
@@ -870,6 +870,7 @@ fn archetype_name(archetype: RigArchetype) -> &'static str {
     match archetype {
         RigArchetype::Quadruped => "quadruped",
         RigArchetype::Critter => "critter",
+        RigArchetype::Floater => "floater",
     }
 }
 
@@ -877,6 +878,8 @@ fn stance_name(stance: WalkStance) -> &'static str {
     match stance {
         WalkStance::Scurry => "scurry",
         WalkStance::Biped => "biped",
+        WalkStance::Float => "float",
+        WalkStance::Bounce => "bounce",
     }
 }
 
@@ -975,6 +978,17 @@ fn preview_pose(style: &ProceduralStyle, clip: ClipId, phase: f64, view_yaw: f64
     pose
 }
 
+fn preview_motion(clip: ClipId, phase: f64) -> (f64, f64) {
+    let (phase_offset, speed_norm) = match clip {
+        ClipId::Idle => (0.85, 0.0),
+        ClipId::Walk => (0.35, 0.45),
+        ClipId::Run => (0.65, 0.90),
+        ClipId::Sit | ClipId::Loading => (0.55, 0.0),
+        _ => (0.45, 0.0),
+    };
+    (phase * std::f64::consts::TAU + phase_offset, speed_norm)
+}
+
 fn pose_projection_bounds(pose: &CatPose, style: &ProceduralStyle) -> (f64, f64, f64, f64) {
     let profile = style.profile;
     let skel = solve_skeleton_for_profile(pose, profile);
@@ -999,18 +1013,24 @@ fn pose_projection_bounds(pose: &CatPose, style: &ProceduralStyle) -> (f64, f64,
     let head_pad =
         (profile.head_scale * profile.skull_radii[0].max(profile.skull_radii[2]) * 1.08).max(18.0);
     add(skel.head, head_pad);
-    add(skel.ear_l.base, 9.0);
-    add(skel.ear_l.tip, 8.0);
-    add(skel.ear_r.base, 9.0);
-    add(skel.ear_r.tip, 8.0);
-    for leg in &skel.legs {
-        add(leg.knee, 8.0);
-        add(leg.paw, 8.0);
-        add(leg.foot, 8.0);
-        add(leg.toe, 6.0);
+    if profile.ear_shape != EarShape::None {
+        add(skel.ear_l.base, 9.0);
+        add(skel.ear_l.tip, 8.0);
+        add(skel.ear_r.base, 9.0);
+        add(skel.ear_r.tip, 8.0);
     }
-    for &point in &skel.tail {
-        add(point, 7.0);
+    if profile.archetype != RigArchetype::Floater {
+        for leg in &skel.legs {
+            add(leg.knee, 8.0);
+            add(leg.paw, 8.0);
+            add(leg.foot, 8.0);
+            add(leg.toe, 6.0);
+        }
+    }
+    if profile.tail_shape != TailShape::None {
+        for &point in &skel.tail {
+            add(point, 7.0);
+        }
     }
     if let Some(extras) = style.extras.as_deref() {
         for part in extras
@@ -1021,7 +1041,20 @@ fn pose_projection_bounds(pose: &CatPose, style: &ProceduralStyle) -> (f64, f64,
             let (origin, ax_x, ax_y, ax_z) = skel.bone_frame(part.bone);
             let axis_scale = ax_x.len().max(ax_y.len()).max(ax_z.len()).max(1.0);
             let max_radius = part.radii.iter().copied().fold(0.0_f64, f64::max).max(0.5);
-            let pad = max_radius * axis_scale + 2.0;
+            let motion_pad = part.motion.map_or(0.0, |motion| {
+                let sway = motion
+                    .sway
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(0.0_f64, f64::max);
+                let flap = motion
+                    .flap
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(0.0_f64, f64::max);
+                4.0 * (sway + flap)
+            });
+            let pad = max_radius * axis_scale + 2.0 + motion_pad;
             let world = |local: [f64; 3]| {
                 origin
                     .add_scaled(ax_x, local[0])
@@ -1068,6 +1101,7 @@ fn common_fit_scale(
     (scale as f32).max(0.5)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_preview_cell(
     renderer: &mut Rig3dRenderer,
     pose: &CatPose,
@@ -1076,6 +1110,7 @@ fn render_preview_cell(
     scale: f32,
     bounds: (f64, f64, f64, f64),
     look: PreviewLook,
+    motion: (f64, f64),
 ) -> Result<Pixmap, String> {
     let pw = (cell.width as f32 * cell.dpi).round().max(1.0) as u32;
     let ph = (cell.height as f32 * cell.dpi).round().max(1.0) as u32;
@@ -1095,6 +1130,8 @@ fn render_preview_cell(
         fx: look.fx,
         debug_bones: false,
         view_bounds: Some([0.0, 0.0, cell.width as f32, cell.height as f32]),
+        anim_phase: motion.0,
+        speed_norm: motion.1,
     };
     renderer.draw_with_style(&mut pixmap, pose, &opts, Some(style.clone()));
     Ok(pixmap)
@@ -1211,6 +1248,7 @@ fn render_rig_turntable(
         .map(|pose| pose_projection_bounds(pose, &style))
         .collect();
     let scale = common_fit_scale(cell, &bounds, 4.8, 0.0);
+    let motion = preview_motion(clip, phase);
     let mut renderer = Rig3dRenderer::new();
 
     for (idx, &(label, _)) in views.iter().enumerate() {
@@ -1247,6 +1285,7 @@ fn render_rig_turntable(
             scale,
             bounds[idx],
             PreviewLook::FULL,
+            motion,
         )?;
         canvas.draw_pixmap(
             (tx_px as i32).max(0),
@@ -1382,6 +1421,7 @@ fn render_rig_poses_sheet(
             scale,
             bounds[idx],
             PreviewLook::FULL,
+            preview_motion(poses_spec[idx].0, poses_spec[idx].1),
         )?;
         canvas.draw_pixmap(
             tx_px as i32,
@@ -1437,6 +1477,12 @@ fn render_rig_silhouette_compare(
             }
             WalkStance::Biped if target_style.profile.archetype == RigArchetype::Critter => {
                 "CRITTER / BIPED"
+            }
+            WalkStance::Float if target_style.profile.archetype == RigArchetype::Floater => {
+                "FLOATER / FLOAT"
+            }
+            WalkStance::Bounce if target_style.profile.archetype == RigArchetype::Floater => {
+                "FLOATER / BOUNCE"
             }
             _ => "QUADRUPED",
         }
@@ -1573,6 +1619,7 @@ fn render_rig_silhouette_compare(
                 scale,
                 bounds[idx],
                 PreviewLook::SILHOUETTE,
+                preview_motion(cols[col_idx].1, cols[col_idx].2),
             )?;
             convert_to_pure_silhouette(&mut silhouette);
             canvas.draw_pixmap(

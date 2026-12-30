@@ -22,7 +22,7 @@ use petxcursor_render::{
     ProceduralStyle, RenderRequest, SpotlightFade,
 };
 use std::f32::consts::FRAC_PI_4;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
 /// All 16 procedural clips exposed as clean studio action pills.
@@ -923,6 +923,8 @@ impl PetPreviewState {
                     cursor_overlay: None,
                     distant_hotspot: None,
                     click_ripples: out.click_ripples,
+                    anim_phase: out.anim_phase,
+                    speed_norm: out.speed_norm,
                 };
                 let key = self.stage_render_key(
                     pack,
@@ -932,7 +934,7 @@ impl PetPreviewState {
                     0,
                     0,
                     hash_stage_pose(&out.pose),
-                    hash_procedural_render_request(&proc_req, style.cache_hash()),
+                    hash_procedural_render_request(&proc_req, style),
                 );
                 let settling_done = (target_opacity - self.current_opacity).abs() <= 0.005
                     && (1.0 - self.current_shrink_mult).abs() <= 0.005;
@@ -970,6 +972,12 @@ impl PetPreviewState {
                 );
                 // Add the turntable heading yaw on top of any clip-internal yaw (e.g. purr360 / spinFall).
                 pose.root.yaw = wrap_angle_f64(pose.root.yaw + self.display_yaw);
+                let anim_phase = phase * TAU;
+                let speed_norm = match self.clip {
+                    ClipId::Walk => 0.45,
+                    ClipId::Run => 0.90,
+                    _ => 0.0,
+                };
 
                 let stage_scale = (2.15 * config.scale.clamp(0.65, 1.25)).clamp(1.35, 2.55);
                 let pet_anchor = Vec2::new(
@@ -992,6 +1000,8 @@ impl PetPreviewState {
                     cursor_overlay: None,
                     distant_hotspot: None,
                     click_ripples: Vec::new(),
+                    anim_phase,
+                    speed_norm,
                 };
                 let key = self.stage_render_key(
                     pack,
@@ -1001,7 +1011,7 @@ impl PetPreviewState {
                     (phase.clamp(0.0, 1.0) * 4096.0).round() as u32,
                     0,
                     hash_stage_pose(&pose),
-                    hash_procedural_render_request(&proc_req, style.cache_hash()),
+                    hash_procedural_render_request(&proc_req, style),
                 );
                 if self.texture.is_some() && self.last_render_key.as_ref() == Some(&key) {
                     None
@@ -1359,6 +1369,8 @@ pub fn render_style_avatar_image(style: ProceduralStyle, size_px: u32) -> Option
         cursor_overlay: None,
         distant_hotspot: None,
         click_ripples: Vec::new(),
+        anim_phase: 0.0,
+        speed_norm: 0.0,
     };
 
     let pixmap = comp
@@ -1461,7 +1473,7 @@ fn hash_pet_opacity(mut hash: u64, opacity: &PetOpacityParams) -> u64 {
     }
 }
 
-fn hash_procedural_render_request(req: &ProceduralRenderRequest, style_hash: u64) -> u64 {
+fn hash_procedural_render_request(req: &ProceduralRenderRequest, style: &ProceduralStyle) -> u64 {
     let mut hash = STAGE_HASH_SEED;
     hash = hash_stage_u64(hash, u64::from(req.logical_size.0));
     hash = hash_stage_u64(hash, u64::from(req.logical_size.1));
@@ -1469,8 +1481,12 @@ fn hash_procedural_render_request(req: &ProceduralRenderRequest, style_hash: u64
     hash = hash_stage_f32(hash, req.pet_pos.x);
     hash = hash_stage_f32(hash, req.pet_pos.y);
     hash = hash_stage_f32(hash, req.pet_scale);
+    if style.has_part_motion() {
+        hash = hash_stage_f64(hash, req.anim_phase);
+        hash = hash_stage_f64(hash, req.speed_norm);
+    }
     hash = hash_stage_u64(hash, req.coat as u64);
-    hash = hash_stage_u64(hash, style_hash);
+    hash = hash_stage_u64(hash, style.cache_hash());
     hash = hash_stage_bool(hash, req.outline);
     hash = hash_stage_bool(hash, req.rim);
     hash = hash_stage_bool(hash, req.shadow);

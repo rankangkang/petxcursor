@@ -1423,7 +1423,21 @@ pub fn draw_fx_layer(
     let both = il > 0.01 && ir > 0.01;
     let want_layer = if fwd.z > 0.1 { is_front } else { is_back };
     if want_layer {
-        let spots: [(f64, Vec3); 2] = if both {
+        let root_y = pose.root.y;
+        let is_critter = skel.profile.archetype == RigArchetype::Critter;
+        let is_floater = skel.profile.archetype == RigArchetype::Floater;
+        let floater_pt = {
+            let mut pt = skel.chest.add_scaled(fwd, 18.0);
+            pt.y = mix_f64(root_y, skel.chest.y, 0.7);
+            pt
+        };
+        let spots: [(f64, Vec3); 2] = if is_floater {
+            if both {
+                [(il.max(ir), floater_pt), (0.0, Vec3::default())]
+            } else {
+                [(il, floater_pt), (ir, floater_pt)]
+            }
+        } else if both {
             [
                 (il.max(ir), skel.legs[0].foot.lerp(skel.legs[1].foot, 0.5)),
                 (0.0, Vec3::default()),
@@ -1432,8 +1446,6 @@ pub fn draw_fx_layer(
             [(il, skel.legs[0].foot), (ir, skel.legs[1].foot)]
         };
         let heading = fwd.x.atan2(fwd.z);
-        let root_y = pose.root.y;
-        let is_critter = skel.profile.archetype == RigArchetype::Critter;
         for (val, pt) in spots {
             if val < 0.01 {
                 continue;
@@ -1444,7 +1456,9 @@ pub fn draw_fx_layer(
             }
             let len = (3.0 + 5.0 * val) * if both { 1.15 } else { 1.0 };
             let alpha = clamp_f64(val * 1.8, 0.0, 1.0) as f32;
-            let burst_y = if is_critter {
+            let burst_y = if is_floater {
+                pt.y
+            } else if is_critter {
                 mix_f64(root_y, pt.y, 0.78)
             } else {
                 root_y

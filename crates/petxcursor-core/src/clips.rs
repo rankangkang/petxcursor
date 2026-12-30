@@ -1801,6 +1801,7 @@ pub fn eval_clip_for_archetype(
     match archetype {
         RigArchetype::Quadruped => eval_clip(clip, phase, seed),
         RigArchetype::Critter => crate::clips_critter::eval_critter_clip(stance, clip, phase, seed),
+        RigArchetype::Floater => crate::clips_floater::eval_floater_clip(stance, clip, phase, seed),
     }
 }
 
@@ -1810,8 +1811,17 @@ mod tests {
 
     #[test]
     fn archetype_dispatch_preserves_quadruped_and_routes_critter_clips() {
-        for archetype in [RigArchetype::Quadruped, RigArchetype::Critter] {
-            for stance in [WalkStance::Scurry, WalkStance::Biped] {
+        for archetype in [
+            RigArchetype::Quadruped,
+            RigArchetype::Critter,
+            RigArchetype::Floater,
+        ] {
+            for stance in [
+                WalkStance::Scurry,
+                WalkStance::Biped,
+                WalkStance::Float,
+                WalkStance::Bounce,
+            ] {
                 for clip in ClipId::ALL {
                     for phase in [0.0, 0.37, 1.0] {
                         let got = eval_clip_for_archetype(
@@ -1829,6 +1839,17 @@ mod tests {
                                 assert_eq!(
                                     got,
                                     crate::clips_critter::eval_critter_clip(
+                                        stance,
+                                        clip,
+                                        phase,
+                                        DEFAULT_PAW_YAW
+                                    )
+                                );
+                            }
+                            RigArchetype::Floater => {
+                                assert_eq!(
+                                    got,
+                                    crate::clips_floater::eval_floater_clip(
                                         stance,
                                         clip,
                                         phase,

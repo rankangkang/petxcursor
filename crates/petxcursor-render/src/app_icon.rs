@@ -140,6 +140,7 @@ pub fn render_studio_style_app_icon_pixmap(style: ProceduralStyle, size: u32) ->
         fx: false,
         debug_bones: false,
         view_bounds: Some([0.0, 0.0, s, s]),
+        ..Rig3dOptions::default()
     };
     let _ = rig.draw_with_style(&mut pm, &pose, &opts, Some(style));
     Some(pm)
