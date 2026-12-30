@@ -162,7 +162,22 @@ petxcursor --export-icon ./icon.png --pack builtin-calico-cat --size 512
 cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
 ```
 
-> **用 AI 创建宠物包：** 本仓库内置了 [`create-petpack`](.agents/skills/create-petpack/SKILL.md) Agent Skill（兼容 Antigravity、Codex、Claude Code 等支持 `SKILL.md` 的工具），并附带零依赖校验与打包脚本 `validate_and_package.py`。直接让 AI 按该 skill 制作你的专属宠物，再把生成的 `.petpack` 拖入 **偏好设置 &rarr; 宠物包** 即可。
+> **用 AI 创建宠物包：** 本仓库内置了 [`create-petpack`](.agents/skills/create-petpack/SKILL.md) Agent Skill（兼容 Antigravity、Codex、Claude Code 等支持 `SKILL.md` 的工具），并附带零依赖校验与打包脚本 `validate_and_package.py`。
+
+通过 [`skills.sh`](https://skills.sh) CLI 一键全局安装，然后直接让 AI 按该 skill 制作你的专属宠物：
+
+```bash
+# 一键全局安装（跳过交互提示）
+npx skills add rankangkang/petxcursor --skill create-petpack -g -y
+
+# 交互式安装（自选项目级/全局与目标 Agent）
+npx skills add rankangkang/petxcursor --skill create-petpack
+
+# 仅安装到指定 Agent（如 claude-code、codex、cursor、antigravity）
+npx skills add rankangkang/petxcursor --skill create-petpack -g -a claude-code cursor -y
+```
+
+把生成的 `.petpack` 拖入 **偏好设置 &rarr; 宠物包** 即可。
 
 ```text
 my-cat-pack/

@@ -898,6 +898,26 @@ pub fn paint_close_icon(painter: &Painter, center: Pos2, r: f32, color: Color32)
     );
 }
 
+/// Paints a crisp filled 5-point star centered at `center` with outer radius `r`.
+pub fn paint_star_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    let inner_r = r * 0.44;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    for i in 0..10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+        let rad = if i % 2 == 0 { r } else { inner_r };
+        mesh.colored_vertex(
+            Pos2::new(center.x + angle.cos() * rad, center.y + angle.sin() * rad),
+            color,
+        );
+    }
+    for i in 0..10u32 {
+        let next = (i + 1) % 10;
+        mesh.add_triangle(0, 1 + i, 1 + next);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// Crisp vector trash-can icon for destructive pack actions.
 pub fn paint_trash_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
     let s = r / 6.0;

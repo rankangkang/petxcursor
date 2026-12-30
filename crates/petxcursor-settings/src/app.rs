@@ -6,7 +6,7 @@ use crate::theme::{layout, palette};
 use crate::widgets::{
     centered_column, coat_avatar_button, compact_pill_button, draw_cat_logo_mark,
     ghost_circle_button, ghost_circle_button_tinted, hairline_section, header_pill_button,
-    paint_circular_avatar, paint_close_icon, paint_speaker_icon, paint_trash_icon,
+    paint_circular_avatar, paint_close_icon, paint_speaker_icon, paint_star_icon, paint_trash_icon,
     paint_truncated_text, pill_button, pointer_style_picker, segmented_control,
     segmented_control_sized, segmented_control_width, studio_slider, studio_text_input,
     studio_toggle, AvatarRingState,
@@ -36,6 +36,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
+
+const GITHUB_REPO_URL: &str = "https://github.com/rankangkang/petxcursor";
+const CREATE_PET_GUIDE_URL: &str = "https://github.com/rankangkang/petxcursor#custom-petpacks";
 
 /// Compatibility alias kept for callers expecting the previous theme helper name.
 pub fn apply_modern_theme(ctx: &egui::Context) {
@@ -1567,6 +1570,64 @@ impl SettingsApp {
                                 self.preview.invalidate_render_cache();
                                 changed_immediate = true;
                             }
+                        },
+                    );
+
+                    // 7. About & GitHub
+                    hairline_section(
+                        ui,
+                        false,
+                        lang.t("关于", "About"),
+                        None,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(layout::ROW_H);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "petxcursor v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .size(13.5)
+                                    .color(palette::INK_MUTED),
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.add(
+                                            egui::Hyperlink::from_label_and_url(
+                                                RichText::new(lang.t(
+                                                    "在 GitHub 点个 Star ↗",
+                                                    "Star on GitHub ↗",
+                                                ))
+                                                .size(13.5)
+                                                .strong(),
+                                                GITHUB_REPO_URL,
+                                            )
+                                            .open_in_new_tab(true),
+                                        );
+                                        let (star_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        paint_star_icon(
+                                            ui.painter(),
+                                            star_rect.center(),
+                                            6.2,
+                                            palette::AMBER,
+                                        );
+                                        ui.label(
+                                            RichText::new(lang.t(
+                                                "觉得好玩的话，欢迎",
+                                                "Enjoying it?",
+                                            ))
+                                            .size(13.0)
+                                            .color(palette::INK_MUTED),
+                                        );
+                                    },
+                                );
+                            });
 
                             ui.add_space(24.0);
                         },
@@ -1640,14 +1701,51 @@ impl SettingsApp {
                         });
                     });
 
-                    ui.label(
-                        RichText::new(lang.t(
-                            "支持直接将 PetPack v1 目录或压缩包拖入窗口",
-                            "Drag & drop a PetPack v1 folder or archive anywhere on this window",
-                        ))
-                        .size(12.5)
-                        .color(palette::INK_MUTED),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.label(
+                            RichText::new(lang.t(
+                                "支持直接将 PetPack v1 目录或压缩包拖入窗口",
+                                "Drag & drop a PetPack v1 folder or archive anywhere on this window",
+                            ))
+                            .size(12.5)
+                            .color(palette::INK_MUTED),
+                        );
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        ui.label(
+                            RichText::new(lang.t(
+                                "想创建自己的宠物？用 create-petpack skill 让 AI 生成后导入。",
+                                "Want your own pet? Ask an AI to build one with the create-petpack skill, then import it.",
+                            ))
+                            .size(12.5)
+                            .color(palette::INK_MUTED),
+                        );
+                        ui.add(
+                            egui::Hyperlink::from_label_and_url(
+                                RichText::new(lang.t("查看创建指南 ↗", "View creation guide ↗"))
+                                    .size(12.5)
+                                    .strong(),
+                                CREATE_PET_GUIDE_URL,
+                            )
+                            .open_in_new_tab(true),
+                        );
+                        ui.label(RichText::new("·").size(12.5).color(palette::INK_MUTED));
+                        let (star_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                        paint_star_icon(ui.painter(), star_rect.center(), 5.2, palette::AMBER);
+                        ui.add(
+                            egui::Hyperlink::from_label_and_url(
+                                RichText::new("GitHub Star ↗")
+                                    .size(12.5)
+                                    .color(palette::INK_MUTED),
+                                GITHUB_REPO_URL,
+                            )
+                            .open_in_new_tab(true),
+                        );
+                    });
 
                     // Full-width feedback banner (clean warm toast, zero borders, tinted dismiss icon).
                     let mut clear_banner = false;

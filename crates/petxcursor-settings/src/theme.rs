@@ -75,6 +75,7 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
     visuals.faint_bg_color = palette::WARM_HOVER;
     visuals.extreme_bg_color = palette::PAPER;
     visuals.override_text_color = Some(palette::INK);
+    visuals.hyperlink_color = palette::INK;
 
     visuals.selection.bg_fill = palette::AMBER;
     visuals.selection.stroke = Stroke::new(1.0, palette::INK);
