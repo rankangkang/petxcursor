@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
+use petxcursor_core::RigArchetype;
 use petxcursor_pack::RigVoice;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -21,6 +22,13 @@ const SPIN_EL: f64 = 0.99;
 const SPIN_R: f64 = 7.4;
 const SPOKE_L: f64 = 5.4;
 const SPOKE_W: f64 = 3.5;
+
+fn fill_path_checked(pixmap: &mut Pixmap, path: &Path, paint: &Paint, xf: Transform) {
+    let bounds = path.bounds();
+    if bounds.width() > 1e-4 && bounds.height() > 1e-4 {
+        pixmap.fill_path(path, paint, FillRule::Winding, xf, None);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FxLayer {
@@ -286,7 +294,7 @@ pub fn draw_face_decals<D>(
                         let mut paint = Paint::default();
                         paint.set_color(rgba_alpha(pupil_col, alpha));
                         paint.anti_alias = true;
-                        pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+                        fill_path_checked(pixmap, &path, &paint, xf);
                     }
                 }
             }
@@ -342,7 +350,7 @@ pub fn draw_face_decals<D>(
                     let mut paint = Paint::default();
                     paint.set_color(rgba_alpha(nose_col, alpha));
                     paint.anti_alias = true;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+                    fill_path_checked(pixmap, &path, &paint, xf);
                 }
             }
         } else {
@@ -368,7 +376,7 @@ pub fn draw_face_decals<D>(
                     let mut paint = Paint::default();
                     paint.set_color(rgba_alpha(nose_col, alpha));
                     paint.anti_alias = true;
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+                    fill_path_checked(pixmap, &path, &paint, xf);
                 }
             }
         }
@@ -437,7 +445,7 @@ pub fn draw_face_decals<D>(
                         let mut paint = Paint::default();
                         paint.set_color(rgba_alpha(col, alpha));
                         paint.anti_alias = true;
-                        pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+                        fill_path_checked(pixmap, &path, &paint, xf);
                     }
                 }
             };
@@ -531,7 +539,7 @@ pub fn draw_face_decals<D>(
                 let mut paint = Paint::default();
                 paint.set_color(rgba_alpha(col, (spin_alpha * vis) as f32));
                 paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+                fill_path_checked(pixmap, &path, &paint, xf);
             }
         }
     }
@@ -564,7 +572,7 @@ fn draw_sticker_shape(
 
     if let Some(fc) = fill {
         paint.set_color(rgba_alpha(fc, alpha));
-        pixmap.fill_path(path, &paint, FillRule::Winding, xf, None);
+        fill_path_checked(pixmap, path, &paint, xf);
     }
     if let Some((sc, sw)) = stroke {
         paint.set_color(rgba_alpha(sc, alpha));
@@ -636,7 +644,7 @@ fn fill_ink_ribbon<W>(
         let mut paint = Paint::default();
         paint.set_color(rgba_alpha(INK_RGBA, alpha));
         paint.anti_alias = true;
-        pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+        fill_path_checked(pixmap, &path, &paint, xf);
     }
 }
 
@@ -844,7 +852,7 @@ fn draw_meow_bubble(
             let mut paint = Paint::default();
             paint.set_color(rgba_alpha([255, 255, 255, 255], alpha));
             paint.anti_alias = true;
-            pixmap.fill_path(&fill_path, &paint, FillRule::Winding, xf, None);
+            fill_path_checked(pixmap, &fill_path, &paint, xf);
             if kx < 9.0 * sc {
                 let st = Stroke {
                     width: (ink_w + 3.0 * sc) as f32,
@@ -1125,7 +1133,7 @@ pub fn draw_fx_layer(
                 };
                 pixmap.stroke_path(&path, &paint, &st, local_xf, None);
                 paint.set_color(rgba_alpha(AMBER_RGBA, a as f32));
-                pixmap.fill_path(&path, &paint, FillRule::Winding, local_xf, None);
+                fill_path_checked(pixmap, &path, &paint, local_xf);
             }
         }
     }
@@ -1205,13 +1213,22 @@ pub fn draw_fx_layer(
         };
         let heading = fwd.x.atan2(fwd.z);
         let root_y = pose.root.y;
+        let is_critter = skel.profile.archetype == RigArchetype::Critter;
         for (val, pt) in spots {
             if val < 0.01 {
                 continue;
             }
-            let r0 = (if both { 17.0 } else { 11.0 }) + (1.0 - val) * 7.0;
+            let mut r0 = (if both { 17.0 } else { 11.0 }) + (1.0 - val) * 7.0;
+            if is_critter {
+                r0 *= 0.75;
+            }
             let len = (3.0 + 5.0 * val) * if both { 1.15 } else { 1.0 };
             let alpha = clamp_f64(val * 1.8, 0.0, 1.0) as f32;
+            let burst_y = if is_critter {
+                mix_f64(root_y, pt.y, 0.78)
+            } else {
+                root_y
+            };
             let mut pb = PathBuilder::new();
             for d in -2..=2 {
                 let ang = heading + d as f64 * 0.62;
@@ -1220,11 +1237,11 @@ pub fn draw_fx_layer(
                 let c = ang.cos();
                 pb.move_to(
                     (pt.x + s * r0) as f32,
-                    ((pt.z + c * r0) * SIN_ELEV - root_y * COS_ELEV) as f32,
+                    ((pt.z + c * r0) * SIN_ELEV - burst_y * COS_ELEV) as f32,
                 );
                 pb.line_to(
                     (pt.x + s * (r0 + len * k)) as f32,
-                    ((pt.z + c * (r0 + len * k)) * SIN_ELEV - root_y * COS_ELEV) as f32,
+                    ((pt.z + c * (r0 + len * k)) * SIN_ELEV - burst_y * COS_ELEV) as f32,
                 );
             }
             if let Some(path) = pb.finish() {
@@ -1282,7 +1299,7 @@ pub fn draw_skeleton_debug(pixmap: &mut Pixmap, debug: &SkeletonDebug, scale: f3
             jb.push_circle(x, y, jr);
             if let Some(jp) = jb.finish() {
                 paint.set_color(rgba([255, 255, 255, 255]));
-                pixmap.fill_path(&jp, &paint, FillRule::Winding, xf, None);
+                fill_path_checked(pixmap, &jp, &paint, xf);
                 paint.set_color(rgba(col));
                 pixmap.stroke_path(&jp, &paint, &jst, xf, None);
             }

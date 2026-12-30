@@ -8,7 +8,7 @@ use egui::{
     Color32, ColorImage, Pos2, Rect, Sense, Shape, TextureHandle, TextureOptions, Ui,
     Vec2 as EguiVec2,
 };
-use petxcursor_core::clips::{eval_clip, ClipId};
+use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
 use petxcursor_core::config::{AppConfig, OcclusionFadeStyle, OcclusionMode, PointerStyle};
 use petxcursor_core::controller::{CatController, OcclusionInput, PawSide, COS_ELEV, SIN_ELEV};
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
@@ -173,6 +173,11 @@ impl PetPreviewState {
 
     pub(crate) fn invalidate_render_cache(&mut self) {
         self.last_render_key = None;
+    }
+
+    fn sync_procedural_archetype(&mut self, style: ProceduralStyle) {
+        self.controller
+            .set_archetype(style.profile.archetype, style.profile.walk_stance);
     }
 
     fn reset_live_hold(&mut self) {
@@ -522,7 +527,11 @@ impl PetPreviewState {
         col_h: f32,
     ) -> StageEvents {
         let mut events = StageEvents::default();
-        let is_procedural = ProceduralStyle::from_pack(pack).is_some();
+        let procedural_style = ProceduralStyle::from_pack(pack);
+        let is_procedural = procedural_style.is_some();
+        if let Some(style) = procedural_style {
+            self.sync_procedural_archetype(style);
+        }
         if self.mode != StageMode::Live || !is_procedural {
             self.reset_occlusion_feedback();
         }
@@ -551,6 +560,9 @@ impl PetPreviewState {
                         if mode == StageMode::Live {
                             self.controller = CatController::new(Vec2::new(220.0, 225.0), 1.45);
                             self.controller.set_bounds(440.0, 340.0);
+                            if let Some(style) = procedural_style {
+                                self.sync_procedural_archetype(style);
+                            }
                         }
                         self.reset_occlusion_feedback();
                     }
@@ -770,7 +782,7 @@ impl PetPreviewState {
 
         // Render the 3D procedural cat (or custom sprite-sheet pack) into our reusable HiDPI Pixmap.
         let mut next_render_key: Option<StageRenderKey> = None;
-        let rendered = if let Some(style) = ProceduralStyle::from_pack(pack) {
+        let rendered = if let Some(style) = procedural_style {
             let fallback_coat =
                 ProceduralCoat::from_pack_id(pack.id()).unwrap_or(ProceduralCoat::Black);
             if live_active {
@@ -949,7 +961,13 @@ impl PetPreviewState {
                 } else {
                     ((self.elapsed as f64) % dur) / dur
                 };
-                let mut pose = eval_clip(self.clip, phase, self.display_yaw);
+                let mut pose = eval_clip_for_archetype(
+                    style.profile.archetype,
+                    style.profile.walk_stance,
+                    self.clip,
+                    phase,
+                    self.display_yaw,
+                );
                 // Add the turntable heading yaw on top of any clip-internal yaw (e.g. purr360 / spinFall).
                 pose.root.yaw = wrap_angle_f64(pose.root.yaw + self.display_yaw);
 
@@ -1312,7 +1330,13 @@ impl PetPreviewState {
 /// for circular coat avatar buttons and pack tiles.
 pub fn render_style_avatar_image(style: ProceduralStyle, size_px: u32) -> Option<ColorImage> {
     let mut comp = Compositor::new();
-    let mut pose = eval_clip(ClipId::Sit, 0.0, -0.35);
+    let mut pose = eval_clip_for_archetype(
+        style.profile.archetype,
+        style.profile.walk_stance,
+        ClipId::Sit,
+        0.0,
+        -0.35,
+    );
     pose.root.yaw = -0.30;
     pose.head.yaw = 0.24;
     pose.head.roll = 0.05;
@@ -1778,8 +1802,10 @@ fn pet_opacity_params(
 mod tests {
     use super::*;
     use petxcursor_core::config::PointerStyle;
+    use petxcursor_core::{RigArchetype, WalkStance};
     use petxcursor_pack::{
         builtin_pack, builtin_pack_light, RigPreset, RigSpec, RigVoice, BUILTIN_BLACK_CAT_ID,
+        PACK_SCHEMA_VERSION_V2,
     };
 
     #[test]
@@ -1809,6 +1835,23 @@ mod tests {
 
         let avatar = render_coat_avatar_image(ProceduralCoat::Orange, 96);
         assert!(avatar.is_some());
+    }
+
+    #[test]
+    fn preview_syncs_controller_to_v2_procedural_archetype() {
+        let mut pack = builtin_pack_light(BUILTIN_BLACK_CAT_ID).expect("light black cat");
+        pack.manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        pack.manifest.rig = Some(RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            walk_stance: Some(WalkStance::Biped),
+            ..RigSpec::default()
+        });
+        let style = ProceduralStyle::from_pack(&pack).expect("procedural style");
+        let mut state = PetPreviewState::new();
+        state.sync_procedural_archetype(style);
+        assert_eq!(state.controller.archetype(), RigArchetype::Critter);
+        assert_eq!(state.controller.walk_stance(), WalkStance::Biped);
     }
 
     #[test]
@@ -2018,5 +2061,29 @@ mod tests {
         assert_eq!(key_a.pack_hash, key_b.pack_hash);
         assert_ne!(key_a.style_hash, key_b.style_hash);
         assert_ne!(key_a, key_b);
+
+        let mut rig_v2 = rig_a.clone();
+        rig_v2.manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        let spec = rig_v2.manifest.rig.as_mut().expect("rig");
+        spec.archetype = Some(RigArchetype::Critter);
+        spec.walk_stance = Some(WalkStance::Biped);
+        spec.cheek_puff = Some(1.0);
+        spec.torso_pear = Some(0.5);
+        spec.leg_scale = Some(0.8);
+        let key_v2 = state.stage_render_key(&rig_v2, &config, (440, 340), 2.0, 120, 0, 7, 11);
+        assert_ne!(key_a.style_hash, key_v2.style_hash);
+
+        let mut rig_v2_changed = rig_v2.clone();
+        rig_v2_changed
+            .manifest
+            .rig
+            .as_mut()
+            .expect("rig")
+            .cheek_puff = Some(1.25);
+        let key_v2_changed =
+            state.stage_render_key(&rig_v2_changed, &config, (440, 340), 2.0, 120, 0, 7, 11);
+        assert_eq!(key_v2.pack_hash, key_v2_changed.pack_hash);
+        assert_ne!(key_v2.style_hash, key_v2_changed.style_hash);
+        assert_ne!(key_v2, key_v2_changed);
     }
 }

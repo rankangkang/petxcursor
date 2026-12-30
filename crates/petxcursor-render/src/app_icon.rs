@@ -2,7 +2,7 @@
 //! (`#F6F6F3` -> `#E6E6E2` + tilted turntable disc) with either a 3D procedural
 //! built-in pet (`Rig3dRenderer`) or any custom `PetPack v1` sprite/icon frame.
 
-use petxcursor_core::clips::{eval_clip, ClipId};
+use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{LoadedPetPack, SpriteFrame};
 use tiny_skia::{
@@ -119,7 +119,13 @@ pub fn render_studio_style_app_icon_pixmap(style: ProceduralStyle, size: u32) ->
     let mut pm = new_studio_badge_pixmap(size)?;
     let s = size as f32;
 
-    let mut pose = eval_clip(ClipId::Sit, 0.0, -0.55);
+    let mut pose = eval_clip_for_archetype(
+        style.profile.archetype,
+        style.profile.walk_stance,
+        ClipId::Sit,
+        0.0,
+        -0.55,
+    );
     pose.root.yaw = -0.55;
     let mut rig = Rig3dRenderer::new();
     let opts = Rig3dOptions {

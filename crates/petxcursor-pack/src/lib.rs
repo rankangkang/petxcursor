@@ -23,6 +23,7 @@ pub use loader::{
 pub use manifest::{
     parse_hex_rgba, validate_manifest, validate_relative_asset_path, validate_sheet_bounds,
     AnimationSpec, CoatPattern, CursorConfig, DirectionMode, DisplayConfig, EarShape, FilterMode,
-    FollowConfig, PackManifest, PackMeta, RigPreset, RigSpec, RigVoice, ShadowConfig, SheetSpec,
-    TailShape, ValidationIssue, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION, PACK_SCHEMA_VERSION,
+    FollowConfig, PackManifest, PackMeta, RigArchetype, RigPreset, RigSpec, RigVoice, ShadowConfig,
+    SheetSpec, TailShape, ValidationIssue, WalkStance, MAX_PACK_PIXELS, MAX_SHEET_DIMENSION,
+    PACK_SCHEMA_VERSION, PACK_SCHEMA_VERSION_V2,
 };

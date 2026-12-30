@@ -17,12 +17,16 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use crate::clips::{
-    apply_scream, eval_clip, meow_envelope, stretch_at, ClipId, MEOW_DOWN, MEOW_UP, PAW_HIT_PHASE,
-    PAW_REACH_Z, RUN_STRIDE, WALK_STRIDE,
+    apply_scream, eval_clip_for_archetype, meow_envelope, stretch_at, ClipId, MEOW_DOWN, MEOW_UP,
+    PAW_HIT_PHASE, PAW_REACH_Z, RUN_STRIDE, WALK_STRIDE,
+};
+use crate::clips_critter::{
+    CRITTER_PAW_METRIC_REACH_Z, CRITTER_RUN_STRIDE_BIPED, CRITTER_RUN_STRIDE_SCURRY,
+    CRITTER_WALK_STRIDE_BIPED, CRITTER_WALK_STRIDE_SCURRY,
 };
 use crate::pose::{
     clamp_f64, exp_alpha, mix_f64, smoothstep_f64, wrap_angle_f64, CatPose, LegId, PoseBlender,
-    DEG, TAU,
+    RigArchetype, WalkStance, DEG, TAU,
 };
 use crate::state_machine::PetAction;
 use crate::Vec2;
@@ -39,6 +43,53 @@ pub const DEFAULT_HEADING: f64 = -35.0 * DEG;
 const BODY_Y_OFFSET: f64 = 24.0;
 const BODY_RADIUS: f64 = 32.0;
 const BASE_CLEARANCE: f64 = 18.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArchetypeMetrics {
+    pub body_y_offset: f64,
+    pub body_radius: f64,
+    pub base_clearance: f64,
+    pub walk_stride: f64,
+    pub run_stride: f64,
+    pub paw_reach_z: f64,
+    pub paw_hit_phase: f64,
+    /// Which limbs (`[FL, FR, BL, BR]`) participate in world-space foot-locking during Idle/Sit/Loading.
+    /// Quadruped locks all 4 (`[true, true, true, true]`); Critter upright locks only hind feet (`[false, false, true, true]`).
+    pub idle_foot_lock_mask: [bool; 4],
+}
+
+impl ArchetypeMetrics {
+    pub fn for_archetype(archetype: RigArchetype, stance: WalkStance) -> Self {
+        match archetype {
+            RigArchetype::Quadruped => Self {
+                body_y_offset: BODY_Y_OFFSET,
+                body_radius: BODY_RADIUS,
+                base_clearance: BASE_CLEARANCE,
+                walk_stride: WALK_STRIDE,
+                run_stride: RUN_STRIDE,
+                paw_reach_z: PAW_REACH_Z,
+                paw_hit_phase: PAW_HIT_PHASE,
+                idle_foot_lock_mask: [true, true, true, true],
+            },
+            RigArchetype::Critter => {
+                let (walk_stride, run_stride) = match stance {
+                    WalkStance::Scurry => (CRITTER_WALK_STRIDE_SCURRY, CRITTER_RUN_STRIDE_SCURRY),
+                    WalkStance::Biped => (CRITTER_WALK_STRIDE_BIPED, CRITTER_RUN_STRIDE_BIPED),
+                };
+                Self {
+                    body_y_offset: 20.0,
+                    body_radius: 27.0,
+                    base_clearance: 15.0,
+                    walk_stride,
+                    run_stride,
+                    paw_reach_z: CRITTER_PAW_METRIC_REACH_Z,
+                    paw_hit_phase: PAW_HIT_PHASE,
+                    idle_foot_lock_mask: [false, false, true, true],
+                }
+            }
+        }
+    }
+}
 
 #[inline]
 fn soft_sat(v: f64, limit: f64) -> f64 {
@@ -392,16 +443,30 @@ struct ClipFacts {
     spin0: f64,
 }
 
-fn clip_facts() -> &'static ClipFacts {
-    static FACTS: OnceLock<ClipFacts> = OnceLock::new();
-    FACTS.get_or_init(|| {
+fn clip_facts_for(archetype: RigArchetype, stance: WalkStance) -> &'static ClipFacts {
+    static FACTS: [OnceLock<ClipFacts>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let idx = match (archetype, stance) {
+        (RigArchetype::Quadruped, WalkStance::Scurry) => 0,
+        (RigArchetype::Quadruped, WalkStance::Biped) => 1,
+        (RigArchetype::Critter, WalkStance::Scurry) => 2,
+        (RigArchetype::Critter, WalkStance::Biped) => 3,
+    };
+    FACTS[idx].get_or_init(|| {
+        let metrics = ArchetypeMetrics::for_archetype(archetype, stance);
+        let eval =
+            |clip, phase, seed| eval_clip_for_archetype(archetype, stance, clip, phase, seed);
         // sit_at: phase in lieDown closest to sit(0)
-        let sit0 = eval_clip(ClipId::Sit, 0.0, 0.0);
+        let sit0 = eval(ClipId::Sit, 0.0, 0.0);
         let mut sit_at = 0.0;
         let mut best = f64::INFINITY;
         for i in 0..=80 {
             let t = 0.6 * i as f64 / 80.0;
-            let p = eval_clip(ClipId::LieDown, t, 0.0);
+            let p = eval(ClipId::LieDown, t, 0.0);
             let d = (p.pelvis.x - sit0.pelvis.x).powi(2)
                 + (p.pelvis.y - sit0.pelvis.y).powi(2)
                 + (p.pelvis.z - sit0.pelvis.z).powi(2)
@@ -418,11 +483,11 @@ fn clip_facts() -> &'static ClipFacts {
         }
 
         // rise_at: first phase in wake where pelvis.y > 0.8 * idle.pelvis.y
-        let idle0 = eval_clip(ClipId::Idle, 0.0, 0.0);
+        let idle0 = eval(ClipId::Idle, 0.0, 0.0);
         let mut rise_at = 0.35;
         for i in 0..=100 {
             let t = i as f64 / 100.0;
-            if eval_clip(ClipId::Wake, t, 0.0).pelvis.y > 0.8 * idle0.pelvis.y {
+            if eval(ClipId::Wake, t, 0.0).pelvis.y > 0.8 * idle0.pelvis.y {
                 rise_at = t;
                 break;
             }
@@ -433,7 +498,7 @@ fn clip_facts() -> &'static ClipFacts {
             let mut max_z = [f64::NEG_INFINITY; 4];
             let mut all_air = [false; 72];
             for (i, air_slot) in all_air.iter_mut().enumerate() {
-                let p = eval_clip(clip, i as f64 / 72.0, 0.0);
+                let p = eval(clip, i as f64 / 72.0, 0.0);
                 let mut min_y = f64::INFINITY;
                 for (li, id) in LegId::ALL.iter().enumerate() {
                     let leg = p.leg(*id);
@@ -465,8 +530,8 @@ fn clip_facts() -> &'static ClipFacts {
             GaitFacts { stride, mid, air }
         };
 
-        let load0 = eval_clip(ClipId::Loading, 0.0, 0.0);
-        let load2 = eval_clip(ClipId::Loading, 0.02, 0.0);
+        let load0 = eval(ClipId::Loading, 0.0, 0.0);
+        let load2 = eval(ClipId::Loading, 0.02, 0.0);
         let spin = frac(load2.spinner.phase - load0.spinner.phase)
             / 0.02
             / ClipId::Loading.spec().duration;
@@ -474,10 +539,10 @@ fn clip_facts() -> &'static ClipFacts {
         ClipFacts {
             sit_at,
             rise_at,
-            walk: build_gait(ClipId::Walk, WALK_STRIDE),
-            run: build_gait(ClipId::Run, RUN_STRIDE),
-            hit: PAW_HIT_PHASE,
-            reach: PAW_REACH_Z + 1.8,
+            walk: build_gait(ClipId::Walk, metrics.walk_stride),
+            run: build_gait(ClipId::Run, metrics.run_stride),
+            hit: metrics.paw_hit_phase,
+            reach: metrics.paw_reach_z + 1.8,
             spin,
             spin0: load0.spinner.phase,
         }
@@ -715,6 +780,8 @@ pub struct ControllerTickOutput {
 
 /// Complete procedural 3D cat controller (`JA.CatController`).
 pub struct CatController {
+    archetype: RigArchetype,
+    walk_stance: WalkStance,
     scale: f64,
     reduced_motion: bool,
     bounds_min_x: f64,
@@ -826,7 +893,9 @@ pub struct CatController {
 
 impl CatController {
     pub fn new(initial_cursor: Vec2, scale: f64) -> Self {
-        let facts = clip_facts();
+        let archetype = RigArchetype::Quadruped;
+        let walk_stance = WalkStance::Scurry;
+        let facts = clip_facts_for(archetype, walk_stance);
         let sc = scale.max(0.2);
         let cx = initial_cursor.x as f64;
         let cy = initial_cursor.y as f64;
@@ -835,11 +904,13 @@ impl CatController {
         let wz = cy / (sc * SIN_ELEV);
         let pos_x = wx - facts.reach * yaw.sin();
         let pos_z = wz - facts.reach * yaw.cos();
-        let initial_pose = eval_clip(ClipId::Idle, 0.0, yaw);
+        let initial_pose = eval_clip_for_archetype(archetype, walk_stance, ClipId::Idle, 0.0, yaw);
         let mut blender = PoseBlender::new();
         blender.seed(&initial_pose);
 
         Self {
+            archetype,
+            walk_stance,
             scale: sc,
             reduced_motion: false,
             bounds_min_x: f64::NEG_INFINITY,
@@ -941,6 +1012,34 @@ impl CatController {
         }
     }
 
+    pub fn set_archetype(&mut self, archetype: RigArchetype, walk_stance: WalkStance) {
+        if self.archetype == archetype && self.walk_stance == walk_stance {
+            return;
+        }
+        self.archetype = archetype;
+        self.walk_stance = walk_stance;
+        self.feet = [None; 4];
+        self.begin_blend(0.2);
+    }
+
+    pub fn archetype(&self) -> RigArchetype {
+        self.archetype
+    }
+
+    pub fn walk_stance(&self) -> WalkStance {
+        self.walk_stance
+    }
+
+    #[inline]
+    fn metrics(&self) -> ArchetypeMetrics {
+        ArchetypeMetrics::for_archetype(self.archetype, self.walk_stance)
+    }
+
+    #[inline]
+    fn clip_facts(&self) -> &'static ClipFacts {
+        clip_facts_for(self.archetype, self.walk_stance)
+    }
+
     pub fn set_timing(&mut self, timing: ControllerTiming) {
         self.timing = timing;
     }
@@ -968,9 +1067,9 @@ impl CatController {
 
     #[inline]
     fn effective_reach(&self) -> f64 {
-        let base = (clip_facts().reach * self.follow_distance_mult).max(8.0);
+        let base = (self.clip_facts().reach * self.follow_distance_mult).max(8.0);
         if let Some(g) = self.grab {
-            let grab_reach = (clip_facts().reach + g.standoff).max(8.0);
+            let grab_reach = (self.clip_facts().reach + g.standoff).max(8.0);
             if g.on {
                 grab_reach
             } else {
@@ -1201,12 +1300,13 @@ impl CatController {
         cursor_vy: f64,
     ) -> (f64, f64, f64, f64) {
         let scale = self.scale;
-        let r_safe = (BODY_RADIUS + BASE_CLEARANCE)
+        let metrics = self.metrics();
+        let r_safe = (metrics.body_radius + metrics.base_clearance)
             * self.safe_ring_expand
             * self.follow_distance_mult.max(0.75)
             * scale;
         let body_x = self.wx_to_px(self.pos_x);
-        let body_y = self.wz_to_py(self.pos_z) - BODY_Y_OFFSET * scale;
+        let body_y = self.wz_to_py(self.pos_z) - metrics.body_y_offset * scale;
         let ox = body_x - cursor_x;
         let oy = body_y - cursor_y;
         let body_dist_px = ox.hypot(oy);
@@ -1214,7 +1314,7 @@ impl CatController {
         if body_dist_px > r_safe * 1.45 || cursor_speed < 20.0 {
             self.dodge_side = 0.0;
         }
-        let margin = (BODY_RADIUS + 10.0) * scale;
+        let margin = (metrics.body_radius + 10.0) * scale;
         let bound_clearance = |x: f64, y: f64| -> f64 {
             let mut clearance = f64::INFINITY;
             if self.bounds_min_x.is_finite() {
@@ -1339,7 +1439,7 @@ impl CatController {
         }
 
         let desired_root_x = target_bx;
-        let desired_root_y = target_by + BODY_Y_OFFSET * scale;
+        let desired_root_y = target_by + metrics.body_y_offset * scale;
         (
             self.px_to_wx(desired_root_x),
             self.py_to_wz(desired_root_y),
@@ -1492,7 +1592,7 @@ impl CatController {
     }
 
     fn wake_from_rest(&mut self, fast: bool) {
-        let facts = clip_facts();
+        let facts = self.clip_facts();
         let cur = self.clip_state.clip;
         let to_idle = |this: &mut Self, dur: f64| {
             this.switch_clip(ClipId::Idle, dur, 0.0);
@@ -2232,7 +2332,7 @@ impl CatController {
         let mut best_err = f64::INFINITY;
         for u in 0..24 {
             let q = u as f64 / 24.0;
-            let p = eval_clip(clip, q, self.yaw);
+            let p = eval_clip_for_archetype(self.archetype, self.walk_stance, clip, q, self.yaw);
             let mut err = 0.0;
             for (idx, id) in LegId::ALL.iter().enumerate() {
                 let Some(foot) = self.feet[idx] else {
@@ -2253,7 +2353,7 @@ impl CatController {
     }
 
     fn apply_paw_overlay(&mut self, pose: &mut CatPose, dt: f64) {
-        let facts = clip_facts();
+        let facts = self.clip_facts();
         let Some(paw) = &mut self.paw else {
             return;
         };
@@ -2291,8 +2391,8 @@ impl CatController {
             return;
         }
 
-        let u = eval_clip(clip, paw.t, self.yaw);
-        let d = eval_clip(clip, 0.0, self.yaw);
+        let u = eval_clip_for_archetype(self.archetype, self.walk_stance, clip, paw.t, self.yaw);
+        let d = eval_clip_for_archetype(self.archetype, self.walk_stance, clip, 0.0, self.yaw);
         let target_mv = if self.gait == ClipId::Idle { 0.0 } else { 1.0 };
         let mv = match paw.mv {
             Some(prev) => prev + (target_mv - prev) * exp_alpha(dt, 0.05),
@@ -2307,10 +2407,15 @@ impl CatController {
         }) * (1.0 - smoothstep_f64(0.76, 1.0, paw.t));
 
         let active_legs = paw.side.legs();
-        let w_root = 1.0 - 0.6 * mv;
-        let w_pelvis = 1.0 - 0.55 * mv;
-        let w_chest = 1.0 - 0.3 * mv;
-        let w_other = 1.0 - 0.15 * mv;
+        // Keep the low scurry silhouette intact when swatting on the run: a full upright paw
+        // lean would drop the bean torso into the floor instead of reading as a cute lunging swat.
+        let scurrying = self.archetype == RigArchetype::Critter
+            && self.walk_stance == WalkStance::Scurry
+            && self.gait != ClipId::Idle;
+        let w_root = if scurrying { 0.25 } else { 1.0 - 0.6 * mv };
+        let w_pelvis = if scurrying { 0.25 } else { 1.0 - 0.55 * mv };
+        let w_chest = if scurrying { 0.35 } else { 1.0 - 0.3 * mv };
+        let w_other = if scurrying { 0.45 } else { 1.0 - 0.15 * mv };
         let w_leg = 1.0 - mv;
 
         // Root (additive)
@@ -2499,7 +2604,8 @@ impl CatController {
         active_legs: &[LegId],
         air_lift: f64,
     ) {
-        let facts = clip_facts();
+        let facts = self.clip_facts();
+        let metrics = self.metrics();
         let total_yaw = self.yaw + pose.root.yaw;
         let cy = total_yaw.cos();
         let sy = total_yaw.sin();
@@ -2542,7 +2648,11 @@ impl CatController {
             foot.by = leg.y;
             foot.curl = leg.curl;
 
-            if skip_lock || leg.y > 0.9 || active_legs.contains(id) {
+            if skip_lock
+                || !metrics.idle_foot_lock_mask[idx]
+                || leg.y > 0.9
+                || active_legs.contains(id)
+            {
                 foot.step = None;
                 foot.down = false;
                 let tau = if active_legs.contains(id) {
@@ -2664,7 +2774,13 @@ impl CatController {
                 }
             } else if active_legs.contains(id) {
                 if let Some(paw) = &mut self.paw {
-                    let hit_pose = eval_clip(paw.side.clip(), facts.hit, self.yaw);
+                    let hit_pose = eval_clip_for_archetype(
+                        self.archetype,
+                        self.walk_stance,
+                        paw.side.clip(),
+                        facts.hit,
+                        self.yaw,
+                    );
                     let hit_leg = hit_pose.leg(*id);
                     let px = if active_legs.len() > 1 {
                         0.0
@@ -2709,7 +2825,7 @@ impl CatController {
 
     /// Advances the entire procedural 3D cat controller by `dt_sec` seconds.
     pub fn update(&mut self, dt_sec: f64, now_ms: Option<f64>) -> ControllerTickOutput {
-        let facts = clip_facts();
+        let facts = self.clip_facts();
         let dt = clamp_f64(if dt_sec.is_finite() { dt_sec } else { 0.0 }, 0.0, 0.05).max(1e-4);
         self.now_ms = match now_ms {
             Some(t) if t.is_finite() => t,
@@ -2842,9 +2958,10 @@ impl CatController {
         }
 
         if self.safe_ring_active() && Self::is_resting_clip(self.clip_state.clip) {
+            let metrics = self.metrics();
             let body_x = self.wx_to_px(self.pos_x);
-            let body_y = self.wz_to_py(self.pos_z) - BODY_Y_OFFSET * self.scale;
-            if (body_x - self.cur_x).hypot(body_y - self.cur_y) < BODY_RADIUS * self.scale {
+            let body_y = self.wz_to_py(self.pos_z) - metrics.body_y_offset * self.scale;
+            if (body_x - self.cur_x).hypot(body_y - self.cur_y) < metrics.body_radius * self.scale {
                 self.wake_from_rest(false);
                 if self.clip_state.clip == ClipId::Wake {
                     self.clip_state.full = false;
@@ -3411,21 +3528,24 @@ impl CatController {
             self.laser_stalk.wiggle_t = 0.0;
         }
 
+        let archetype = self.archetype;
+        let walk_stance = self.walk_stance;
+        let yaw = self.yaw;
+        let eval = |clip, phase| eval_clip_for_archetype(archetype, walk_stance, clip, phase, yaw);
         let mut pose = if clip_now == ClipId::Idle {
             if self.gait == ClipId::Idle {
-                eval_clip(
+                eval(
                     ClipId::Idle,
                     if self.reduced_motion {
                         0.0
                     } else {
                         frac(self.idle_phase)
                     },
-                    self.yaw,
                 )
             } else if self.reduced_motion && self.overspeed > 0.0 {
-                eval_clip(ClipId::Idle, 0.0, self.yaw)
+                eval(ClipId::Idle, 0.0)
             } else {
-                let mut p = eval_clip(self.gait, self.gait_phase, self.yaw);
+                let mut p = eval(self.gait, self.gait_phase);
                 if stride_scale > 1.0 {
                     let gf = if self.gait == ClipId::Run {
                         &facts.run
@@ -3440,16 +3560,15 @@ impl CatController {
                 p
             }
         } else if self.reduced_motion && clip_now == ClipId::Roll {
-            eval_clip(ClipId::Roll, 0.86, self.yaw)
+            eval(ClipId::Roll, 0.86)
         } else if self.reduced_motion && Self::is_spin_or_purr(clip_now) {
-            let mut p = eval_clip(
+            let mut p = eval(
                 clip_now,
                 if clip_now == ClipId::SpinFall {
                     0.74
                 } else {
                     0.5
                 },
-                self.yaw,
             );
             if clip_now == ClipId::Purr360 {
                 p.root.yaw = 0.0;
@@ -3461,7 +3580,7 @@ impl CatController {
             } else {
                 self.clip_state.t.min(1.0)
             };
-            eval_clip(clip_now, q, self.yaw)
+            eval(clip_now, q)
         };
 
         // Overlay 1: Paw click / 3-click combo / walk-swat
@@ -3483,14 +3602,16 @@ impl CatController {
             if clip_now == ClipId::SpinFall || (!g.on && g.g < 0.01) {
                 self.grab = None;
             } else {
-                let sp = stretch_at(
-                    if self.reduced_motion {
-                        0.0
-                    } else {
-                        frac(g.t / ClipId::Stretch.spec().duration)
-                    },
-                    g.height,
-                );
+                let stretch_phase = if self.reduced_motion {
+                    0.0
+                } else {
+                    frac(g.t / ClipId::Stretch.spec().duration)
+                };
+                let sp = if self.archetype == RigArchetype::Critter {
+                    crate::clips_critter::critter_stretch_at(stretch_phase, g.height)
+                } else {
+                    stretch_at(stretch_phase, g.height)
+                };
                 let gg = g.g;
                 pose.pelvis.x = mix_f64(pose.pelvis.x, sp.pelvis.x, gg * 0.85);
                 pose.pelvis.y = mix_f64(pose.pelvis.y, sp.pelvis.y, gg * 0.85);
@@ -3737,11 +3858,12 @@ impl CatController {
 
         let root_sx = self.wx_to_px(self.pos_x);
         let root_sy = self.wz_to_py(self.pos_z);
+        let metrics = self.metrics();
         let body_center_screen = Vec2::new(
             root_sx as f32,
-            (root_sy - BODY_Y_OFFSET * self.scale) as f32,
+            (root_sy - metrics.body_y_offset * self.scale) as f32,
         );
-        let body_radius_px = (BODY_RADIUS * self.scale) as f32;
+        let body_radius_px = (metrics.body_radius * self.scale) as f32;
         let petting_or_spinning = self.is_petting_or_spinning();
         let output_reach = self.effective_reach();
         let reach_sx = self.wx_to_px(self.pos_x + output_reach * self.yaw.sin());
@@ -3793,6 +3915,233 @@ impl CatController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archetype_switch_updates_metrics_and_clears_foot_locks_while_preserving_quadruped_defaults()
+    {
+        let quadruped =
+            ArchetypeMetrics::for_archetype(RigArchetype::Quadruped, WalkStance::Scurry);
+        assert_eq!(
+            quadruped,
+            ArchetypeMetrics {
+                body_y_offset: 24.0,
+                body_radius: 32.0,
+                base_clearance: 18.0,
+                walk_stride: WALK_STRIDE,
+                run_stride: RUN_STRIDE,
+                paw_reach_z: PAW_REACH_Z,
+                paw_hit_phase: PAW_HIT_PHASE,
+                idle_foot_lock_mask: [true, true, true, true],
+            }
+        );
+        let critter = ArchetypeMetrics::for_archetype(RigArchetype::Critter, WalkStance::Scurry);
+        assert_eq!(
+            critter,
+            ArchetypeMetrics {
+                body_y_offset: 20.0,
+                body_radius: 27.0,
+                base_clearance: 15.0,
+                walk_stride: 22.0,
+                run_stride: 52.0,
+                paw_reach_z: 26.0,
+                paw_hit_phase: PAW_HIT_PHASE,
+                idle_foot_lock_mask: [false, false, true, true],
+            }
+        );
+        let biped = ArchetypeMetrics::for_archetype(RigArchetype::Critter, WalkStance::Biped);
+        assert_eq!(
+            biped,
+            ArchetypeMetrics {
+                walk_stride: 20.0,
+                run_stride: 44.0,
+                ..critter
+            }
+        );
+        assert_eq!(
+            clip_facts_for(RigArchetype::Critter, WalkStance::Scurry)
+                .walk
+                .stride,
+            critter.walk_stride
+        );
+        assert_eq!(
+            clip_facts_for(RigArchetype::Critter, WalkStance::Biped)
+                .run
+                .stride,
+            biped.run_stride
+        );
+        assert_eq!(
+            clip_facts_for(RigArchetype::Critter, WalkStance::Biped).reach,
+            critter.paw_reach_z + 1.8
+        );
+
+        let mut ctrl = CatController::new(Vec2::new(400.0, 300.0), 1.0);
+        assert_eq!(ctrl.archetype(), RigArchetype::Quadruped);
+        assert_eq!(ctrl.walk_stance(), WalkStance::Scurry);
+        ctrl.feet[0] = Some(FootLock {
+            x: 1.0,
+            z: 2.0,
+            y: 3.0,
+            bx: 1.0,
+            bz: 2.0,
+            by: 3.0,
+            rx: 0.0,
+            rz: 0.0,
+            h: 0.0,
+            curl: 0.0,
+            step: None,
+            down: true,
+        });
+        ctrl.set_archetype(RigArchetype::Quadruped, WalkStance::Scurry);
+        assert!(ctrl.feet[0].is_some());
+        assert!(!ctrl.blender.is_active());
+
+        ctrl.set_archetype(RigArchetype::Critter, WalkStance::Biped);
+        assert_eq!(ctrl.archetype(), RigArchetype::Critter);
+        assert_eq!(ctrl.walk_stance(), WalkStance::Biped);
+        assert!(ctrl.feet.iter().all(Option::is_none));
+        assert!(ctrl.blender.is_active());
+
+        let out = ctrl.update(1.0 / 60.0, Some(16.0));
+        assert!((out.body_radius_px - 27.0).abs() < 1e-6);
+        assert!(((out.root_screen_pos.y - out.body_center_screen.y) - 20.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn critter_controller_walks_idles_paws_sleeps_and_purrs_with_short_reach() {
+        let quadruped = CatController::new(Vec2::new(400.0, 400.0), 1.0);
+        let mut ctrl = CatController::new(Vec2::new(400.0, 400.0), 1.0);
+        ctrl.set_archetype(RigArchetype::Critter, WalkStance::Scurry);
+        assert!(
+            ctrl.effective_reach() < quadruped.effective_reach(),
+            "critter reach {} should be shorter than quadruped reach {}",
+            ctrl.effective_reach(),
+            quadruped.effective_reach()
+        );
+        assert!((ctrl.effective_reach() - 27.8).abs() < 1e-9);
+
+        let mut t = 0.0;
+        let mut cursor_x = 400.0;
+        let assert_finite = |out: &ControllerTickOutput, label: &str| {
+            for (ch, value) in out.pose.to_array().iter().enumerate() {
+                assert!(
+                    value.is_finite(),
+                    "non-finite critter controller channel {ch} during {label}: {value}"
+                );
+            }
+        };
+
+        // Walk → Idle.
+        let mut saw_walk = false;
+        let mut saw_idle_after_walk = false;
+        for _ in 0..36 {
+            t += 16.0;
+            cursor_x += 5.0;
+            ctrl.pointer_move(cursor_x, 400.0, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            assert_finite(&out, "critter walk");
+            saw_walk |= out.state == PetAction::Walk;
+        }
+        for _ in 0..80 {
+            t += 16.0;
+            ctrl.pointer_move(cursor_x, 400.0, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            assert_finite(&out, "critter walk-to-idle");
+            if saw_walk && out.state == PetAction::Idle {
+                saw_idle_after_walk = true;
+                break;
+            }
+        }
+        assert!(saw_walk, "critter should enter Walk");
+        assert!(saw_idle_after_walk, "critter should return to Idle");
+
+        // PawLeft hit.
+        ctrl.trigger(PetAction::PawLeft);
+        let mut saw_paw_hit = false;
+        for _ in 0..50 {
+            t += 16.0;
+            ctrl.pointer_move(cursor_x, 400.0, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            assert_finite(&out, "critter paw");
+            saw_paw_hit |= out.paw_hit.is_some();
+            if saw_paw_hit && out.pose.fx.impact_l <= 0.0 {
+                break;
+            }
+        }
+        assert!(saw_paw_hit, "PawLeft should emit a hit event for Critter");
+
+        // Sleep.
+        ctrl.trigger(PetAction::Sleep);
+        let mut saw_sleep = false;
+        for _ in 0..260 {
+            t += 16.0;
+            ctrl.pointer_move(cursor_x, 400.0, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            assert_finite(&out, "critter sleep");
+            if out.state == PetAction::Sleep {
+                saw_sleep = true;
+                break;
+            }
+        }
+        assert!(saw_sleep, "critter controller should reach Sleep");
+
+        // Purr360.
+        ctrl.trigger(PetAction::Purr);
+        let mut saw_purr = false;
+        let mut max_happy = 0.0_f64;
+        for _ in 0..120 {
+            t += 16.0;
+            ctrl.pointer_move(cursor_x, 400.0, Some(t));
+            let out = ctrl.update(0.016, Some(t));
+            assert_finite(&out, "critter purr");
+            if out.state == PetAction::Purr {
+                saw_purr = true;
+                max_happy = max_happy.max(out.pose.eyes.happy);
+            }
+        }
+        assert!(saw_purr, "critter controller should enter Purr360");
+        assert!(max_happy > 0.8, "critter purr should show happy eyes");
+    }
+
+    #[test]
+    fn critter_foot_lock_mask_keeps_idle_front_paws_free_while_quadruped_locks_all() {
+        for (archetype, stance, front_locked) in [
+            (RigArchetype::Quadruped, WalkStance::Scurry, true),
+            (RigArchetype::Critter, WalkStance::Biped, false),
+        ] {
+            let mut ctrl = CatController::new(Vec2::new(400.0, 300.0), 1.0);
+            ctrl.set_archetype(archetype, stance);
+            ctrl.pos_x = 0.0;
+            ctrl.pos_z = 0.0;
+            ctrl.yaw = 0.0;
+            ctrl.yaw_vel = 0.0;
+            ctrl.speed_smooth = 0.0;
+            ctrl.gait = ClipId::Idle;
+
+            let initial = eval_clip_for_archetype(archetype, stance, ClipId::Idle, 0.0, 0.0);
+            let mut first = initial;
+            ctrl.apply_foot_locking(&mut first, 1.0 / 60.0, ClipId::Idle, &[], 0.0);
+
+            ctrl.pos_x = 10.0;
+            let mut moved = initial;
+            ctrl.apply_foot_locking(&mut moved, 1.0 / 60.0, ClipId::Idle, &[], 0.0);
+
+            if front_locked {
+                assert!(
+                    (moved.leg_fl.x - initial.leg_fl.x).abs() > 9.0,
+                    "quadruped front paw should stay pinned to its world-space plant"
+                );
+            } else {
+                assert!(
+                    (moved.leg_fl.x - initial.leg_fl.x).abs() < 1e-9,
+                    "critter front paw should follow the pose instead of locking"
+                );
+                assert!(
+                    (moved.leg_bl.x - initial.leg_bl.x).abs() > 9.0,
+                    "critter hind paw should remain world-space locked"
+                );
+            }
+        }
+    }
 
     #[test]
     fn hard_shake_triggers_spin_fall_and_soft_shake_triggers_purr360() {
@@ -4691,7 +5040,8 @@ mod tests {
 
         assert!(near.grab_with_standoff(12.0, 4.0, 9.0, None));
         assert!(far.grab_with_standoff(12.0, 4.0, 9.0, None));
-        let grab_reach = (clip_facts().reach + 9.0).max(8.0);
+        let facts = clip_facts_for(RigArchetype::Quadruped, WalkStance::Scurry);
+        let grab_reach = (facts.reach + 9.0).max(8.0);
         assert!((near.effective_reach() - grab_reach).abs() < 1e-9);
         assert!((far.effective_reach() - grab_reach).abs() < 1e-9);
         assert!(baseline.effective_reach() < grab_reach);
@@ -4717,7 +5067,7 @@ mod tests {
         assert_eq!(after.dy, 2.0);
         assert_eq!(after.standoff, 13.0);
         assert!(!near.pending_grab_started);
-        assert!((near.effective_reach() - (clip_facts().reach + 13.0).max(8.0)).abs() < 1e-9);
+        assert!((near.effective_reach() - (facts.reach + 13.0).max(8.0)).abs() < 1e-9);
 
         let mut compat = CatController::new(pos, 1.0);
         assert!(compat.grab(8.0, 0.0, None));

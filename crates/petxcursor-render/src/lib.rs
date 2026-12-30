@@ -19,8 +19,9 @@ pub use compositor::{
 pub use cursor_draw::{draw_cursor, CursorDrawParams};
 pub use effects::{draw_effects, PositionedEffect};
 pub use rig3d::{
-    draw_click_ripple, draw_distant_hotspot_dot, CoatPalette, ProceduralCoat, ProceduralStyle,
-    Rig3dOptions, Rig3dRenderer,
+    draw_click_ripple, draw_distant_hotspot_dot, estimate_rig_budget, validate_rig_budget,
+    CoatPalette, CompiledRig, ProceduralCoat, ProceduralStyle, Rig3dOptions, Rig3dRenderer,
+    RigBudget,
 };
 pub use skeleton3d::{
     eval_ear_slice_for_profile, project_22, solve_skeleton, solve_skeleton_for_profile,

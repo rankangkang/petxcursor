@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose, EarPose, LegPose};
+use petxcursor_core::{RigArchetype, WalkStance};
 use petxcursor_pack::{EarShape, RigPreset, RigSpec, RigVoice, TailShape};
 
 pub const SKULL_RADII: [f64; 3] = [26.0, 20.0, 21.5];
@@ -23,6 +24,8 @@ pub const EAR_TIP_X: f64 = 15.5;
 pub const EAR_TIP_Y: f64 = 41.0;
 pub const EAR_TIP_Z: f64 = -2.5;
 pub const EAR_HEIGHT: f64 = 25.0;
+// Keeps the Critter belly plump without its mid-blend swallowing the neck tuck.
+pub(crate) const CRITTER_BODY_SCALE: f64 = 0.82;
 
 /// Species anatomical rig profile for procedural 3D rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -115,6 +118,11 @@ pub struct RigProfile {
     pub tail_r1: f64,
     pub has_muzzle: bool,
     pub voice: RigVoice,
+    pub archetype: RigArchetype,
+    pub walk_stance: WalkStance,
+    pub cheek_puff: f64,
+    pub torso_pear: f64,
+    pub leg_scale: f64,
 }
 
 impl RigProfile {
@@ -141,6 +149,11 @@ impl RigProfile {
             } else {
                 RigVoice::Cat
             },
+            archetype: RigArchetype::Quadruped,
+            walk_stance: WalkStance::Scurry,
+            cheek_puff: 0.0,
+            torso_pear: 0.0,
+            leg_scale: 1.0,
         }
     }
 
@@ -162,12 +175,32 @@ impl RigProfile {
                 tail_r1: 4.5,
                 has_muzzle: false,
                 voice: RigVoice::Squeak,
+                archetype: RigArchetype::Quadruped,
+                walk_stance: WalkStance::Scurry,
+                cheek_puff: 0.0,
+                torso_pear: 0.0,
+                leg_scale: 1.0,
             },
         }
     }
 
     pub fn from_rig_spec(spec: &RigSpec) -> Self {
         let mut profile = Self::from_preset(spec.preset);
+        if spec.archetype == Some(RigArchetype::Critter) {
+            profile.archetype = RigArchetype::Critter;
+            profile.walk_stance = WalkStance::Scurry;
+            profile.cheek_puff = 0.9;
+            profile.torso_pear = 0.55;
+            profile.leg_scale = 0.58;
+            profile.skull_radii = [26.5, 21.5, 22.0];
+            profile.ear_shape = EarShape::Round;
+            profile.ear_height = 8.8;
+            profile.tail_shape = TailShape::Pom;
+            profile.tail_len = 9.5;
+            profile.tail_r0 = 4.2;
+            profile.tail_r1 = 4.6;
+            profile.has_muzzle = false;
+        }
         if let Some(voice) = spec.voice {
             profile.voice = voice;
         }
@@ -207,6 +240,21 @@ impl RigProfile {
         }
         if let Some(value) = spec.has_muzzle {
             profile.has_muzzle = value;
+        }
+        if let Some(value) = spec.archetype {
+            profile.archetype = value;
+        }
+        if let Some(value) = spec.walk_stance {
+            profile.walk_stance = value;
+        }
+        if let Some(value) = spec.cheek_puff {
+            profile.cheek_puff = f64::from(value);
+        }
+        if let Some(value) = spec.torso_pear {
+            profile.torso_pear = f64::from(value);
+        }
+        if let Some(value) = spec.leg_scale {
+            profile.leg_scale = f64::from(value);
         }
         profile
     }
@@ -484,6 +532,28 @@ pub fn eval_ear_slice_for_profile(
                 k,
             )
         }
+        EarShape::Round if profile.archetype == RigArchetype::Critter => {
+            let h = profile.ear_height.max(5.0);
+            let u = (d / (h + 3.2)).clamp(0.0, 1.0);
+            let cap = (u * (2.0 - u)).max(0.0).sqrt();
+            let o = 2.0 + 9.2 * cap;
+            let i = 2.0 + 10.6 * cap;
+            let th = 1.8 + 7.0 * cap;
+            let k = smoothstep_f64(-24.0, -6.0, -d);
+            let out_splay = (1.0 - u) * 1.0;
+            (
+                o,
+                i,
+                th,
+                18.0 + out_splay + (o - i) * 0.35,
+                27.5 - d,
+                -10.5 - 0.03 * d,
+                16.0,
+                13.5,
+                -7.0,
+                k,
+            )
+        }
         EarShape::Round => {
             let h = profile.ear_height.max(5.0);
             let u = (d / (h + 4.0)).clamp(0.0, 1.0);
@@ -639,7 +709,12 @@ pub fn tail_radius_for_profile(profile: RigProfile, idx_f: f64) -> f64 {
                 profile.tail_r1,
                 smoothstep_f64(0.15, 1.0, u),
             );
-            base + profile.tail_r1 * 0.62 * (PI * u).sin().powi(2)
+            let bulge = if profile.archetype == RigArchetype::Critter {
+                0.12
+            } else {
+                0.62
+            };
+            base + profile.tail_r1 * bulge * (PI * u).sin().powi(2)
         }
         TailShape::None => 0.0,
     }
@@ -761,6 +836,13 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
     let skull_radii = profile.skull_radii;
     let head_scale = profile.head_scale;
     let ear_height = profile.ear_height;
+    let is_critter = profile.archetype == RigArchetype::Critter;
+    let leg_scale = profile.leg_scale.clamp(0.35, 1.4);
+    let upper_len = UPPER_LEN * leg_scale;
+    let fore_len = FORE_LEN * leg_scale;
+    let thigh_len = THIGH_LEN * leg_scale;
+    let shin_len = SHIN_LEN * leg_scale;
+    let head_pull = if is_critter { 0.78 } else { HEAD_PULL };
     let pelvis_l = Vec3::new(pose.pelvis.x, pose.pelvis.y, pose.pelvis.z);
     let chest_l = Vec3::new(pose.chest.x, pose.chest.y, pose.chest.z);
     let spine_vec = chest_l.sub(pelvis_l);
@@ -787,7 +869,8 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
     back_l = back_l
         .add_scaled(spine_dir, -back_l.dot(spine_dir))
         .norm_or(Vec3::new(0.0, 1.0, 0.0));
-    let arch = clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0);
+    let arch =
+        clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0) * if is_critter { 0.55 } else { 1.0 };
     let mid_l = pelvis_l.lerp(chest_l, 0.5).add_scaled(back_l, arch);
 
     // Prevent pelvis/chest from dipping through ground during roll/fall
@@ -813,7 +896,7 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
     let hx = xf.vec(head_rot(head_scale, 0.0, 0.0));
     let hy = xf.vec(head_rot(0.0, head_scale, 0.0));
     let hz = xf.vec(head_rot(0.0, 0.0, head_scale));
-    let mut head_w = xf.pt(chest_l.lerp(Vec3::new(h.x, h.y, h.z), HEAD_PULL));
+    let mut head_w = xf.pt(chest_l.lerp(Vec3::new(h.x, h.y, h.z), head_pull));
     let skull_floor = ((hx.y * skull_radii[0]).powi(2)
         + (hy.y * skull_radii[1]).powi(2)
         + (hz.y * skull_radii[2]).powi(2))
@@ -831,14 +914,28 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
     // Legs (FL, FR, BL, BR)
     let solve_one_leg = |side: f64, front: bool, lp: &LegPose| -> SolvedLeg {
         let hip_l = if front {
-            hip_anchor(
-                chest_l,
-                side,
-                8.6,
-                5.0 + 1.0 * up,
-                1.0 + 9.5 * up,
-                pose.chest.roll,
-            )
+            if is_critter {
+                let tuck = smoothstep_f64(0.30, 0.75, up);
+                hip_anchor(
+                    chest_l,
+                    side,
+                    8.0,
+                    4.6 - 1.6 * tuck,
+                    1.0 + 6.5 * tuck,
+                    pose.chest.roll,
+                )
+            } else {
+                hip_anchor(
+                    chest_l,
+                    side,
+                    8.6,
+                    5.0 + 1.0 * up,
+                    1.0 + 9.5 * up,
+                    pose.chest.roll,
+                )
+            }
+        } else if is_critter {
+            hip_anchor(pelvis_l, side, 9.5, 3.5, 2.0 * up, pose.pelvis.roll)
         } else {
             hip_anchor(
                 pelvis_l,
@@ -854,7 +951,15 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
         let base_dir = Vec3::new(0.1 * side, 0.0, 1.0)
             .add_scaled(fwd_flat, 0.6)
             .norm_or(Vec3::new(0.0, 0.0, 1.0));
-        let paw_target = Vec3::new(lp.x, lp.y + 4.6, lp.z);
+        let mut paw_target = Vec3::new(lp.x, lp.y + 4.6, lp.z);
+        if is_critter && front {
+            // Keep upright chest-paws and raised stretch arms readable in front of the plump body;
+            // fade the offset out as an active paw reaches forward so the paw-hit metric stays exact.
+            let raised_arm = smoothstep_f64(25.0, 30.5, lp.y);
+            let chest_tuck =
+                smoothstep_f64(0.35, 0.75, up) * (1.0 - smoothstep_f64(20.0, 24.0, lp.z));
+            paw_target.z += (5.5 + 6.0 * raised_arm) * chest_tuck;
+        }
         let to_paw = paw_target.sub(hip_l).norm_or(Vec3::new(0.0, -1.0, 0.0));
         let cross_s = to_paw.cross(side_flat);
         let sign = if front { -1.0 } else { 1.0 };
@@ -871,9 +976,9 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
             )
             .add_scaled(side_flat, 0.28 * side);
         let (knee_l, paw_l) = if front {
-            solve_leg_ik(hip_l, paw_target, UPPER_LEN, FORE_LEN, pole)
+            solve_leg_ik(hip_l, paw_target, upper_len, fore_len, pole)
         } else {
-            solve_leg_ik(hip_l, paw_target, THIGH_LEN, SHIN_LEN, pole)
+            solve_leg_ik(hip_l, paw_target, thigh_len, shin_len, pole)
         };
         let shin_dir = paw_l
             .sub(knee_l)
@@ -886,12 +991,13 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
             .norm_or(base_dir);
         let mut foot_l = paw_l.add_scaled(foot_dir, 1.8);
         foot_l.y -= 0.2;
+        let toe_len = 6.5 * leg_scale.clamp(0.45, 1.2);
         SolvedLeg {
             hip: xf.pt(hip_l),
             knee: xf.pt(knee_l),
             paw: xf.pt(paw_l),
             foot: xf.pt(foot_l),
-            toe: xf.pt(foot_l.add_scaled(foot_dir, 6.5)),
+            toe: xf.pt(foot_l.add_scaled(foot_dir, toe_len)),
             dir: foot_dir,
             side,
             front,
@@ -930,7 +1036,12 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
         mix_f64(awake_lift, 0.02, sleep_relax)
     } else if is_pom {
         let gentle = mix_f64(1.15, 0.82, up);
-        (gentle + (tail_pose.lift - 0.65) * 0.10).clamp(0.45, 1.35)
+        if profile.archetype == RigArchetype::Critter {
+            let nub = mix_f64(0.22, 0.30, up);
+            (nub + (tail_pose.lift - 0.55) * 0.10).clamp(0.08, 0.55)
+        } else {
+            (gentle + (tail_pose.lift - 0.65) * 0.10).clamp(0.45, 1.35)
+        }
     } else {
         tail_pose.lift
     };
@@ -965,6 +1076,15 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
             .add_scaled(spine_dir, mix_f64(-8.4, -3.6, up))
             .add_scaled(fwd_flat, mix_f64(-3.6, -15.6, up))
             .add_scaled(back_l, mix_f64(4.4, 5.2, up))
+    } else if is_pom && profile.archetype == RigArchetype::Critter {
+        let rump_r = mix_f64(15.0, 18.5, up)
+            * clamp_f64((28.0 / spine_len.max(8.0)).powf(0.25), 0.93, 1.13)
+            * profile.body_chub
+            * (1.0 + 0.24 * profile.torso_pear)
+            * CRITTER_BODY_SCALE;
+        pelvis_l
+            .add_scaled(spine_dir, -2.0)
+            .add_scaled(fwd_flat, -rump_r * 0.92)
     } else {
         pelvis_l
             .add_scaled(spine_dir, -9.0 - 1.0 * up)
@@ -1182,6 +1302,11 @@ mod tests {
             assert_eq!(profile.tail_len, species.tail_len());
             assert_eq!(profile.tail_r0, species.tail_r0());
             assert_eq!(profile.tail_r1, species.tail_r1());
+            assert_eq!(profile.archetype, RigArchetype::Quadruped);
+            assert_eq!(profile.walk_stance, WalkStance::Scurry);
+            assert_eq!(profile.cheek_puff, 0.0);
+            assert_eq!(profile.torso_pear, 0.0);
+            assert_eq!(profile.leg_scale, 1.0);
         }
 
         let hamster = RigProfile::from_preset(RigPreset::Hamster);
@@ -1197,6 +1322,11 @@ mod tests {
         assert_eq!(hamster.tail_r1, 4.5);
         assert!(!hamster.has_muzzle);
         assert_eq!(hamster.voice, RigVoice::Squeak);
+        assert_eq!(hamster.archetype, RigArchetype::Quadruped);
+        assert_eq!(hamster.walk_stance, WalkStance::Scurry);
+        assert_eq!(hamster.cheek_puff, 0.0);
+        assert_eq!(hamster.torso_pear, 0.0);
+        assert_eq!(hamster.leg_scale, 1.0);
     }
 
     #[test]
@@ -1215,6 +1345,11 @@ mod tests {
             tail_r0: Some(3.0),
             tail_r1: Some(2.0),
             has_muzzle: Some(true),
+            archetype: Some(RigArchetype::Critter),
+            walk_stance: Some(WalkStance::Biped),
+            cheek_puff: Some(1.25),
+            torso_pear: Some(0.75),
+            leg_scale: Some(0.8),
             ..RigSpec::default()
         };
         let profile = RigProfile::from_rig_spec(&spec);
@@ -1230,6 +1365,103 @@ mod tests {
         assert_eq!(profile.tail_r0, 3.0);
         assert_eq!(profile.tail_r1, 2.0);
         assert!(profile.has_muzzle);
+        assert_eq!(profile.archetype, RigArchetype::Critter);
+        assert_eq!(profile.walk_stance, WalkStance::Biped);
+        assert_eq!(profile.cheek_puff, f64::from(1.25_f32));
+        assert_eq!(profile.torso_pear, f64::from(0.75_f32));
+        assert_eq!(profile.leg_scale, f64::from(0.8_f32));
+    }
+
+    #[test]
+    fn critter_spec_defaults_apply_only_to_v2_critters_and_respect_overrides() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let critter_spec = RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            ..RigSpec::default()
+        };
+        let critter = RigProfile::from_rig_spec(&critter_spec);
+        assert_eq!(critter.archetype, RigArchetype::Critter);
+        assert_eq!(critter.walk_stance, WalkStance::Scurry);
+        assert_eq!(critter.cheek_puff, 0.9);
+        assert_eq!(critter.torso_pear, 0.55);
+        assert_eq!(critter.leg_scale, 0.58);
+        assert_eq!(critter.skull_radii, [26.5, 21.5, 22.0]);
+        assert_eq!(critter.ear_shape, EarShape::Round);
+        assert_eq!(critter.ear_height, 8.8);
+        assert_eq!(critter.tail_shape, TailShape::Pom);
+        assert_eq!(critter.tail_len, 9.5);
+        assert_eq!(critter.tail_r0, 4.2);
+        assert_eq!(critter.tail_r1, 4.6);
+        assert!(!critter.has_muzzle);
+
+        let legacy = RigProfile::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            ..RigSpec::default()
+        });
+        assert_eq!(legacy, RigProfile::from_preset(RigPreset::Hamster));
+        assert_eq!(legacy.archetype, RigArchetype::Quadruped);
+        assert_eq!(legacy.leg_scale, 1.0);
+
+        let overridden = RigProfile::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            walk_stance: Some(WalkStance::Biped),
+            cheek_puff: Some(0.3),
+            torso_pear: Some(0.4),
+            leg_scale: Some(0.8),
+            skull_radii: Some([22.0, 18.0, 19.0]),
+            ear_shape: Some(EarShape::Long),
+            ear_height: Some(14.0),
+            tail_shape: Some(TailShape::Cat),
+            tail_len: Some(20.0),
+            tail_r0: Some(4.0),
+            tail_r1: Some(3.0),
+            has_muzzle: Some(true),
+            ..RigSpec::default()
+        });
+        assert_eq!(overridden.walk_stance, WalkStance::Biped);
+        assert_eq!(overridden.cheek_puff, f64::from(0.3_f32));
+        assert_eq!(overridden.torso_pear, f64::from(0.4_f32));
+        assert_eq!(overridden.leg_scale, f64::from(0.8_f32));
+        assert_eq!(overridden.skull_radii, [22.0, 18.0, 19.0]);
+        assert_eq!(overridden.ear_shape, EarShape::Long);
+        assert_eq!(overridden.ear_height, 14.0);
+        assert_eq!(overridden.tail_shape, TailShape::Cat);
+        assert_eq!(overridden.tail_len, 20.0);
+        assert_eq!(overridden.tail_r0, 4.0);
+        assert_eq!(overridden.tail_r1, 3.0);
+        assert!(overridden.has_muzzle);
+
+        let idle = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let mut far_pose = CatPose::rest();
+        far_pose.leg_bl.z = -90.0;
+        let short = solve_skeleton_for_profile(&far_pose, critter);
+        let long =
+            solve_skeleton_for_profile(&far_pose, RigProfile::from_preset(RigPreset::Hamster));
+        let short_leg = short.legs[2].paw.sub(short.legs[2].hip).len();
+        let long_leg = long.legs[2].paw.sub(long.legs[2].hip).len();
+        assert!(
+            (short_leg / long_leg - 0.58).abs() < 0.03,
+            "critter hind leg segments should scale by leg_scale: short={short_leg} long={long_leg}"
+        );
+        let short_idle = solve_skeleton_for_profile(&idle, critter);
+        let long_idle =
+            solve_skeleton_for_profile(&idle, RigProfile::from_preset(RigPreset::Hamster));
+        let short_toe = short_idle.legs[0].toe.sub(short_idle.legs[0].foot).len();
+        let long_toe = long_idle.legs[0].toe.sub(long_idle.legs[0].foot).len();
+        assert!(
+            short_toe < long_toe * 0.8,
+            "critter paw tip extension should be compact: short={short_toe} long={long_toe}"
+        );
     }
 
     #[test]
@@ -1256,5 +1488,30 @@ mod tests {
         assert_eq!(tail_radius_for_profile(none, 6.0), 0.0);
         let solved = solve_skeleton_for_profile(&pose, none);
         assert!(solved.tail.iter().all(|point| *point == solved.pelvis));
+    }
+
+    #[test]
+    fn critter_round_ears_and_pom_tail_are_plumper_and_clear_of_the_rump() {
+        let spec = RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            ..RigSpec::default()
+        };
+        let critter = RigProfile::from_rig_spec(&spec);
+        let legacy = RigProfile::from_preset(RigPreset::Hamster);
+        let pose = CatPose::default();
+
+        let critter_ear = eval_ear_slice_for_profile(critter, 1.0, &pose.ear_l, critter.ear_height);
+        let legacy_ear = eval_ear_slice_for_profile(legacy, 1.0, &pose.ear_l, legacy.ear_height);
+        assert!(critter_ear.th > legacy_ear.th * 1.4);
+
+        let mid = tail_radius_for_profile(critter, TAIL_SEGMENTS as f64 * 0.5);
+        let legacy_mid = tail_radius_for_profile(legacy, TAIL_SEGMENTS as f64 * 0.5);
+        assert!(mid < legacy_mid * 0.8);
+        assert!(mid < critter.tail_r1 * 1.2);
+
+        let solved = solve_skeleton_for_profile(&pose, critter);
+        assert!(solved.tail[0].z < solved.pelvis.z - 15.0);
+        assert!(solved.tail[TAIL_SEGMENTS].z < solved.pelvis.z - 25.0);
     }
 }

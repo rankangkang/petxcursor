@@ -5,7 +5,10 @@
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
-use crate::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose, LegId, DEG, POSE_CHANNELS, TAU};
+use crate::pose::{
+    clamp_f64, mix_f64, smoothstep_f64, CatPose, LegId, RigArchetype, WalkStance, DEG,
+    POSE_CHANNELS, TAU,
+};
 use crate::state_machine::PetAction;
 
 pub const DEFAULT_PAW_YAW: f64 = -45.0 * DEG;
@@ -264,17 +267,17 @@ impl ClipId {
 }
 
 #[inline]
-fn csin(t: f64) -> f64 {
+pub(crate) fn csin(t: f64) -> f64 {
     (TAU * t).sin()
 }
 
 #[inline]
-fn ccos(t: f64) -> f64 {
+pub(crate) fn ccos(t: f64) -> f64 {
     (TAU * t).cos()
 }
 
 #[inline]
-fn frac(t: f64) -> f64 {
+pub(crate) fn frac(t: f64) -> f64 {
     let f = t % 1.0;
     if f < 0.0 {
         f + 1.0
@@ -284,7 +287,7 @@ fn frac(t: f64) -> f64 {
 }
 
 #[inline]
-fn bump(t: f64, center: f64, width: f64) -> f64 {
+pub(crate) fn bump(t: f64, center: f64, width: f64) -> f64 {
     let d = (t - center).abs();
     if d >= width {
         0.0
@@ -295,7 +298,7 @@ fn bump(t: f64, center: f64, width: f64) -> f64 {
 }
 
 #[inline]
-fn win(t: f64, a: f64, b: f64, edge: f64) -> f64 {
+pub(crate) fn win(t: f64, a: f64, b: f64, edge: f64) -> f64 {
     smoothstep_f64(a, a + edge, t) * (1.0 - smoothstep_f64(b - edge, b, t))
 }
 
@@ -309,14 +312,14 @@ struct ChannelTrack {
 /// Precomputed monotone PCHIP spline over 70 pose channels with optional `"hit"` tangents
 /// and per-channel follow-through lag (`Iq` in `app.js`).
 #[derive(Debug, Clone)]
-struct PchipSeq {
+pub(crate) struct PchipSeq {
     times: Vec<f64>,
     tracks: Vec<ChannelTrack>,
     lags: [f64; POSE_CHANNELS],
 }
 
 impl PchipSeq {
-    fn new(keyframes: &[(f64, CatPose, bool)], lags: [f64; POSE_CHANNELS]) -> Self {
+    pub(crate) fn new(keyframes: &[(f64, CatPose, bool)], lags: [f64; POSE_CHANNELS]) -> Self {
         let n = keyframes.len();
         let times: Vec<f64> = keyframes.iter().map(|(t, _, _)| *t).collect();
         let arrays: Vec<[f64; POSE_CHANNELS]> =
@@ -387,7 +390,7 @@ impl PchipSeq {
             + (u3 - u2) * dt * tr.mi[idx + 1]
     }
 
-    fn eval(&self, t: f64) -> CatPose {
+    pub(crate) fn eval(&self, t: f64) -> CatPose {
         let mut out = [0.0; POSE_CHANNELS];
         for (ch, slot) in out.iter_mut().enumerate() {
             *slot = self.eval_channel(ch, t);
@@ -396,7 +399,7 @@ impl PchipSeq {
     }
 }
 
-fn make_lags(head: f64, ear_l: f64, ear_r: f64, tail: f64) -> [f64; POSE_CHANNELS] {
+pub(crate) fn make_lags(head: f64, ear_l: f64, ear_r: f64, tail: f64) -> [f64; POSE_CHANNELS] {
     let mut lags = [0.0; POSE_CHANNELS];
     lags[16..22].fill(head);
     lags[22..24].fill(ear_l);
@@ -554,14 +557,14 @@ pub fn pose_idle(q: f64) -> CatPose {
 
 // --- Clip 2 & 3: walk & run ---
 
-struct GaitFoot {
-    z: f64,
-    y: f64,
-    curl: f64,
-    swing: f64,
+pub(crate) struct GaitFoot {
+    pub(crate) z: f64,
+    pub(crate) y: f64,
+    pub(crate) curl: f64,
+    pub(crate) swing: f64,
 }
 
-fn gait_foot(phase: f64, stride: f64, duty: f64, lift: f64) -> GaitFoot {
+pub(crate) fn gait_foot(phase: f64, stride: f64, duty: f64, lift: f64) -> GaitFoot {
     let q = frac(phase);
     let half = stride * duty * 0.5;
     if q < duty {
@@ -811,7 +814,7 @@ pub fn pose_lie_down(q: f64) -> CatPose {
 
 // --- Clip 8: wake ---
 
-fn apply_head_shake(p: &mut CatPose, t: f64, a: f64, b: f64, cycles: f64) {
+pub(crate) fn apply_head_shake(p: &mut CatPose, t: f64, a: f64, b: f64, cycles: f64) {
     if t <= a || t >= b {
         return;
     }
@@ -1068,7 +1071,7 @@ fn paw_right_pair() -> &'static PawPair {
     })
 }
 
-fn paw_silhouette_blend(yaw: f64, side: f64) -> f64 {
+pub(crate) fn paw_silhouette_blend(yaw: f64, side: f64) -> f64 {
     smoothstep_f64(-0.6, 0.6, -side * yaw.sin()).max(smoothstep_f64(-0.1, 0.6, -yaw.cos()))
 }
 
@@ -1607,7 +1610,7 @@ fn spin_fall_seq() -> &'static PchipSeq {
     })
 }
 
-fn bake_root_xz_into_body(p: &mut CatPose) {
+pub(crate) fn bake_root_xz_into_body(p: &mut CatPose) {
     let rx = p.root.x;
     let rz = p.root.z;
     let cr = p.root.roll.cos();
@@ -1787,9 +1790,73 @@ pub fn eval_clip(clip: ClipId, q: f64, yaw: f64) -> CatPose {
     }
 }
 
+/// Evaluates a clip through the active rig archetype and movement stance.
+pub fn eval_clip_for_archetype(
+    archetype: RigArchetype,
+    stance: WalkStance,
+    clip: ClipId,
+    phase: f64,
+    seed: f64,
+) -> CatPose {
+    match archetype {
+        RigArchetype::Quadruped => eval_clip(clip, phase, seed),
+        RigArchetype::Critter => crate::clips_critter::eval_critter_clip(stance, clip, phase, seed),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archetype_dispatch_preserves_quadruped_and_routes_critter_clips() {
+        for archetype in [RigArchetype::Quadruped, RigArchetype::Critter] {
+            for stance in [WalkStance::Scurry, WalkStance::Biped] {
+                for clip in ClipId::ALL {
+                    for phase in [0.0, 0.37, 1.0] {
+                        let got = eval_clip_for_archetype(
+                            archetype,
+                            stance,
+                            clip,
+                            phase,
+                            DEFAULT_PAW_YAW,
+                        );
+                        match archetype {
+                            RigArchetype::Quadruped => {
+                                assert_eq!(got, eval_clip(clip, phase, DEFAULT_PAW_YAW));
+                            }
+                            RigArchetype::Critter => {
+                                assert_eq!(
+                                    got,
+                                    crate::clips_critter::eval_critter_clip(
+                                        stance,
+                                        clip,
+                                        phase,
+                                        DEFAULT_PAW_YAW
+                                    )
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let quadruped_idle = eval_clip_for_archetype(
+            RigArchetype::Quadruped,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let critter_idle = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        assert_ne!(critter_idle, quadruped_idle);
+    }
 
     #[test]
     fn all_16_clips_evaluate_finitely_across_full_cycle() {

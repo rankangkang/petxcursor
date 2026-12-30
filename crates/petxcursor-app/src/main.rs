@@ -12,6 +12,7 @@ mod tray;
 mod watchdog_win;
 
 use petxcursor_core::config::AppConfig;
+use petxcursor_core::{RigArchetype, WalkStance};
 use petxcursor_pack::{
     builtin_pack, export_pack_template, load_pack, load_pack_from_dir, render_builtin_app_icon_ico,
     render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
@@ -20,6 +21,7 @@ use petxcursor_pack::{
 use petxcursor_render::{
     render_pack_app_icon_ico, render_pack_app_icon_png, render_studio_app_icon_ico,
     render_studio_app_icon_png,
+    rig3d::{MAX_ELLIPSOIDS, MAX_SPANS},
 };
 use std::env;
 use std::path::PathBuf;
@@ -98,6 +100,86 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("petxcursor smoke-check FAILED: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "--preview-rig" => {
+            let mut pack_spec: Option<String> = None;
+            let mut output_dir: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" => {
+                        if let Some(dir) = args.get(i + 1) {
+                            output_dir = Some(PathBuf::from(dir));
+                            i += 2;
+                        } else {
+                            eprintln!("error: --out requires <output-dir>");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    "--preview-rig" => {
+                        if let Some(spec) = args.get(i + 1) {
+                            pack_spec = Some(spec.clone());
+                            i += 2;
+                        } else {
+                            eprintln!("error: --preview-rig requires <pack-path-or-builtin-id>");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    other => {
+                        if pack_spec.is_none() {
+                            pack_spec = Some(other.to_string());
+                            i += 1;
+                        } else {
+                            eprintln!("Unknown argument for --preview-rig: {other}");
+                            print_usage();
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+            let (Some(pack_spec), Some(output_dir)) = (pack_spec, output_dir) else {
+                eprintln!("error: --preview-rig requires <pack-path-or-builtin-id> and --out <output-dir>");
+                print_usage();
+                return ExitCode::FAILURE;
+            };
+            match smoke::run_rig_preview(&pack_spec, &output_dir) {
+                Ok(report) => {
+                    let archetype = match report.archetype {
+                        RigArchetype::Quadruped => "quadruped",
+                        RigArchetype::Critter => "critter",
+                    };
+                    let stance = match report.walk_stance {
+                        WalkStance::Scurry => "scurry",
+                        WalkStance::Biped => "biped",
+                    };
+                    println!("petxcursor rig preview: {}", report.pack_id);
+                    println!("  archetype: {archetype} | walk_stance: {stance}");
+                    println!(
+                        "  normal LOD:    {} ellipsoids / {} spans (limits {} / {})",
+                        report.budget.normal_ellipsoids,
+                        report.budget.normal_spans,
+                        MAX_ELLIPSOIDS,
+                        MAX_SPANS
+                    );
+                    println!(
+                        "  hi-detail LOD: {} ellipsoids / {} spans (limits {} / {})",
+                        report.budget.hi_detail_ellipsoids,
+                        report.budget.hi_detail_spans,
+                        MAX_ELLIPSOIDS,
+                        MAX_SPANS
+                    );
+                    println!("Artifacts written:");
+                    println!("  - {}", report.turntable_idle_png.display());
+                    println!("  - {}", report.turntable_walk_png.display());
+                    println!("  - {}", report.poses_sheet_png.display());
+                    println!("  - {}", report.silhouette_compare_png.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("petxcursor rig preview FAILED: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -383,6 +465,7 @@ fn print_usage() {
     println!();
     println!("Commands:");
     println!("  --smoke-check [output_dir]                 Load built-in black & orange cats, run simulation, render showcase PNGs");
+    println!("  --preview-rig <pack|path> --out <dir>      Render turntable, pose-sheet, and golden silhouette PNGs");
     println!("  --export-template <dir> [--pack <id>]      Export editable PetPack v1 template (default: {BUILTIN_BLACK_CAT_ID})");
     println!("  --export-icon <path> [--pack <id|path>] [--size <px>]  Export high-res PNG or Windows ICO app icon");
     println!("  --settings                                 Launch on-demand egui settings & live preview subprocess");

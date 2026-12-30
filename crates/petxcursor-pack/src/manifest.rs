@@ -1,10 +1,12 @@
 use petxcursor_core::state_machine::PetAction;
+pub use petxcursor_core::{RigArchetype, WalkStance};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path};
 
 pub const PACK_SCHEMA_VERSION: u32 = 1;
+pub const PACK_SCHEMA_VERSION_V2: u32 = 2;
 pub const MAX_SHEET_DIMENSION: u32 = 4096;
 pub const MAX_PACK_PIXELS: u64 = 32_000_000;
 
@@ -123,6 +125,16 @@ pub struct RigSpec {
     pub maro_dots: Option<bool>,
     #[serde(default)]
     pub cheek_blush: Option<String>,
+    #[serde(default)]
+    pub archetype: Option<RigArchetype>,
+    #[serde(default)]
+    pub walk_stance: Option<WalkStance>,
+    #[serde(default)]
+    pub cheek_puff: Option<f32>,
+    #[serde(default)]
+    pub torso_pear: Option<f32>,
+    #[serde(default)]
+    pub leg_scale: Option<f32>,
 }
 
 /// Parses `#RRGGBB` (opaque) or `#RRGGBBAA` hex colors with case-insensitive digits.
@@ -140,7 +152,7 @@ pub fn parse_hex_rgba(raw: &str) -> Option<[u8; 4]> {
     ])
 }
 
-/// Root `pack.toml` schema for PetPack v1.
+/// Root `pack.toml` schema for PetPack v1 and v2.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackManifest {
     pub schema_version: u32,
@@ -439,16 +451,18 @@ fn validate_rig_color(issues: &mut Vec<ValidationIssue>, field: &str, value: Opt
 pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
 
-    if manifest.schema_version != PACK_SCHEMA_VERSION {
+    if manifest.schema_version != PACK_SCHEMA_VERSION
+        && manifest.schema_version != PACK_SCHEMA_VERSION_V2
+    {
         issues.push(ValidationIssue::new(
             "schema_version",
             format!(
-                "unsupported schema_version {} (expected {})",
-                manifest.schema_version, PACK_SCHEMA_VERSION
+                "unsupported schema_version {} (expected {} or {})",
+                manifest.schema_version, PACK_SCHEMA_VERSION, PACK_SCHEMA_VERSION_V2
             ),
             format!(
-                "不支持的 schema_version {}（仅支持 {}）",
-                manifest.schema_version, PACK_SCHEMA_VERSION
+                "不支持的 schema_version {}（仅支持 {} 或 {}）",
+                manifest.schema_version, PACK_SCHEMA_VERSION, PACK_SCHEMA_VERSION_V2
             ),
         ));
     }
@@ -556,6 +570,23 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
     }
 
     if let Some(rig) = &manifest.rig {
+        if manifest.schema_version == PACK_SCHEMA_VERSION {
+            for (field, present) in [
+                ("rig.archetype", rig.archetype.is_some()),
+                ("rig.walk_stance", rig.walk_stance.is_some()),
+                ("rig.cheek_puff", rig.cheek_puff.is_some()),
+                ("rig.torso_pear", rig.torso_pear.is_some()),
+                ("rig.leg_scale", rig.leg_scale.is_some()),
+            ] {
+                if present {
+                    issues.push(ValidationIssue::new(
+                        field,
+                        format!("{field} requires schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                        format!("{field} 需要设置 schema_version = {PACK_SCHEMA_VERSION_V2}"),
+                    ));
+                }
+            }
+        }
         if let Some(radii) = rig.skull_radii {
             for (idx, value) in radii.into_iter().enumerate() {
                 validate_rig_number(
@@ -579,6 +610,15 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
             ("rig.eye_w", rig.eye_w, 0.8, 3.5),
         ] {
             validate_rig_number(&mut issues, field, value, min, max);
+        }
+        if manifest.schema_version == PACK_SCHEMA_VERSION_V2 {
+            for (field, value, min, max) in [
+                ("rig.cheek_puff", rig.cheek_puff, 0.0, 1.5),
+                ("rig.torso_pear", rig.torso_pear, 0.0, 1.5),
+                ("rig.leg_scale", rig.leg_scale, 0.35, 1.4),
+            ] {
+                validate_rig_number(&mut issues, field, value, min, max);
+            }
         }
         for (field, value) in [
             ("rig.fur", rig.fur.as_deref()),
@@ -890,5 +930,79 @@ mod tests {
         assert!(nonfinite
             .iter()
             .any(|issue| issue.field == "rig.head_scale"));
+    }
+
+    #[test]
+    fn v1_rejects_v2_rig_fields_with_schema_upgrade_hint() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.rig = Some(RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            walk_stance: Some(WalkStance::Biped),
+            cheek_puff: Some(0.8),
+            torso_pear: Some(0.6),
+            leg_scale: Some(0.75),
+            ..RigSpec::default()
+        });
+
+        let issues = validate_manifest(&manifest);
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        for expected in [
+            "rig.archetype",
+            "rig.walk_stance",
+            "rig.cheek_puff",
+            "rig.torso_pear",
+            "rig.leg_scale",
+        ] {
+            assert!(fields.contains(&expected), "missing issue for {expected}");
+        }
+        assert!(issues.iter().all(|issue| {
+            issue.message.contains("schema_version = 2")
+                && issue.message_zh.contains("schema_version = 2")
+        }));
+    }
+
+    #[test]
+    fn v2_accepts_v2_rig_fields_and_validates_their_ranges() {
+        let mut manifest = builtin_manifest(BUILTIN_BLACK_CAT_ID).expect("builtin manifest");
+        manifest.schema_version = PACK_SCHEMA_VERSION_V2;
+        manifest.rig = Some(RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            walk_stance: Some(WalkStance::Scurry),
+            cheek_puff: Some(1.5),
+            torso_pear: Some(0.0),
+            leg_scale: Some(1.4),
+            ..RigSpec::default()
+        });
+        assert!(validate_manifest(&manifest).is_empty());
+
+        let rig = manifest.rig.as_mut().expect("rig");
+        rig.cheek_puff = Some(-0.01);
+        rig.torso_pear = Some(1.51);
+        rig.leg_scale = Some(0.34);
+        let issues = validate_manifest(&manifest);
+        let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+        for expected in ["rig.cheek_puff", "rig.torso_pear", "rig.leg_scale"] {
+            assert!(fields.contains(&expected), "missing issue for {expected}");
+        }
+        assert!(issues.iter().all(|issue| {
+            !issue.message.is_empty()
+                && !issue.message_zh.is_empty()
+                && issue.message != issue.message_zh
+        }));
+
+        let rig = manifest.rig.as_mut().expect("rig");
+        rig.cheek_puff = Some(1.5);
+        rig.torso_pear = Some(0.0);
+        rig.leg_scale = Some(1.4);
+        manifest.schema_version = PACK_SCHEMA_VERSION_V2 + 1;
+        let unsupported = validate_manifest(&manifest);
+        let schema_issue = unsupported
+            .iter()
+            .find(|issue| issue.field == "schema_version")
+            .expect("unsupported schema issue");
+        assert!(schema_issue.message.contains("1 or 2"));
+        assert!(schema_issue.message_zh.contains("1 或 2"));
     }
 }

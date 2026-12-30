@@ -1,5 +1,6 @@
 pub mod blacklist;
 pub mod clips;
+pub(crate) mod clips_critter;
 pub mod config;
 pub mod controller;
 pub mod cursor_morph;
@@ -12,6 +13,8 @@ pub mod state_machine;
 
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_8, PI};
+
+pub use pose::{RigArchetype, WalkStance};
 
 /// 2D point or vector in logical screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]

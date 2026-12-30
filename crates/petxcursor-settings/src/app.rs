@@ -40,6 +40,10 @@ use tracing::{info, warn};
 const GITHUB_REPO_URL: &str = "https://github.com/rankangkang/petxcursor";
 const CREATE_PET_GUIDE_URL: &str = "https://github.com/rankangkang/petxcursor#custom-petpacks";
 
+fn avatar_cache_key(style: Option<ProceduralStyle>) -> u64 {
+    style.map_or(0, |style| style.cache_hash())
+}
+
 /// Compatibility alias kept for callers expecting the previous theme helper name.
 pub fn apply_modern_theme(ctx: &egui::Context) {
     crate::theme::apply_studio_theme(ctx);
@@ -65,7 +69,7 @@ pub struct SettingsApp {
     packs_dir: Option<PathBuf>,
     packs: Vec<PackSummary>,
     active_pack: LoadedPetPack,
-    icon_textures: HashMap<String, TextureHandle>,
+    icon_textures: HashMap<String, (u64, TextureHandle)>,
     app_icon_textures: HashMap<String, TextureHandle>,
     last_applied_app_icon_pack_id: Option<String>,
     active_view: StudioView,
@@ -421,22 +425,31 @@ impl SettingsApp {
         pack_id: &str,
         source_path: Option<&Path>,
     ) -> Option<egui::TextureId> {
-        if let Some(tex) = self.icon_textures.get(pack_id) {
-            return Some(tex.id());
-        }
-
         let summary_style = self
             .packs
             .iter()
             .find(|summary| summary.meta.id == pack_id)
             .and_then(ProceduralStyle::from_summary)
             .or_else(|| ProceduralCoat::from_pack_id(pack_id).map(ProceduralStyle::from_coat));
+        let summary_hash = avatar_cache_key(summary_style);
+        if let Some((cached_hash, tex)) = self.icon_textures.get(pack_id) {
+            if *cached_hash == summary_hash {
+                return Some(tex.id());
+            }
+        }
+
         let loaded = if summary_style.is_none() {
             source_path.and_then(|path| load_pack(path).ok())
         } else {
             None
         };
         let style = summary_style.or_else(|| loaded.as_ref().and_then(ProceduralStyle::from_pack));
+        let cache_hash = avatar_cache_key(style);
+        if let Some((cached_hash, tex)) = self.icon_textures.get(pack_id) {
+            if *cached_hash == cache_hash {
+                return Some(tex.id());
+            }
+        }
 
         let color_img = if let Some(style) = style {
             render_style_avatar_image(style, 128)?
@@ -454,7 +467,8 @@ impl SettingsApp {
             TextureOptions::LINEAR,
         );
         let id = handle.id();
-        self.icon_textures.insert(pack_id.to_string(), handle);
+        self.icon_textures
+            .insert(pack_id.to_string(), (cache_hash, handle));
         Some(id)
     }
 
@@ -2621,6 +2635,30 @@ mod tests {
         assert!(!is_valid_hotkey_spec(""));
         assert!(!is_valid_hotkey_spec("Ctrl+Alt"));
         assert!(!is_valid_hotkey_spec("Ctrl+InvalidKey"));
+    }
+
+    #[test]
+    fn avatar_cache_key_tracks_all_v2_style_fields() {
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let base = ProceduralStyle::from_coat(ProceduralCoat::Black);
+        let mut archetype = base;
+        archetype.profile.archetype = RigArchetype::Critter;
+        let mut walk_stance = base;
+        walk_stance.profile.walk_stance = WalkStance::Biped;
+        let mut cheek_puff = base;
+        cheek_puff.profile.cheek_puff = 0.75;
+        let mut torso_pear = base;
+        torso_pear.profile.torso_pear = 0.5;
+        let mut leg_scale = base;
+        leg_scale.profile.leg_scale = 0.8;
+
+        let base_key = avatar_cache_key(Some(base));
+        assert_ne!(base_key, 0);
+        assert_eq!(avatar_cache_key(None), 0);
+        for style in [archetype, walk_stance, cheek_puff, torso_pear, leg_scale] {
+            assert_ne!(avatar_cache_key(Some(style)), base_key);
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
+use petxcursor_core::{RigArchetype, WalkStance};
 use petxcursor_pack::{
     parse_hex_rgba, CoatPattern, EarShape, PackSummary, RigPreset, RigSpec, RigVoice, TailShape,
 };
@@ -17,7 +18,8 @@ use tiny_skia::{Color, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Stroke,
 use crate::rig3d_fx::{draw_face_decals, draw_fx_layer, draw_skeleton_debug, FxLayer};
 use crate::skeleton3d::{
     eval_ear_slice_for_profile, project_22, solve_skeleton_for_profile, tail_radius_for_profile,
-    RigProfile, SkeletonDebug, SolvedSkeleton, SpeciesRig, Vec3, TAIL_SEGMENTS, TWO_PI,
+    RigProfile, SkeletonDebug, SolvedSkeleton, SpeciesRig, Vec3, CRITTER_BODY_SCALE, TAIL_SEGMENTS,
+    TWO_PI,
 };
 use petxcursor_pack::LoadedPetPack;
 
@@ -34,14 +36,99 @@ pub const STICKER_RGBA: [u8; 4] = [0xF6, 0xF6, 0xF3, 0xFF];
 pub const INK_RGBA: [u8; 4] = [0x05, 0x05, 0x05, 0xFF];
 pub const AMBER_RGBA: [u8; 4] = [0xEA, 0xB7, 0x3C, 0xFF];
 
-const MAX_ELLIPSOIDS: usize = 160;
-const MAX_SPANS: usize = 24;
+pub const MAX_ELLIPSOIDS: usize = 224;
+pub const MAX_SPANS: usize = 32;
 const SUPPORT_DIRS: usize = 48;
 const SDF_PAD: f64 = 7.0;
 const SDF_INF: f32 = 30.0;
 const SHADOW_LX: f64 = 0.34;
 const SHADOW_LZ: f64 = 0.13;
 const SHADOW_H: f64 = 34.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RigBudget {
+    pub normal_ellipsoids: usize,
+    pub hi_detail_ellipsoids: usize,
+    pub normal_spans: usize,
+    pub hi_detail_spans: usize,
+}
+
+fn lod_assembly_counts(profile: &RigProfile, hi_detail: bool) -> (usize, usize) {
+    let spine_steps = if hi_detail { 10 } else { 5 };
+    let neck_steps = if hi_detail { 8 } else { 3 };
+    let leg_steps = if hi_detail { 8 } else { 4 };
+    let ear_steps = if hi_detail { 12 } else { 6 };
+    let tail_ellipsoids = if profile.tail_shape == TailShape::None {
+        0
+    } else {
+        TAIL_SEGMENTS + 1 + if hi_detail { TAIL_SEGMENTS } else { 0 }
+    };
+    let muzzle_ellipsoids = if profile.has_muzzle {
+        if hi_detail {
+            6
+        } else {
+            4
+        }
+    } else {
+        0
+    };
+    let cheek_ellipsoids = if profile.cheek_puff > 0.01 { 2 } else { 0 };
+    let ellipsoids = spine_steps
+        + 1
+        + neck_steps
+        + 4 * (leg_steps + 2)
+        + tail_ellipsoids
+        + 1
+        + muzzle_ellipsoids
+        + cheek_ellipsoids
+        + 2 * (ear_steps + 1);
+    let cheek_spans = if profile.cheek_puff > 0.01 { 1 } else { 0 };
+    let spans =
+        10 + if profile.tail_shape == TailShape::None {
+            0
+        } else {
+            1
+        } + if profile.has_muzzle { 1 } else { 0 }
+            + cheek_spans;
+    (ellipsoids, spans)
+}
+
+pub fn estimate_rig_budget(profile: &RigProfile) -> RigBudget {
+    let (normal_ellipsoids, normal_spans) = lod_assembly_counts(profile, false);
+    let (hi_detail_ellipsoids, hi_detail_spans) = lod_assembly_counts(profile, true);
+    RigBudget {
+        normal_ellipsoids,
+        hi_detail_ellipsoids,
+        normal_spans,
+        hi_detail_spans,
+    }
+}
+
+pub fn validate_rig_budget(budget: RigBudget) -> Result<(), String> {
+    let mut issues = Vec::new();
+    for (lod, ellipsoids, spans) in [
+        ("normal", budget.normal_ellipsoids, budget.normal_spans),
+        (
+            "hi-detail",
+            budget.hi_detail_ellipsoids,
+            budget.hi_detail_spans,
+        ),
+    ] {
+        if ellipsoids > MAX_ELLIPSOIDS {
+            issues.push(format!(
+                "{lod} LOD uses {ellipsoids} ellipsoids (max {MAX_ELLIPSOIDS})"
+            ));
+        }
+        if spans > MAX_SPANS {
+            issues.push(format!("{lod} LOD uses {spans} spans (max {MAX_SPANS})"));
+        }
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues.join("; "))
+    }
+}
 
 #[inline]
 pub fn rgba(c: [u8; 4]) -> Color {
@@ -417,6 +504,9 @@ impl ProceduralStyle {
             p.tail_len,
             p.tail_r0,
             p.tail_r1,
+            p.cheek_puff,
+            p.torso_pear,
+            p.leg_scale,
         ] {
             hash_mix_f64(&mut hash, value);
         }
@@ -437,6 +527,14 @@ impl ProceduralStyle {
             RigVoice::Dog => 1,
             RigVoice::Squeak => 2,
         };
+        let archetype_tag = match p.archetype {
+            RigArchetype::Quadruped => 0,
+            RigArchetype::Critter => 1,
+        };
+        let walk_stance_tag = match p.walk_stance {
+            WalkStance::Scurry => 0,
+            WalkStance::Biped => 1,
+        };
         let pattern_tag = match self.pattern {
             CoatPattern::Solid => 0,
             CoatPattern::Tabby => 1,
@@ -449,6 +547,8 @@ impl ProceduralStyle {
             ear_tag,
             tail_tag,
             voice_tag,
+            archetype_tag,
+            walk_stance_tag,
             pattern_tag,
             u64::from(p.has_muzzle),
             u64::from(self.maro_dots),
@@ -498,6 +598,26 @@ impl ProceduralStyle {
         );
         hash_mix_color(&mut hash, pal.mouth);
         hash
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompiledRig {
+    pub style: ProceduralStyle,
+    pub budget: RigBudget,
+    pub cache_hash: u64,
+}
+
+impl CompiledRig {
+    pub fn compile(style: ProceduralStyle) -> Self {
+        let budget = estimate_rig_budget(&style.profile);
+        validate_rig_budget(budget)
+            .unwrap_or_else(|err| panic!("rig exceeds renderer budget: {err}"));
+        Self {
+            style,
+            budget,
+            cache_hash: style.cache_hash(),
+        }
     }
 }
 
@@ -893,12 +1013,35 @@ impl Rig3dRenderer {
         let ear_height = profile.ear_height;
         let body_start = self.count;
         let body_chub = profile.body_chub;
-        let vol_scale =
-            clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13) * body_chub;
-        let r_pelvis = mix_f64(14.8, 19.0, up) * vol_scale;
-        let r_mid = mix_f64(14.4, 19.0, up) * vol_scale;
-        let r_chest = mix_f64(14.6, 16.4, up) * vol_scale;
-        let r_neck = mix_f64(if profile.has_muzzle { 11.4 } else { 10.6 }, 13.0, up);
+        let is_critter = profile.archetype == RigArchetype::Critter;
+        let base_vol = clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13);
+        let (mut r_pelvis, mut r_mid, r_chest, r_neck) = if is_critter {
+            // Upright critters have a short spine; skip the quadruped curl-up volume boost so
+            // the compact chest-paws and planted feet stay readable around the pear-shaped body.
+            let vol = clamp_f64((28.0 / skel.spine_len.max(8.0)).powf(0.25), 0.93, 1.13)
+                * body_chub
+                * CRITTER_BODY_SCALE;
+            (
+                mix_f64(15.0, 18.5, up) * vol,
+                mix_f64(11.2, 8.8, up) * vol,
+                mix_f64(10.4, 11.2, up) * vol,
+                mix_f64(if profile.has_muzzle { 10.0 } else { 8.2 }, 9.0, up)
+                    * (0.62 + 0.38 * body_chub)
+                    * 0.84,
+            )
+        } else {
+            let vol_scale = base_vol * body_chub;
+            (
+                mix_f64(14.8, 19.0, up) * vol_scale,
+                mix_f64(14.4, 19.0, up) * vol_scale,
+                mix_f64(14.6, 16.4, up) * vol_scale,
+                mix_f64(if profile.has_muzzle { 11.4 } else { 10.6 }, 13.0, up),
+            )
+        };
+        if profile.torso_pear > 0.0 {
+            r_pelvis *= 1.0 + 0.24 * profile.torso_pear;
+            r_mid *= 1.0 + 0.18 * profile.torso_pear;
+        }
         let spine_steps = if hi_detail { 10 } else { 5 };
         let neck_steps = if hi_detail { 8 } else { 3 };
 
@@ -948,6 +1091,18 @@ impl Rig3dRenderer {
                 mix_f64(7.2, 9.5, up) + leg_plump * 0.8
             };
             let r2 = 5.1 + leg_plump * 0.55;
+            let stubby = is_critter || profile.leg_scale < 0.85;
+            let limb_k = if stubby {
+                (0.68 + 0.18 * profile.leg_scale.clamp(0.35, 1.2)).clamp(0.72, 0.90)
+            } else {
+                1.0
+            };
+            let foot_k = if stubby { limb_k.max(0.80) } else { 1.0 };
+            let (r0, r1, r2) = if stubby {
+                (r0 * limb_k, r1 * limb_k, r2 * limb_k)
+            } else {
+                (r0, r1, r2)
+            };
             for j in 0..=leg_steps {
                 let u = j as f64 / leg_steps as f64;
                 let om = 1.0 - u;
@@ -956,13 +1111,20 @@ impl Rig3dRenderer {
                 push_sphere(self, part, c, r, Some(floor_y));
             }
             let fdir = xf.vec(leg.dir);
-            let fa = 4.5_f64 * 4.5;
-            let fb = 7.0_f64 * 7.0 - fa;
+            let (fa, fb, fc) = if stubby {
+                let fa_r = 4.5 * foot_k;
+                let fb_r = 7.0 * foot_k;
+                let fc_r = 5.2 * foot_k;
+                let fa = fa_r * fa_r;
+                (fa, fb_r * fb_r - fa, fc_r * fc_r - fa)
+            } else {
+                let fa = 4.5_f64 * 4.5;
+                (fa, 7.0_f64 * 7.0 - fa, 5.2_f64 * 5.2 - fa)
+            };
             let fside_l = Vec3::new(0.0, 1.0, 0.0)
                 .cross(leg.dir)
                 .norm_or(Vec3::new(1.0, 0.0, 0.0));
             let fside = xf.vec(fside_l);
-            let fc = 5.2_f64 * 5.2 - fa;
             self.push_ellipsoid(
                 part,
                 leg.foot,
@@ -1039,6 +1201,33 @@ impl Rig3dRenderer {
             b: self.count - 1,
             rim: 2,
         });
+
+        // Bilateral puffy hamster cheek pouches (kept on PART_SKULL so face decals ignore them).
+        if profile.cheek_puff > 0.01 {
+            let cheek_start = self.count;
+            let puff = 0.65 + 0.35 * profile.cheek_puff;
+            let cheek_r = [
+                0.46 * skull_radii[0] * puff,
+                0.40 * skull_radii[1] * puff,
+                0.44 * skull_radii[2] * puff,
+            ];
+            for side in [1.0, -1.0] {
+                let center = skel.head_pt(
+                    side * 0.60 * skull_radii[0],
+                    -0.24 * skull_radii[1],
+                    0.28 * skull_radii[2],
+                );
+                self.push_axis_ellipsoid(
+                    PART_SKULL, center, ha.x, ha.y, ha.z, cheek_r[0], cheek_r[1], cheek_r[2],
+                );
+            }
+            self.spans.push(PartSpan {
+                part: PART_SKULL,
+                a: cheek_start,
+                b: self.count - 1,
+                rim: 0,
+            });
+        }
 
         // Smooth sculpted 3D muzzle/snout when the profile requests one.
         if profile.has_muzzle {
@@ -1569,6 +1758,11 @@ impl Rig3dRenderer {
                 self.ear_pure_sdf[ei][..n_cells].copy_from_slice(&self.part_sdf[p][..n_cells]);
             }
         }
+        for (part, &was_touched) in touched.iter().enumerate() {
+            if !was_touched {
+                self.part_sdf[part][..n_cells].fill(SDF_INF);
+            }
+        }
 
         // Crouch belly fill (fuses curled paws under torso when sitting/sleeping)
         let root_y = pose.root.y;
@@ -1576,18 +1770,26 @@ impl Rig3dRenderer {
         let crouch = (1.0 - smoothstep_f64(17.0, 24.0, skel.pelvis.y - root_y))
             * (1.0 - smoothstep_f64(0.2, 0.6, pose.root.roll.abs()));
         if crouch > 0.02 {
-            let mut paw_info: [(usize, f64); 4] = [(0, 0.0); 4];
+            let critter_upright = skel.profile.archetype == RigArchetype::Critter && up > 0.35;
+            let mut paw_info: [(usize, f64, bool); 4] = [(0, 0.0, false); 4];
             let mut pi = 0usize;
             for sp in &spans_buf[..n_spans] {
                 if sp.rim == 1 && sp.part != PART_TAIL && pi < 4 {
-                    paw_info[pi] = (sp.b, (self.world_y[sp.b] - root_y - 5.0).max(0.0));
-                    pi += 1;
+                    let raised = critter_upright && self.world_y[sp.b] > root_y + 10.0;
+                    if !raised {
+                        paw_info[pi] = (
+                            sp.b,
+                            (self.world_y[sp.b] - root_y - 5.0).max(0.0),
+                            sp.part <= 2,
+                        );
+                        pi += 1;
+                    }
                 }
             }
-            if pi == 4 {
+            if pi >= 2 {
                 let chest_idx = self.chest_at;
-                for q in 0..4 {
-                    for m in (q + 1)..4 {
+                for q in 0..pi {
+                    for m in (q + 1)..pi {
                         let shrink = 14.0 * (1.0 - crouch) + 1.2 * paw_info[q].1.max(paw_info[m].1);
                         self.stamp_pair(
                             PART_BODY as usize,
@@ -1598,7 +1800,7 @@ impl Rig3dRenderer {
                             shrink,
                         );
                     }
-                    if q < 2 && up > 0.05 {
+                    if paw_info[q].2 && up > 0.05 {
                         let shrink = 14.0 * (1.0 - crouch * up) + 1.2 * paw_info[q].1;
                         self.stamp_pair(
                             PART_BODY as usize,
@@ -1631,7 +1833,9 @@ impl Rig3dRenderer {
         }
 
         let leg_melt = (0.5 + 4.5 * (1.0 - crouch)) as f32;
-        const EAR_MELT: f32 = 2.0;
+        let critter_round_ears = skel.profile.archetype == RigArchetype::Critter
+            && skel.profile.ear_shape == EarShape::Round;
+        let ear_melt: f32 = if critter_round_ears { 0.75 } else { 2.0 };
         const MUZZLE_MELT: f32 = 4.2;
         let has_muzzle = touched[PART_MUZZLE as usize];
 
@@ -1655,7 +1859,7 @@ impl Rig3dRenderer {
             }
             let ears = self.part_sdf[PART_EAR_L as usize][idx]
                 .min(self.part_sdf[PART_EAR_R as usize][idx]);
-            self.fused_sdf[idx] = m.min(Self::smin_f32(skull, ears, EAR_MELT));
+            self.fused_sdf[idx] = m.min(Self::smin_f32(skull, ears, ear_melt));
         }
 
         self.saved_sdf[..n_cells].copy_from_slice(&self.fused_sdf[..n_cells]);
@@ -1682,6 +1886,12 @@ impl Rig3dRenderer {
         let tail_root = project_22(skel.tail[1].lerp(skel.chest, 0.15));
         let tip_l = project_22(skel.ear_l.tip);
         let tip_r = project_22(skel.ear_r.tip);
+        let (ear_restore_inner, ear_restore_outer) = if critter_round_ears {
+            (5.0, 17.0)
+        } else {
+            (4.0, 12.0)
+        };
+        let ear_restore_outer2 = ear_restore_outer * ear_restore_outer;
         let mut q = 0usize;
         for iy in 0..self.gh {
             let py = self.gy0 + iy as f64 * self.gstep;
@@ -1690,8 +1900,9 @@ impl Rig3dRenderer {
                 let dl = (px - tip_l.x) * (px - tip_l.x) + (py - tip_l.y) * (py - tip_l.y);
                 let dr = (px - tip_r.x) * (px - tip_r.x) + (py - tip_r.y) * (py - tip_r.y);
                 let dmin2 = dl.min(dr);
-                if dmin2 < 144.0 {
-                    let w = smoothstep_f64(4.0, 12.0, dmin2.sqrt()) as f32;
+                if dmin2 < ear_restore_outer2 {
+                    let w =
+                        smoothstep_f64(ear_restore_inner, ear_restore_outer, dmin2.sqrt()) as f32;
                     self.fused_sdf[q] =
                         self.saved_sdf[q] + (self.fused_sdf[q] - self.saved_sdf[q]) * w;
                 }
@@ -1860,6 +2071,7 @@ impl Rig3dRenderer {
         xf: Transform,
     ) {
         let width = (1.0 / eff_scale.max(0.25)).max(0.85);
+        let is_critter = skel.profile.archetype == RigArchetype::Critter;
         let mut pb = PathBuilder::new();
         let mut spans_buf = [PartSpan {
             part: 0,
@@ -1876,6 +2088,17 @@ impl Rig3dRenderer {
                 continue;
             }
             let rim_mode = sp.rim;
+            // Critters are intentionally fused mochi forms; skull/ear/tail contours cut hard rings
+            // across the scurry back and rump. Keep only restrained local paw creases.
+            if is_critter && (rim_mode >= 2 || sp.part == PART_TAIL) {
+                continue;
+            }
+            let critter_paw_anchor = if is_critter && rim_mode == 1 && (1..=4).contains(&sp.part) {
+                let leg = &skel.legs[(sp.part - 1) as usize];
+                Some((project_22(leg.paw), project_22(leg.foot)))
+            } else {
+                None
+            };
             let bit = 1u32 << sp.part;
             let excl = match rim_mode {
                 1 => bit,
@@ -1984,6 +2207,12 @@ impl Rig3dRenderer {
                         if let Some(et) = ear_tip {
                             val *= 1.0 - smoothstep_f64(7.0, 15.0, (ux - et.x).hypot(uy - et.y));
                         }
+                        if let Some((paw, foot)) = critter_paw_anchor {
+                            let paw_d = (ux - paw.x).hypot(uy - paw.y);
+                            let foot_d = (ux - foot.x).hypot(uy - foot.y);
+                            val = (val * 1.35).min(1.0)
+                                * (1.0 - smoothstep_f64(12.0, 20.0, paw_d.min(foot_d)));
+                        }
                         if val > 0.0 {
                             self.crease_w[q] = val as f32;
                             any = true;
@@ -2076,10 +2305,13 @@ impl Rig3dRenderer {
         }
 
         if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(rgba(rim_color));
-            paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+            let bounds = path.bounds();
+            if bounds.width() > 1e-4 && bounds.height() > 1e-4 {
+                let mut paint = Paint::default();
+                paint.set_color(rgba(rim_color));
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+            }
         }
     }
 
@@ -2717,13 +2949,14 @@ impl Rig3dRenderer {
 
         // Collect exact ellipsoid index ranges for each of the 9 logical groups:
         // 0=BODY, 1..4=LEGS, 5=TAIL, 6=HEAD(SKULL+MUZZLE), 7=EAR_L(pure), 8=EAR_R(pure).
-        let mut grp_ranges = [[(0usize, 0usize); 4]; 9];
+        let mut grp_ranges = [[(0usize, 0usize); 8]; 9];
         let mut grp_lens = [0usize; 9];
         let mut push_group = |g: usize, range: (usize, usize)| {
             let slot = grp_lens[g];
-            debug_assert!(slot < grp_ranges[g].len());
-            grp_ranges[g][slot] = range;
-            grp_lens[g] = slot + 1;
+            if slot < grp_ranges[g].len() {
+                grp_ranges[g][slot] = range;
+                grp_lens[g] = slot + 1;
+            }
         };
         let mut has_muzzle = false;
         for sp in &self.spans {
@@ -2771,6 +3004,7 @@ impl Rig3dRenderer {
         let neck_vec = skel.head.sub(skel.chest);
         let neck_len2 = neck_vec.dot(neck_vec).max(1e-6);
         let is_sit = skel.up > 0.35;
+        let is_critter = skel.profile.archetype == RigArchetype::Critter;
         let root_y = skel.root.y;
 
         const SPINE_SAMPLES: usize = 10;
@@ -2842,7 +3076,8 @@ impl Rig3dRenderer {
             }
             let best_u = u_sum / w_sum;
             let height_u = clamp_f64((leg_top_y[li] - w.y) * leg_inv_span_y[li], 0.0, 1.0);
-            mix_f64(best_u, height_u, 0.45)
+            let height_mix = if is_critter && is_sit { 0.0 } else { 0.45 };
+            mix_f64(best_u, height_u, height_mix)
         };
 
         // Smooth centreline (Catmull-Rom through the tail joints, 4 sub-chords each): projecting onto
@@ -2995,6 +3230,12 @@ impl Rig3dRenderer {
             let off = w.sub(best_c);
             let rr = off.len().max(1e-4);
             let down_c = (-off.dot(torso_up)).max(0.0);
+            if is_critter {
+                // Scurrying critters keep the cream belly strictly underneath the bean so the
+                // rump/back stays pure gold with no rear-view seam.
+                return smoothstep_f64(0.78, 0.84, down_c / rr)
+                    * smoothstep_f64(0.95, 0.78, best_u);
+            }
             let rear_side = off.dot(torso_side).abs();
             // Narrow the rear rump band to match the tail width straight above it (avoids a wide
             // white round patch when seen from behind), while keeping the belly ribbon clean.
@@ -3015,6 +3256,10 @@ impl Rig3dRenderer {
                 a[2] + (b[2] - a[2]) * f,
             ]
         };
+        let critter_paw_col = palette
+            .inner_ear
+            .map(|c| mix_rgb(sec_f, [c[0] as f32, c[1] as f32, c[2] as f32], 0.30))
+            .unwrap_or_else(|| mix_rgb(sec_f, [255.0, 232.0, 216.0], 0.36));
 
         // Exact 1-pixel SDF anti-aliasing half-width in rig units.
         let aa_rig = (0.78 / sc).max(0.28);
@@ -3316,9 +3561,13 @@ impl Rig3dRenderer {
                                 let off = w.sub(skel.chest);
                                 let cf = off.dot(chest_front);
                                 let cs = off.dot(torso_side).abs();
-                                let ry = if is_sit { 20.5 } else { 14.0 };
-                                let v = ((off.y - 2.0) / ry).clamp(-1.0, 1.0);
-                                let half_w = 10.6 * (1.0 - v * v).sqrt();
+                                let (ry, cy, max_w) = if is_critter {
+                                    (19.0, -7.0, 13.0)
+                                } else {
+                                    (if is_sit { 20.5 } else { 14.0 }, 2.0, 10.6)
+                                };
+                                let v = ((off.y - cy) / ry).clamp(-1.0, 1.0);
+                                let half_w = max_w * (1.0 - v * v).sqrt();
                                 let thr = mix_f64(5.8, 4.6, smoothstep_f64(-2.0, 3.0, on_neck));
                                 let bib = smoothstep_f64(thr, thr + 1.4, cf - cs * 0.62)
                                     * smoothstep_f64(half_w, half_w - 1.6, cs);
@@ -3328,7 +3577,14 @@ impl Rig3dRenderer {
                             1..=4 => {
                                 let li = (g - 1) as usize;
                                 let hu = leg_sock_u(li, w);
-                                if is_sit {
+                                if is_critter {
+                                    let paw = if is_sit {
+                                        smoothstep_f64(0.54, 0.66, hu)
+                                    } else {
+                                        smoothstep_f64(0.50, 0.62, hu)
+                                    };
+                                    part_col = mix_rgb(fur_f, critter_paw_col, paw);
+                                } else if is_sit {
                                     let paw = smoothstep_f64(0.65, 0.71, hu);
                                     if paw <= 0.004 {
                                         effective_cov = 0.0;
@@ -3342,9 +3598,15 @@ impl Rig3dRenderer {
                                 }
                             }
                             5 => {
-                                // Cream underside band along the outer rim of the curl.
-                                let ur = shiba_tail_urajiro(w);
-                                part_col = mix_rgb(fur_f, sec_f, ur);
+                                if is_critter && skel.profile.tail_shape == TailShape::Pom {
+                                    let tu = tail_u_at(w);
+                                    let nub = smoothstep_f64(0.12, 0.42, tu);
+                                    part_col = mix_rgb(fur_f, critter_paw_col, nub);
+                                } else {
+                                    // Cream underside band along the outer rim of the curl.
+                                    let ur = shiba_tail_urajiro(w);
+                                    part_col = mix_rgb(fur_f, sec_f, ur);
+                                }
                             }
                             _ => {}
                         },
@@ -3593,7 +3855,10 @@ impl Rig3dRenderer {
         opts: &Rig3dOptions,
         custom_style: Option<ProceduralStyle>,
     ) -> SkeletonDebug {
-        let style = custom_style.unwrap_or_else(|| ProceduralStyle::from_coat(opts.coat));
+        let style = CompiledRig::compile(
+            custom_style.unwrap_or_else(|| ProceduralStyle::from_coat(opts.coat)),
+        )
+        .style;
         let palette = style.palette;
         let dpi = opts.dpi_scale.max(1.0);
         let eff_scale = (opts.scale * dpi) as f64;
@@ -3862,6 +4127,274 @@ mod tests {
             hashes.insert(style.cache_hash());
         }
         assert_eq!(hashes.len(), 6);
+    }
+
+    #[test]
+    fn dual_lod_budget_matches_assembled_builtin_coats_and_fits_renderer_limits() {
+        let cases = [
+            (ProceduralCoat::Black, 61, 111, 11, 11),
+            (ProceduralCoat::Orange, 61, 111, 11, 11),
+            (ProceduralCoat::Tuxedo, 61, 111, 11, 11),
+            (ProceduralCoat::Calico, 61, 111, 11, 11),
+            (ProceduralCoat::ShibaYellow, 65, 117, 12, 12),
+            (ProceduralCoat::ShibaBlack, 65, 117, 12, 12),
+        ];
+        let pose = CatPose::default();
+        let mut renderer = Rig3dRenderer::new();
+
+        for (coat, normal_ellipsoids, hi_detail_ellipsoids, normal_spans, hi_detail_spans) in cases
+        {
+            let style = ProceduralStyle::from_coat(coat);
+            let expected = RigBudget {
+                normal_ellipsoids,
+                hi_detail_ellipsoids,
+                normal_spans,
+                hi_detail_spans,
+            };
+            let budget = estimate_rig_budget(&style.profile);
+            assert_eq!(budget, expected, "{coat:?}");
+            assert_eq!(validate_rig_budget(budget), Ok(()), "{coat:?}");
+            assert!(budget.normal_ellipsoids <= MAX_ELLIPSOIDS);
+            assert!(budget.hi_detail_ellipsoids <= MAX_ELLIPSOIDS);
+            assert!(budget.normal_spans <= MAX_SPANS);
+            assert!(budget.hi_detail_spans <= MAX_SPANS);
+
+            let skel = solve_skeleton_for_profile(&pose, style.profile);
+            renderer.assemble_ellipsoids(&skel, &pose, false);
+            assert_eq!(renderer.count, budget.normal_ellipsoids, "{coat:?}");
+            assert_eq!(renderer.spans.len(), budget.normal_spans, "{coat:?}");
+            renderer.assemble_ellipsoids(&skel, &pose, true);
+            assert_eq!(renderer.count, budget.hi_detail_ellipsoids, "{coat:?}");
+            assert_eq!(renderer.spans.len(), budget.hi_detail_spans, "{coat:?}");
+
+            let compiled = CompiledRig::compile(style);
+            assert_eq!(compiled.style, style);
+            assert_eq!(compiled.budget, budget);
+            assert_eq!(compiled.cache_hash, style.cache_hash());
+        }
+    }
+
+    #[test]
+    fn rig_budget_guard_rejects_overflows_in_both_lods() {
+        let valid = RigBudget {
+            normal_ellipsoids: MAX_ELLIPSOIDS,
+            hi_detail_ellipsoids: MAX_ELLIPSOIDS,
+            normal_spans: MAX_SPANS,
+            hi_detail_spans: MAX_SPANS,
+        };
+        assert_eq!(validate_rig_budget(valid), Ok(()));
+
+        let cases = [
+            (
+                RigBudget {
+                    normal_ellipsoids: MAX_ELLIPSOIDS + 1,
+                    ..valid
+                },
+                "normal LOD uses",
+            ),
+            (
+                RigBudget {
+                    hi_detail_ellipsoids: MAX_ELLIPSOIDS + 1,
+                    ..valid
+                },
+                "hi-detail LOD uses",
+            ),
+            (
+                RigBudget {
+                    normal_spans: MAX_SPANS + 1,
+                    ..valid
+                },
+                "normal LOD uses",
+            ),
+            (
+                RigBudget {
+                    hi_detail_spans: MAX_SPANS + 1,
+                    ..valid
+                },
+                "hi-detail LOD uses",
+            ),
+        ];
+        for (budget, expected) in cases {
+            assert!(validate_rig_budget(budget)
+                .expect_err("over-budget rig must be rejected")
+                .contains(expected));
+        }
+    }
+
+    #[test]
+    fn critter_dual_lod_budget_matches_cheek_puff_assembly() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let style = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            ..RigSpec::default()
+        });
+        assert!(style.profile.cheek_puff > 0.0);
+        let budget = estimate_rig_budget(&style.profile);
+        assert_eq!(
+            budget,
+            RigBudget {
+                normal_ellipsoids: 63,
+                hi_detail_ellipsoids: 113,
+                normal_spans: 12,
+                hi_detail_spans: 12,
+            }
+        );
+        assert_eq!(validate_rig_budget(budget), Ok(()));
+
+        let mut no_cheeks = style.profile;
+        no_cheeks.cheek_puff = 0.0;
+        let base_budget = estimate_rig_budget(&no_cheeks);
+        assert_eq!(budget.normal_ellipsoids, base_budget.normal_ellipsoids + 2);
+        assert_eq!(
+            budget.hi_detail_ellipsoids,
+            base_budget.hi_detail_ellipsoids + 2
+        );
+        assert_eq!(budget.normal_spans, base_budget.normal_spans + 1);
+        assert_eq!(budget.hi_detail_spans, base_budget.hi_detail_spans + 1);
+
+        let idle = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let walk = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Walk,
+            0.25,
+            0.0,
+        );
+        let mut renderer = Rig3dRenderer::new();
+        for pose in [idle, walk] {
+            let skel = solve_skeleton_for_profile(&pose, style.profile);
+            renderer.assemble_ellipsoids(&skel, &pose, false);
+            assert_eq!(renderer.count, budget.normal_ellipsoids);
+            assert_eq!(renderer.spans.len(), budget.normal_spans);
+            renderer.assemble_ellipsoids(&skel, &pose, true);
+            assert_eq!(renderer.count, budget.hi_detail_ellipsoids);
+            assert_eq!(renderer.spans.len(), budget.hi_detail_spans);
+        }
+        let compiled = CompiledRig::compile(style);
+        assert_eq!(compiled.budget, budget);
+    }
+
+    #[test]
+    fn critter_upright_chest_paws_render_in_front_of_plump_torso() {
+        use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let style = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Hamster,
+            archetype: Some(RigArchetype::Critter),
+            ..RigSpec::default()
+        });
+        let idle = eval_clip_for_archetype(
+            RigArchetype::Critter,
+            WalkStance::Scurry,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        let skel = solve_skeleton_for_profile(&idle, style.profile);
+        let mut renderer = Rig3dRenderer::new();
+        renderer.assemble_ellipsoids(&skel, &idle, true);
+        let body_span = renderer.spans[0];
+        let body_ranges = [(body_span.a, body_span.b)];
+        for (idx, leg) in skel.legs.iter().take(2).enumerate() {
+            let sp = renderer.spans[idx + 1];
+            let leg_ranges = [(sp.a, sp.b)];
+            let p = project_22(leg.paw);
+            let d_leg = renderer.group_depth_at(&leg_ranges, p.x, p.y);
+            let d_body = renderer.group_depth_at(&body_ranges, p.x, p.y);
+            let (d_leg, d_body) = (
+                d_leg.expect("front paw depth"),
+                d_body.expect("torso depth"),
+            );
+            assert!(
+                d_leg > d_body + 1.0,
+                "front paw {idx} should sit in front of the torso: leg={d_leg} body={d_body}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_hash_tracks_all_v2_renderer_fields() {
+        let base = ProceduralStyle::from_rig_spec(&RigSpec {
+            preset: RigPreset::Cat,
+            ..RigSpec::default()
+        });
+        let mut archetype = base;
+        archetype.profile.archetype = RigArchetype::Critter;
+        let mut walk_stance = base;
+        walk_stance.profile.walk_stance = WalkStance::Biped;
+        let mut cheek_puff = base;
+        cheek_puff.profile.cheek_puff = 0.75;
+        let mut torso_pear = base;
+        torso_pear.profile.torso_pear = 0.5;
+        let mut leg_scale = base;
+        leg_scale.profile.leg_scale = 0.8;
+
+        let mut hashes = HashSet::from([base.cache_hash()]);
+        for style in [archetype, walk_stance, cheek_puff, torso_pear, leg_scale] {
+            assert_ne!(style.cache_hash(), base.cache_hash());
+            assert!(hashes.insert(style.cache_hash()));
+        }
+    }
+
+    #[test]
+    fn switching_cat_tail_to_none_leaves_no_stale_tail_pixels_or_sdf() {
+        use petxcursor_core::clips::{eval_clip, ClipId};
+
+        let mut pose = eval_clip(ClipId::Idle, 0.35, -0.35);
+        pose.root.yaw = -0.35;
+        pose.tail.lift = 1.0;
+        pose.tail.side = 1.1;
+        pose.tail.curl_up = 0.1;
+        pose.tail.curl_side = -0.7;
+        let options = Rig3dOptions {
+            x: 220.0,
+            y: 300.0,
+            scale: 2.0,
+            dpi_scale: 1.0,
+            outline: true,
+            rim: true,
+            shadow: false,
+            fx: false,
+            ..Rig3dOptions::default()
+        };
+        let cat_style = ProceduralStyle::from_coat(ProceduralCoat::Black);
+        let mut no_tail_style = cat_style;
+        no_tail_style.profile.tail_shape = TailShape::None;
+
+        let mut renderer = Rig3dRenderer::new();
+        let mut cat_pixmap = Pixmap::new(440, 400).expect("cat pixmap");
+        renderer.draw_with_style(&mut cat_pixmap, &pose, &options, Some(cat_style));
+
+        let mut switched_pixmap = Pixmap::new(440, 400).expect("switched pixmap");
+        renderer.draw_with_style(&mut switched_pixmap, &pose, &options, Some(no_tail_style));
+        let n_cells = renderer.gw * renderer.gh;
+        assert!(renderer.part_sdf[PART_TAIL as usize][..n_cells]
+            .iter()
+            .all(|&value| value == SDF_INF));
+
+        let mut fresh_renderer = Rig3dRenderer::new();
+        let mut fresh_pixmap = Pixmap::new(440, 400).expect("fresh pixmap");
+        fresh_renderer.draw_with_style(&mut fresh_pixmap, &pose, &options, Some(no_tail_style));
+        assert_ne!(
+            cat_pixmap.data(),
+            fresh_pixmap.data(),
+            "the cat tail should change rendered pixels"
+        );
+        assert_eq!(
+            switched_pixmap.data(),
+            fresh_pixmap.data(),
+            "stale tail pixels leaked after switching profiles"
+        );
     }
 
     #[test]
