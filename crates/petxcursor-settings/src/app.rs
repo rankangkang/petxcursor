@@ -1741,71 +1741,18 @@ impl SettingsApp {
                         self.feedback = None;
                     }
 
-                    let pending_delete = self.pending_delete_pack_id.as_deref().and_then(|id| {
-                        self.packs
+                    if self.pending_delete_pack_id.as_deref().is_some_and(|id| {
+                        !self
+                            .packs
                             .iter()
-                            .find(|summary| !summary.builtin && summary.meta.id == id)
-                            .cloned()
-                    });
-                    if self.pending_delete_pack_id.is_some() && pending_delete.is_none() {
+                            .any(|summary| !summary.builtin && summary.meta.id == id)
+                    }) {
                         self.pending_delete_pack_id = None;
                     }
-                    let mut confirm_delete: Option<String> = None;
-                    let mut cancel_delete = false;
-                    if let Some(summary) = pending_delete {
-                        let name = pack_display_name(&summary, lang);
-                        ui.add_space(4.0);
-                        egui::Frame::NONE
-                            .fill(palette::ERROR_BG)
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(if lang.is_zh() {
-                                        format!(
-                                            "确定删除已导入宠物「{name}」？将移除本机安装的宠物包文件。"
-                                        )
-                                    } else {
-                                        format!(
-                                            "Delete imported pet \"{name}\"? This removes the installed pack files from this computer."
-                                        )
-                                    })
-                                    .color(palette::ERROR_FG)
-                                    .size(13.0),
-                                );
-                                ui.add_space(4.0);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if compact_pill_button(
-                                            ui,
-                                            lang.t("删除", "Delete"),
-                                            false,
-                                        )
-                                        .clicked()
-                                        {
-                                            confirm_delete = Some(summary.meta.id.clone());
-                                        }
-                                        if compact_pill_button(
-                                            ui,
-                                            lang.t("取消", "Cancel"),
-                                            false,
-                                        )
-                                        .clicked()
-                                        {
-                                            cancel_delete = true;
-                                        }
-                                    },
-                                );
-                            });
-                    }
-                    if cancel_delete {
+                    if self.pending_delete_pack_id.is_some()
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
                         self.pending_delete_pack_id = None;
-                        ui.ctx().request_repaint();
-                    }
-                    if let Some(pack_id) = confirm_delete {
-                        self.handle_delete_pack(&pack_id);
                         ui.ctx().request_repaint();
                     }
 
@@ -1818,6 +1765,8 @@ impl SettingsApp {
                     let pending_delete_id = self.pending_delete_pack_id.clone();
                     let mut clicked_set_icon: Option<String> = None;
                     let mut clicked_delete: Option<String> = None;
+                    let mut confirm_delete: Option<String> = None;
+                    let mut cancel_delete = false;
                     let gap = 14.0_f32;
                     let tile_w = ((max_w - gap) * 0.5).max(260.0);
                     let tile_h = 94.0_f32;
@@ -1830,6 +1779,9 @@ impl SettingsApp {
                             for summary in row_pair {
                                 let is_active = summary.meta.id == active_id;
                                 let is_app_icon = summary.meta.id == effective_icon_id;
+                                let is_confirming_delete = !summary.builtin
+                                    && pending_delete_id.as_deref()
+                                        == Some(summary.meta.id.as_str());
                                 let tex = self.ensure_pack_avatar(
                                     ui.ctx(),
                                     &summary.meta.id,
@@ -1843,7 +1795,9 @@ impl SettingsApp {
                                 );
                                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                                let bg = if is_active {
+                                let bg = if is_confirming_delete {
+                                    Color32::from_rgb(0xFA, 0xF3, 0xF2)
+                                } else if is_active {
                                     palette::PAPER
                                 } else if resp.is_pointer_button_down_on() {
                                     palette::WARM_HOVER
@@ -1869,14 +1823,30 @@ impl SettingsApp {
                                     },
                                 );
 
-                                // Optically centered, safely truncated name & metadata.
-                                let text_x = rect.min.x + 94.0;
+                                // Right-aligned inline action pills all share `rect.center().y` and 26px height,
+                                // keeping the primary `设为图标` pill locked to one crisp column across all cards.
+                                let pill_h = 26.0_f32;
+                                let action_gap = 8.0_f32;
                                 let badge_w = if lang.is_zh() { 68.0 } else { 66.0 };
-                                let right_reserve = 26.0 + badge_w;
-                                let text_max_w = (rect.max.x - right_reserve - text_x).max(60.0);
+                                let delete_d = pill_h;
+                                let confirm_w = if lang.is_zh() { 68.0 } else { 64.0 };
+                                let cancel_w = if lang.is_zh() { 48.0 } else { 54.0 };
+
+                                let text_x = rect.min.x + 94.0;
+                                let right_reserve = if is_confirming_delete {
+                                    26.0 + confirm_w + action_gap + cancel_w
+                                } else if !summary.builtin {
+                                    26.0 + badge_w + action_gap + delete_d
+                                } else {
+                                    26.0 + badge_w
+                                };
+                                let text_max_w = (rect.max.x - right_reserve - text_x).max(48.0);
 
                                 let name = pack_display_name(summary, lang);
-                                let subtitle = if is_3d {
+                                let subtitle = if is_confirming_delete {
+                                    lang.t("将移除本机宠物包文件", "Removes installed pack files")
+                                        .to_string()
+                                } else if is_3d {
                                     lang.t("3D 程序化 · 16 种动作", "3D Procedural · 16 actions")
                                         .to_string()
                                 } else {
@@ -1895,13 +1865,14 @@ impl SettingsApp {
                                     .layout_no_wrap(name.clone(), name_font.clone(), palette::INK)
                                     .size()
                                     .y;
+                                let sub_color = if is_confirming_delete {
+                                    palette::ERROR_FG
+                                } else {
+                                    palette::INK_MUTED
+                                };
                                 let sub_h = ui
                                     .painter()
-                                    .layout_no_wrap(
-                                        subtitle.clone(),
-                                        sub_font.clone(),
-                                        palette::INK_MUTED,
-                                    )
+                                    .layout_no_wrap(subtitle.clone(), sub_font.clone(), sub_color)
                                     .size()
                                     .y;
                                 let line_gap = 4.0_f32;
@@ -1922,112 +1893,204 @@ impl SettingsApp {
                                     egui::Align2::LEFT_TOP,
                                     &subtitle,
                                     sub_font,
-                                    palette::INK_MUTED,
+                                    sub_color,
                                     text_max_w,
                                 );
 
-                                let badge_label = if is_app_icon {
-                                    lang.t("当前图标", "Logo")
-                                } else {
-                                    lang.t("设为图标", "Set logo")
-                                };
-                                let badge_rect = egui::Rect::from_center_size(
-                                    egui::pos2(rect.max.x - 16.0 - badge_w * 0.5, rect.center().y),
-                                    Vec2::new(badge_w, 26.0),
-                                );
-                                let badge_resp = ui
-                                    .interact(
-                                        badge_rect,
-                                        ui.scope_id().with(("pack_logo_btn", &summary.meta.id)),
-                                        egui::Sense::click(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let badge_bg = if is_app_icon {
-                                    palette::AMBER
-                                } else if badge_resp.hovered() {
-                                    palette::WARM_HOVER
-                                } else {
-                                    Color32::from_rgb(0xE6, 0xE6, 0xE1)
-                                };
-                                ui.painter().rect_filled(
-                                    badge_rect,
-                                    CornerRadius::same(13),
-                                    badge_bg,
-                                );
-                                ui.painter().text(
-                                    badge_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    badge_label,
-                                    egui::FontId::proportional(11.5),
-                                    if is_app_icon || badge_resp.hovered() {
-                                        palette::INK
-                                    } else {
-                                        palette::INK_MUTED
-                                    },
-                                );
-
-                                let mut delete_clicked = false;
-                                if !summary.builtin {
-                                    let delete_d = 24.0_f32;
-                                    let delete_rect = egui::Rect::from_center_size(
+                                if is_confirming_delete {
+                                    let confirm_rect = egui::Rect::from_center_size(
                                         egui::pos2(
-                                            rect.max.x - 16.0 - delete_d * 0.5,
-                                            rect.min.y + 20.0,
+                                            rect.max.x - 16.0 - confirm_w * 0.5,
+                                            rect.center().y,
                                         ),
-                                        Vec2::splat(delete_d),
+                                        Vec2::new(confirm_w, pill_h),
                                     );
-                                    let delete_resp = ui
+                                    let cancel_rect = egui::Rect::from_center_size(
+                                        egui::pos2(
+                                            confirm_rect.min.x - action_gap - cancel_w * 0.5,
+                                            rect.center().y,
+                                        ),
+                                        Vec2::new(cancel_w, pill_h),
+                                    );
+                                    let confirm_resp = ui
                                         .interact(
-                                            delete_rect,
+                                            confirm_rect,
                                             ui.scope_id()
-                                                .with(("pack_delete_btn", &summary.meta.id)),
+                                                .with(("pack_delete_confirm", &summary.meta.id)),
                                             egui::Sense::click(),
                                         )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(
-                                            lang.t("删除已导入宠物", "Delete imported pet"),
-                                        );
-                                    let delete_active = pending_delete_id.as_deref()
-                                        == Some(summary.meta.id.as_str());
-                                    if delete_resp.hovered() || delete_active {
-                                        ui.painter().circle_filled(
-                                            delete_rect.center(),
-                                            delete_d * 0.5,
-                                            palette::ERROR_BG,
-                                        );
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let cancel_resp = ui
+                                        .interact(
+                                            cancel_rect,
+                                            ui.scope_id()
+                                                .with(("pack_delete_cancel", &summary.meta.id)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                    let cancel_bg = if cancel_resp.hovered() {
+                                        palette::WARM_HOVER
+                                    } else {
+                                        Color32::from_rgb(0xE6, 0xE6, 0xE1)
+                                    };
+                                    ui.painter().rect_filled(
+                                        cancel_rect,
+                                        CornerRadius::same(13),
+                                        cancel_bg,
+                                    );
+                                    ui.painter().text(
+                                        cancel_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        lang.t("取消", "Cancel"),
+                                        egui::FontId::proportional(11.5),
+                                        if cancel_resp.hovered() {
+                                            palette::INK
+                                        } else {
+                                            palette::INK_SUBTLE
+                                        },
+                                    );
+
+                                    let confirm_bg = if confirm_resp.hovered() {
+                                        Color32::from_rgb(0xEC, 0xCE, 0xCB)
+                                    } else {
+                                        palette::ERROR_BG
+                                    };
+                                    ui.painter().rect_filled(
+                                        confirm_rect,
+                                        CornerRadius::same(13),
+                                        confirm_bg,
+                                    );
+                                    ui.painter().text(
+                                        confirm_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        lang.t("确认删除", "Delete"),
+                                        egui::FontId::proportional(11.5),
+                                        palette::ERROR_FG,
+                                    );
+
+                                    if confirm_resp.clicked() {
+                                        confirm_delete = Some(summary.meta.id.clone());
+                                    } else if cancel_resp.clicked() || resp.clicked() {
+                                        cancel_delete = true;
                                     }
-                                    paint_trash_icon(
-                                        ui.painter(),
-                                        delete_rect.center(),
-                                        delete_d * 0.25,
-                                        if delete_resp.hovered() || delete_active {
-                                            palette::ERROR_FG
+                                } else {
+                                    let badge_label = if is_app_icon {
+                                        lang.t("当前图标", "Logo")
+                                    } else {
+                                        lang.t("设为图标", "Set logo")
+                                    };
+                                    let badge_rect = egui::Rect::from_center_size(
+                                        egui::pos2(
+                                            rect.max.x - 16.0 - badge_w * 0.5,
+                                            rect.center().y,
+                                        ),
+                                        Vec2::new(badge_w, pill_h),
+                                    );
+                                    let badge_resp = ui
+                                        .interact(
+                                            badge_rect,
+                                            ui.scope_id().with(("pack_logo_btn", &summary.meta.id)),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let badge_bg = if is_app_icon {
+                                        palette::AMBER
+                                    } else if badge_resp.hovered() {
+                                        palette::WARM_HOVER
+                                    } else {
+                                        Color32::from_rgb(0xE6, 0xE6, 0xE1)
+                                    };
+                                    ui.painter().rect_filled(
+                                        badge_rect,
+                                        CornerRadius::same(13),
+                                        badge_bg,
+                                    );
+                                    ui.painter().text(
+                                        badge_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        badge_label,
+                                        egui::FontId::proportional(11.5),
+                                        if is_app_icon || badge_resp.hovered() {
+                                            palette::INK
                                         } else {
                                             palette::INK_MUTED
                                         },
                                     );
-                                    delete_clicked = delete_resp.clicked();
-                                }
 
-                                if delete_clicked {
-                                    clicked_delete = Some(summary.meta.id.clone());
-                                } else if badge_resp.clicked() {
-                                    clicked_set_icon = Some(summary.meta.id.clone());
-                                } else if resp.clicked() && !is_active {
-                                    clicked_pack = Some(summary.meta.id.clone());
+                                    let mut delete_clicked = false;
+                                    if !summary.builtin {
+                                        let delete_rect = egui::Rect::from_center_size(
+                                            egui::pos2(
+                                                badge_rect.min.x - action_gap - delete_d * 0.5,
+                                                rect.center().y,
+                                            ),
+                                            Vec2::splat(delete_d),
+                                        );
+                                        let delete_resp = ui
+                                            .interact(
+                                                delete_rect,
+                                                ui.scope_id()
+                                                    .with(("pack_delete_btn", &summary.meta.id)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(
+                                                lang.t("删除已导入宠物", "Delete imported pet"),
+                                            );
+                                        let delete_bg = if delete_resp.hovered() {
+                                            palette::ERROR_BG
+                                        } else {
+                                            Color32::from_rgb(0xE6, 0xE6, 0xE1)
+                                        };
+                                        ui.painter().circle_filled(
+                                            delete_rect.center(),
+                                            delete_d * 0.5,
+                                            delete_bg,
+                                        );
+                                        paint_trash_icon(
+                                            ui.painter(),
+                                            delete_rect.center(),
+                                            5.5,
+                                            if delete_resp.hovered() {
+                                                palette::ERROR_FG
+                                            } else {
+                                                palette::INK_MUTED
+                                            },
+                                        );
+                                        delete_clicked = delete_resp.clicked();
+                                    }
+
+                                    if delete_clicked {
+                                        clicked_delete = Some(summary.meta.id.clone());
+                                    } else if badge_resp.clicked() {
+                                        clicked_set_icon = Some(summary.meta.id.clone());
+                                        cancel_delete = true;
+                                    } else if resp.clicked() {
+                                        cancel_delete = true;
+                                        if !is_active {
+                                            clicked_pack = Some(summary.meta.id.clone());
+                                        }
+                                    }
                                 }
                             }
                         });
                     }
 
-                    if let Some(pack_id) = clicked_set_icon {
-                        self.config.app_icon_pack_id = Some(pack_id);
-                        self.on_config_changed(true);
-                    }
-                    if let Some(pack_id) = clicked_delete {
+                    if let Some(pack_id) = confirm_delete {
+                        self.handle_delete_pack(&pack_id);
+                        ui.ctx().request_repaint();
+                    } else if let Some(pack_id) = clicked_delete {
                         self.pending_delete_pack_id = Some(pack_id);
                         self.feedback = None;
                         ui.ctx().request_repaint();
+                    } else if cancel_delete && self.pending_delete_pack_id.is_some() {
+                        self.pending_delete_pack_id = None;
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some(pack_id) = clicked_set_icon {
+                        self.config.app_icon_pack_id = Some(pack_id);
+                        self.on_config_changed(true);
                     }
 
                     ui.add_space(20.0);
