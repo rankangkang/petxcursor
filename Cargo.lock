@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "petxcursor-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "global-hotkey",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "petxcursor-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "serde",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "petxcursor-pack"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "petxcursor-core",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "petxcursor-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "petxcursor-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "petxcursor-core",
  "petxcursor-pack",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "petxcursor-settings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "egui",
