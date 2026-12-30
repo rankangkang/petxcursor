@@ -1840,7 +1840,7 @@ impl SettingsApp {
                                 } else {
                                     26.0 + badge_w
                                 };
-                                let text_max_w = (rect.max.x - right_reserve - text_x).max(48.0);
+                                let text_max_w = (rect.max.x - right_reserve - text_x).max(0.0);
 
                                 let name = pack_display_name(summary, lang);
                                 let subtitle = if is_confirming_delete {
@@ -1858,44 +1858,55 @@ impl SettingsApp {
                                     )
                                 };
 
-                                let name_font = fonts::semibold_font(15.0);
-                                let sub_font = egui::FontId::proportional(12.5);
-                                let name_h = ui
-                                    .painter()
-                                    .layout_no_wrap(name.clone(), name_font.clone(), palette::INK)
-                                    .size()
-                                    .y;
-                                let sub_color = if is_confirming_delete {
-                                    palette::ERROR_FG
-                                } else {
-                                    palette::INK_MUTED
-                                };
-                                let sub_h = ui
-                                    .painter()
-                                    .layout_no_wrap(subtitle.clone(), sub_font.clone(), sub_color)
-                                    .size()
-                                    .y;
-                                let line_gap = 4.0_f32;
-                                let block_top = rect.center().y - (name_h + line_gap + sub_h) * 0.5;
+                                if text_max_w >= 16.0 {
+                                    let name_font = fonts::semibold_font(15.0);
+                                    let sub_font = egui::FontId::proportional(12.5);
+                                    let name_h = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            name.clone(),
+                                            name_font.clone(),
+                                            palette::INK,
+                                        )
+                                        .size()
+                                        .y;
+                                    let sub_color = if is_confirming_delete {
+                                        palette::ERROR_FG
+                                    } else {
+                                        palette::INK_MUTED
+                                    };
+                                    let sub_h = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            subtitle.clone(),
+                                            sub_font.clone(),
+                                            sub_color,
+                                        )
+                                        .size()
+                                        .y;
+                                    let line_gap = 4.0_f32;
+                                    let block_top =
+                                        rect.center().y - (name_h + line_gap + sub_h) * 0.5;
 
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    egui::pos2(text_x, block_top),
-                                    egui::Align2::LEFT_TOP,
-                                    &name,
-                                    name_font,
-                                    palette::INK,
-                                    text_max_w,
-                                );
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    egui::pos2(text_x, block_top + name_h + line_gap),
-                                    egui::Align2::LEFT_TOP,
-                                    &subtitle,
-                                    sub_font,
-                                    sub_color,
-                                    text_max_w,
-                                );
+                                    paint_truncated_text(
+                                        ui.painter(),
+                                        egui::pos2(text_x, block_top),
+                                        egui::Align2::LEFT_TOP,
+                                        &name,
+                                        name_font,
+                                        palette::INK,
+                                        text_max_w,
+                                    );
+                                    paint_truncated_text(
+                                        ui.painter(),
+                                        egui::pos2(text_x, block_top + name_h + line_gap),
+                                        egui::Align2::LEFT_TOP,
+                                        &subtitle,
+                                        sub_font,
+                                        sub_color,
+                                        text_max_w,
+                                    );
+                                }
 
                                 if is_confirming_delete {
                                     let confirm_rect = egui::Rect::from_center_size(
@@ -2077,6 +2088,7 @@ impl SettingsApp {
                         });
                     }
 
+                    let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
                     if let Some(pack_id) = confirm_delete {
                         self.handle_delete_pack(&pack_id);
                         ui.ctx().request_repaint();
@@ -2084,7 +2096,9 @@ impl SettingsApp {
                         self.pending_delete_pack_id = Some(pack_id);
                         self.feedback = None;
                         ui.ctx().request_repaint();
-                    } else if cancel_delete && self.pending_delete_pack_id.is_some() {
+                    } else if (cancel_delete || primary_clicked)
+                        && self.pending_delete_pack_id.is_some()
+                    {
                         self.pending_delete_pack_id = None;
                         ui.ctx().request_repaint();
                     }
@@ -2162,10 +2176,15 @@ impl eframe::App for SettingsApp {
                         bottom: 22,
                     }),
             )
-            .show(ui, |ui| match self.active_view {
-                StudioView::Stage => self.render_stage_view(ui),
-                StudioView::Settings => self.render_settings_view(ui),
-                StudioView::Packs => self.render_packs_view(ui),
+            .show(ui, |ui| {
+                if self.active_view != StudioView::Packs {
+                    self.pending_delete_pack_id = None;
+                }
+                match self.active_view {
+                    StudioView::Stage => self.render_stage_view(ui),
+                    StudioView::Settings => self.render_settings_view(ui),
+                    StudioView::Packs => self.render_packs_view(ui),
+                }
             });
     }
 
