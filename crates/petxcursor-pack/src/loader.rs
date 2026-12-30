@@ -999,19 +999,22 @@ squeak = "sounds/squeak.wav"
     }
 
     #[test]
-    fn bundled_golden_hamster_3d_example_loads() {
+    fn bundled_orange_cat_3d_example_loads() {
         let example = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.agents/skills/create-petpack/examples/golden-hamster-3d");
-        let pack = load_pack_from_dir(&example).expect("bundled golden hamster example loads");
-        assert_eq!(pack.id(), "golden-hamster-3d");
-        assert_eq!(pack.manifest.meta.name, "Golden Hamster");
-        assert_eq!(pack.manifest.meta.name_zh.as_deref(), Some("黄金仓鼠"));
+            .join("../../.agents/skills/create-petpack/examples/orange-cat-3d");
+        let pack = load_pack_from_dir(&example).expect("bundled orange cat 3d example loads");
+        assert_eq!(pack.id(), "orange-cat-3d");
+        assert_eq!(pack.manifest.meta.name, "Marmalade Cat (3D Example)");
+        assert_eq!(
+            pack.manifest.meta.name_zh.as_deref(),
+            Some("小橘猫（3D 示例）")
+        );
         assert!(pack.is_procedural());
         assert!(pack.clips.is_empty());
         let rig = pack.manifest.rig.as_ref().expect("rig spec");
-        assert_eq!(rig.preset, crate::manifest::RigPreset::Hamster);
-        assert_eq!(rig.voice, Some(crate::manifest::RigVoice::Squeak));
-        assert_eq!(rig.pattern, Some(crate::manifest::CoatPattern::Urajiro));
+        assert_eq!(rig.preset, crate::manifest::RigPreset::Cat);
+        assert_eq!(rig.voice, Some(crate::manifest::RigVoice::Cat));
+        assert_eq!(rig.pattern, Some(crate::manifest::CoatPattern::Tabby));
     }
 
     #[test]

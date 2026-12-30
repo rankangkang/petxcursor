@@ -19,23 +19,23 @@ PetPack v1 has two tracks. Choose the one that fits the character before gatheri
 ### Track 1 — 3D Procedural Rig Pack (`[rig]`, zero art assets required)
 
 - Runs on petxcursor's native 60 FPS 3D vector engine (`Rig3dRenderer` + `CatController`): 360° smooth turning, full 16+ animations (16 native clips plus drag alias), 2-bone leg IK, analytical shadow, live 3D avatar, crisp studio app icon, and built-in `cat`/`dog`/`squeak` synthesized voices (still overridable with `[sounds]`).
-- Best for quadruped / soft round animals and mascots: cats, dogs/shibas, hamsters, bunnies, bears, red pandas, and foxes. Use the presets and anatomy fields to tune the silhouette and palette.
-- Reference example: [examples/golden-hamster-3d/pack.toml](./examples/golden-hamster-3d/pack.toml) (~1 KB, ready to import directly!).
+- **Anatomical scope (be honest with users)**: Track 1 shares one fixed **cat/dog quadruped skeleton and gait** (`pelvis → spine → chest → head`, 4 IK legs, ears, tail) parameterized by proportions, ear/tail shapes, coat patterns, and colors. It shines for **cats, dogs/shibas, foxes, red pandas, and similar 4-legged furry pets** (plus stylized cat/dog-proportioned chubby critters via the `hamster` preset). It **cannot** simulate fundamentally different body plans or locomotion (such as truly spherical/upright rodents, birds, fish, snakes, slimes, bipedal characters, mecha, or custom 3D meshes) — use Track 2 when the pet needs a different anatomy.
+- Reference example: [examples/orange-cat-3d/pack.toml](./examples/orange-cat-3d/pack.toml) (~1 KB, ready to import directly!).
 - Define the pet directly in `pack.toml`; no `sprites/`, `[sheets]`, `[animations]`, or `icon.png` are needed.
 
 ### Track 2 — 2D Sprite Sheet Pack (`[sheets]` + `[animations]`)
 
 - For Track 2, PetPack v1 specifies the sprite-sheet contract only. Produce the art with whatever pipeline you prefer: Blender 3D render, Spine/Live2D, pixel art, hand-drawn frames, or AI image generation.
-- Best for arbitrary non-quadruped characters and styles: slimes, mecha, anime portraits, and custom IP.
+- Best for **any character whose anatomy, posture, or art style goes beyond the cat/dog quadruped rig**: authentic upright/round hamsters, birds, slimes, mecha, anime characters, and custom IP.
 - Reference example: [examples/orange-cat/](./examples/orange-cat/) (`pack.toml`, `sprites/sheet.png`, `icon.png`), showing the standard 10-row layout, pacing, stripes/shading consistency, sticker-edge readability, and framing. **Always change `meta.id` before importing a copy** so it does not collide with `builtin-orange-cat`.
 - `idle` + `walk` alone is strictly for format smoke tests. A real ship-ready 2D pack should provide distinct poses (10+ rows) instead of warping one static cutout.
 - Honest runtime difference: even a multi-angle sprite pack is pre-baked, so it cannot match Track 1's continuous 360° vector turning, real-time IK, gaze tracking, live 3D avatar, or procedural studio icon. Use Track 2 when the character's shape or art style needs sprites, not as a substitute for a rig-friendly quadruped.
 
 ## Scope & Art-Source Policy
 
-**First check whether the user's pet fits Track 1 (`[rig]`).** If it is a quadruped or soft round animal/mascot that the procedural rig can represent, build a crisp 3D Procedural PetPack directly in `pack.toml`; no image-generation tool or source art is needed.
+**First check whether the user's pet fits Track 1 (`[rig]`).** If it is a cat/dog-family quadruped (or a stylized chubby quadruped the user is happy to express on the shared 4-legged rig), build a crisp 3D Procedural PetPack directly in `pack.toml`; no image-generation tool or source art is needed.
 
-Only require source art/tools when the user specifically wants an arbitrary-shape 2D sprite pack. In that case, how the art is created (3D modeling and rendering, Spine/Live2D export, pixel art, hand-drawn frames, or AI) is up to the user.
+If the user wants an authentic non-cat/dog anatomy (e.g., an upright round hamster, bird, slime, bipedal character, or custom 3D model), use Track 2 and be transparent about the rig's quadruped boundary. In Track 2, how the art is created (3D modeling and rendering, Spine/Live2D export, pixel art, hand-drawn frames, or AI) is up to the user.
 
 ## Workflow
 
@@ -46,7 +46,7 @@ Clarify only what is missing (make sensible defaults when the user leaves choice
 - **Pack ID (`meta.id`)**: Unique lowercase `[a-z0-9-_]{1,64}`. **Never** reuse any built-in ID (`builtin-black-cat`, `builtin-orange-cat`, `builtin-tuxedo-cat`, `builtin-calico-cat`, `builtin-shiba-yellow`, `builtin-shiba-black`) — petxcursor rejects collisions on import.
 - **Display names**: `meta.name` (English/default) and optional `meta.name_zh` (Chinese).
 - **Track / art source**:
-  - **Track 1 — 3D Procedural Rig Pack**: Start from [examples/golden-hamster-3d/pack.toml](./examples/golden-hamster-3d/pack.toml), choose `preset = "cat" | "shiba" | "mameshiba" | "hamster"`, then tune proportions, ears/tail, coat pattern, palette, `has_muzzle`, `maro_dots`, and `cheek_blush`. This is the default path for rig-friendly animals and needs no image generation.
+  - **Track 1 — 3D Procedural Rig Pack**: Start from [examples/orange-cat-3d/pack.toml](./examples/orange-cat-3d/pack.toml), choose `preset = "cat" | "shiba" | "mameshiba" | "hamster"`, then tune proportions, ears/tail, coat pattern, palette, `has_muzzle`, `maro_dots`, and `cheek_blush`. This is the default path for cat/dog-family quadruped pets and needs no image generation.
   - **Track 2 — User provides images / sprite sheet(s)**: Inspect image dimensions, alpha transparency, and facing direction, then slice/align frames onto a clean transparent grid.
   - **Track 2 — Start from the bundled orange-cat reference or export a built-in template**: Inspect [examples/orange-cat/](./examples/orange-cat/) directly, or export a fresh copy via:
     ```bash
@@ -108,7 +108,7 @@ Track 2 — 2D sprite sheet:
 ```
 
 Track 1 rig rules:
-- Copy [examples/golden-hamster-3d/pack.toml](./examples/golden-hamster-3d/pack.toml) as a clean starting point and customize `[meta]` and `[rig]`; no sprite or icon assets are required.
+- Copy [examples/orange-cat-3d/pack.toml](./examples/orange-cat-3d/pack.toml) as a clean starting point and customize `[meta]` and `[rig]`; no sprite or icon assets are required.
 - Only `schema_version`, `[meta]`, and `[rig]` are required. `[sheets]` and `[animations]` are optional in a rig pack and are validated only when present and non-empty.
 - Omitted `[rig]` fields inherit the selected preset; unknown keys trigger warnings, so run with `--strict` to catch typos.
 - Never import the example unchanged as a different pet: change `meta.id` when creating a custom variation.
@@ -141,7 +141,7 @@ python3 .agents/skills/create-petpack/scripts/validate_and_package.py ./<pack-id
   - whether `walk`/`run`/`sleep`/`stretch`/`fall` actually change pose rather than just bobbing/rotating.
 - For Track 1, inspect the live 3D avatar and generated studio app icon in the app when available; structural validity alone does not guarantee the proportions feel natural.
 - If the `petxcursor` Rust workspace is available, confirm strict loader compatibility as well (optional):
-  - The bundled `golden-hamster-3d` example is covered by the `petxcursor-pack` loader tests and passes the validator with `--strict` and zero warnings.
+  - The bundled `orange-cat-3d` example is covered by the `petxcursor-pack` loader tests and passes the validator with `--strict` and zero warnings.
   - If checking the bundled reference example itself, run with `--allow-builtin-id`. Note that the baked `examples/orange-cat` sheet has a minor tail-tip border touch on `run` frames `0` and `5` — leave extra padding around tails/ears in your own packs so `--strict` passes cleanly.
   - Remember `--export-template` already does a round-trip load; for custom packs, importing directly into the app gives instant bilingual diagnostics.
 

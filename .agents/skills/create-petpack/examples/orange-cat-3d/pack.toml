@@ -1,0 +1,35 @@
+# Track 1: zero-art 3D Procedural PetPack (Orange Tabby Cat example).
+# Omit any [rig] field to inherit the selected preset default.
+schema_version = 1
+
+[meta]
+id = "orange-cat-3d"
+name = "Marmalade Cat (3D Example)"
+name_zh = "小橘猫（3D 示例）"
+author = "petxcursor"
+version = "1.0.0"
+license = "MIT"
+
+[rig]
+preset = "cat"                   # cat | shiba | mameshiba | hamster
+voice = "cat"                    # cat | dog | squeak
+pattern = "tabby"                # solid | tabby | tuxedo | calico | urajiro | shiba_black
+
+# Anatomy/proportion knobs (shared quadruped skeleton):
+# skull_radii (3 values, 14..36), head_scale (.55..1.25), body_chub (.75..1.40),
+# leg_plump (0..2.5), ear_shape pointed|shiba|round|long, ear_height (5..34),
+# tail_shape cat|shiba|pom|none, tail_len (0..64), tail_r0 (1..10), tail_r1 (.5..10),
+# has_muzzle true|false, eye_r (2.5..8.5), eye_w (0.8..3.5), maro_dots true|false.
+skull_radii = [26.0, 20.0, 21.5]
+ear_shape = "pointed"
+tail_shape = "cat"
+
+# Color knobs (#RRGGBB or #RRGGBBAA): fur, rim, eye, lid, pupil, nose, inner_ear,
+# stripe, secondary, tertiary, mouth, cheek_blush. Omit to keep preset colors.
+fur = "#EE8E35"
+rim = "#B4520F"
+stripe = "#C55F14"
+eye = "#FFF3D6"
+lid = "#4A1F06"
+pupil = "#1D0D04"
+mouth = "#6B1420"

@@ -99,18 +99,23 @@ loop = true
 
 A `[rig]` table opens the native 60 FPS 3D vector path (`Rig3dRenderer` + `CatController`): 360° smooth turning, full 16+ animations (16 native clips plus drag alias), 2-bone leg IK, analytical ground shadow, live 3D avatar, auto-generated crisp studio app icon, and built-in `cat`/`dog`/`squeak` synthesized voices. It requires **zero art assets**. No `[sheets]`, `[animations]`, or `icon.png` are needed; `[sheets]` and `[animations]` are optional and are validated only when present and non-empty.
 
+**Anatomical boundary**: `[rig]` parameterizes one shared quadruped skeleton and gait (proportions, ear/tail silhouette, muzzle, coat pattern, palette, voice). It fits cats, dogs/shibas, foxes, red pandas, and similar 4-legged furry pets; fundamentally different body plans or locomotion (birds, fish, slimes, bipedal characters, authentic upright rodents, or arbitrary custom meshes) belong on Track 2 (`[sheets]`).
+
 Minimal rig pack:
 
 ```toml
 schema_version = 1
 
 [meta]
-id = "golden-hamster-3d"
-name = "Golden Hamster"
-name_zh = "黄金仓鼠"
+id = "orange-cat-3d"
+name = "Marmalade Cat (3D Example)"
+name_zh = "小橘猫（3D 示例）"
 
 [rig]
-preset = "hamster"  # Every other [rig] field is optional and inherits preset defaults.
+preset = "cat"      # Every other [rig] field is optional and inherits preset defaults.
+pattern = "tabby"
+fur = "#EE8E35"
+stripe = "#C55F14"
 ```
 
 All `[rig]` fields are optional. `preset` defaults to `"cat"`; omitted fields inherit the selected preset's defaults below. Enum values are exact `snake_case` strings, and numeric values must be finite TOML numbers (booleans are rejected).
@@ -174,7 +179,7 @@ The selected voice drives the synthesized cue bank (cat meow/purr, dog bark/pant
 - `has_muzzle` and `maro_dots` must be booleans when present.
 - All 12 color fields must match the `#RRGGBB` / `#RRGGBBAA` rule when present.
 - Unknown keys inside `[rig]` (for example `ear_shap`) are reported as warnings; `--strict` turns warnings into a non-zero exit so typos are caught.
-- The bundled [golden-hamster-3d example](../examples/golden-hamster-3d/pack.toml) is a complete, ready-to-import rig-only pack.
+- The bundled [orange-cat-3d example](../examples/orange-cat-3d/pack.toml) is a complete, ready-to-import rig-only pack.
 
 ## 3. Reserved Built-in Pack IDs (Do Not Reuse)
 
