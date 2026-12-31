@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
-use petxcursor_core::{RigArchetype, WalkStance};
+use petxcursor_core::{RigArchetype, TorsoShape, WalkStance};
 use petxcursor_pack::{
-    parse_hex_rgba, CoatPattern, EarShape, MarkingAxis, MarkingShape, MarkingTarget, NoseStyle,
-    PackSummary, PartBlendMode, PartMotionSpec, PartShape, RigBone, RigFaceSpec, RigMarkingSpec,
-    RigPartSpec, RigPreset, RigSpec, RigVoice, TailShape,
+    parse_hex_rgba, CoatPattern, EarShape, EyeStyle, MarkingAxis, MarkingShape, MarkingTarget,
+    NoseStyle, PackSummary, PartBlendMode, PartMotionSpec, PartShape, RigBone, RigFaceSpec,
+    RigMarkingSpec, RigPartSpec, RigPreset, RigSpec, RigVoice, TailShape,
 };
 use tiny_skia::{Color, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -412,6 +412,8 @@ pub struct ProceduralStyle {
 pub struct ResolvedFaceConfig {
     pub eye_az: f64,
     pub eye_el: f64,
+    pub eye_style: EyeStyle,
+    pub eye_aspect: f64,
     pub nose_style: NoseStyle,
     pub nose_scale: f64,
     pub mouth_el: f64,
@@ -423,6 +425,8 @@ impl Default for ResolvedFaceConfig {
         Self {
             eye_az: 0.485,
             eye_el: 0.12,
+            eye_style: EyeStyle::Default,
+            eye_aspect: 1.0,
             nose_style: NoseStyle::Default,
             nose_scale: 1.0,
             mouth_el: -0.34,
@@ -630,6 +634,13 @@ fn nose_style_tag(style: NoseStyle) -> u64 {
     }
 }
 
+fn eye_style_tag(style: EyeStyle) -> u64 {
+    match style {
+        EyeStyle::Default => 1,
+        EyeStyle::Cartoon => 2,
+    }
+}
+
 fn marking_target_tag(target: MarkingTarget) -> u64 {
     match target {
         MarkingTarget::Head => 0,
@@ -662,6 +673,8 @@ fn hash_rig_face_spec(hash: &mut u64, face: Option<&RigFaceSpec>) {
     };
     hash_mix_opt_f32(hash, face.eye_az);
     hash_mix_opt_f32(hash, face.eye_el);
+    hash_mix_u64(hash, face.eye_style.map_or(0, eye_style_tag));
+    hash_mix_opt_f32(hash, face.eye_aspect);
     hash_mix_u64(hash, face.nose_style.map_or(0, nose_style_tag));
     hash_mix_opt_f32(hash, face.nose_scale);
     hash_mix_opt_f32(hash, face.mouth_el);
@@ -807,6 +820,8 @@ fn hash_compiled_extras(hash: &mut u64, extras: &CompiledRigExtras) {
     let face = extras.face;
     hash_mix_f64(hash, face.eye_az);
     hash_mix_f64(hash, face.eye_el);
+    hash_mix_u64(hash, eye_style_tag(face.eye_style));
+    hash_mix_f64(hash, face.eye_aspect);
     hash_mix_u64(hash, nose_style_tag(face.nose_style));
     hash_mix_f64(hash, face.nose_scale);
     hash_mix_f64(hash, face.mouth_el);
@@ -872,7 +887,23 @@ fn hamster_palette() -> CoatPalette {
 fn body_radii(profile: &RigProfile, spine_len: f64, up: f64) -> (f64, f64, f64, f64) {
     let body_chub = profile.body_chub;
     let base_vol = clamp_f64((28.0 / spine_len.max(8.0)).powf(0.25), 0.93, 1.13);
-    let (mut r_pelvis, mut r_mid, r_chest, r_neck) = if profile.archetype == RigArchetype::Critter {
+    let (mut r_pelvis, mut r_mid, r_chest, mut r_neck) = if profile.archetype
+        == RigArchetype::Critter
+        && profile.walk_stance == WalkStance::Biped
+        && profile.torso_shape == TorsoShape::Egg
+    {
+        // Upright egg bipeds (penguins, birds, oval mascots) form a smooth, continuous vertical
+        // egg silhouette from dome head into belly with no pinched waist or neck.
+        let vol = clamp_f64((28.0 / spine_len.max(8.0)).powf(0.25), 0.93, 1.13)
+            * body_chub
+            * CRITTER_BODY_SCALE;
+        (
+            mix_f64(15.4, 19.2, up) * vol,
+            mix_f64(14.8, 18.8, up) * vol,
+            mix_f64(13.8, 17.4, up) * vol,
+            mix_f64(11.6, 15.8, up) * vol,
+        )
+    } else if profile.archetype == RigArchetype::Critter {
         let vol = clamp_f64((28.0 / spine_len.max(8.0)).powf(0.25), 0.93, 1.13)
             * body_chub
             * CRITTER_BODY_SCALE;
@@ -905,6 +936,14 @@ fn body_radii(profile: &RigProfile, spine_len: f64, up: f64) -> (f64, f64, f64, 
     if profile.torso_pear > 0.0 {
         r_pelvis *= 1.0 + 0.24 * profile.torso_pear;
         r_mid *= 1.0 + 0.18 * profile.torso_pear;
+    }
+    if profile.archetype == RigArchetype::Critter
+        && profile.walk_stance == WalkStance::Biped
+        && profile.torso_shape == TorsoShape::Egg
+    {
+        // Keep the neck transition strictly within the scaled skull width on small-headed packs.
+        let max_neck = profile.skull_radii[0].min(profile.skull_radii[2]) * profile.head_scale;
+        r_neck = r_neck.min(max_neck);
     }
     (r_pelvis, r_mid, r_chest, r_neck)
 }
@@ -975,6 +1014,8 @@ impl CompiledRigExtras {
             .map(|face| ResolvedFaceConfig {
                 eye_az: face.eye_az.map(f64::from).unwrap_or(0.485),
                 eye_el: face.eye_el.map(f64::from).unwrap_or(0.12),
+                eye_style: face.eye_style.unwrap_or(EyeStyle::Default),
+                eye_aspect: face.eye_aspect.map(f64::from).unwrap_or(1.0),
                 nose_style: face.nose_style.unwrap_or(NoseStyle::Default),
                 nose_scale: face.nose_scale.map(f64::from).unwrap_or(1.0),
                 mouth_el: face.mouth_el.map(f64::from).unwrap_or(-0.34),
@@ -1237,12 +1278,17 @@ impl ProceduralStyle {
             CoatPattern::Urajiro => 4,
             CoatPattern::ShibaBlack => 5,
         };
+        let torso_shape_tag = match p.torso_shape {
+            TorsoShape::Default => 0,
+            TorsoShape::Egg => 1,
+        };
         for tag in [
             ear_tag,
             tail_tag,
             voice_tag,
             archetype_tag,
             walk_stance_tag,
+            torso_shape_tag,
             pattern_tag,
             u64::from(p.has_muzzle),
             u64::from(p.hide_front_limbs),
@@ -5820,6 +5866,8 @@ mod tests {
             face: Some(RigFaceSpec {
                 eye_az: Some(0.49),
                 eye_el: Some(0.14),
+                eye_style: None,
+                eye_aspect: None,
                 nose_style: Some(NoseStyle::Beak),
                 nose_scale: Some(1.30),
                 mouth_el: Some(-0.34),
@@ -5898,6 +5946,8 @@ mod tests {
             face: Some(RigFaceSpec {
                 eye_az: Some(0.50),
                 eye_el: Some(0.12),
+                eye_style: None,
+                eye_aspect: None,
                 nose_style: Some(NoseStyle::Button),
                 nose_scale: Some(1.1),
                 mouth_el: Some(-0.30),
@@ -6106,6 +6156,18 @@ mod tests {
             (
                 "face.eye_el",
                 Box::new(|spec| spec.face.as_mut().unwrap().eye_el = Some(0.18)),
+            ),
+            (
+                "face.eye_style",
+                Box::new(|spec| spec.face.as_mut().unwrap().eye_style = Some(EyeStyle::Cartoon)),
+            ),
+            (
+                "face.eye_aspect",
+                Box::new(|spec| spec.face.as_mut().unwrap().eye_aspect = Some(1.45)),
+            ),
+            (
+                "rig.torso_shape",
+                Box::new(|spec| spec.torso_shape = Some(TorsoShape::Egg)),
             ),
             (
                 "face.nose_style",

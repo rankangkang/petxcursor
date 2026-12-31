@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose};
 use petxcursor_core::RigArchetype;
-use petxcursor_pack::{NoseStyle, RigVoice};
+use petxcursor_pack::{EyeStyle, NoseStyle, RigVoice};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::rig3d::{
@@ -260,6 +260,8 @@ pub fn draw_face_decals<D>(
         bot = mix_f64(bot, 0.62, happy);
         let y_off = mix_f64(mix_f64(1.2, 0.0, p), -2.0, happy);
         let x_scale = mix_f64(1.0, 1.04, happy.max(1.0 - p));
+        let lid_t = smoothstep_f64(0.35, 0.65, lid_w);
+        let y_aspect = mix_f64(face.eye_aspect, mix_f64(1.0, face.eye_aspect, 0.35), lid_t);
 
         let mut pts = Vec::with_capacity(segs);
         for k in 0..segs {
@@ -271,7 +273,84 @@ pub fn draw_face_decals<D>(
             } else {
                 -bot * sa
             };
-            pts.push(proj(ca * r * x_scale, y_off + r * dy));
+            pts.push(proj(ca * r * x_scale, y_off + r * dy * y_aspect));
+        }
+
+        if face.eye_style == EyeStyle::Cartoon && lid_w <= 0.5 {
+            let fill_pts = |pixmap: &mut Pixmap,
+                            poly: &[DecalPt],
+                            min_pts: usize,
+                            col: [u8; 4],
+                            a_mul: f32|
+             -> bool {
+                let mut pb = PathBuilder::new();
+                let mut count = 0usize;
+                for pt in poly {
+                    if pt.ok {
+                        if count == 0 {
+                            pb.move_to(pt.u as f32, pt.v as f32);
+                        } else {
+                            pb.line_to(pt.u as f32, pt.v as f32);
+                        }
+                        count += 1;
+                    }
+                }
+                if count > min_pts {
+                    pb.close();
+                    if let Some(path) = pb.finish() {
+                        let mut paint = Paint::default();
+                        paint.set_color(rgba_alpha(col, alpha * a_mul));
+                        paint.anti_alias = true;
+                        fill_path_checked(pixmap, &path, &paint, xf);
+                        return true;
+                    }
+                }
+                false
+            };
+
+            // Draw solid sclera oval (`palette.eye`); only draw pupil & glint if sclera rendered.
+            if fill_pts(pixmap, &pts, 5, palette.eye, 1.0) {
+                let pupil_col = palette.pupil.unwrap_or([0x0A, 0x0A, 0x0D, 0xFF]);
+                // Keep pupil strictly inside the live [bot, top] aperture (including happy lower lid).
+                let ap_bot = bot * y_aspect * r;
+                let ap_top = top * y_aspect * r;
+                let ap_h = (ap_top - ap_bot).max(0.0);
+                if ap_h > 0.35 {
+                    let ap_mid = 0.5 * (ap_bot + ap_top);
+                    let pr_x = r * 0.44 * x_scale;
+                    let pr_y = (r * 0.50 * y_aspect * p.clamp(0.35, 1.0)).min(ap_h * 0.44);
+                    let max_gy = (ap_h * 0.5 - pr_y).max(0.0);
+                    let max_gx = (r * x_scale - pr_x).max(0.0);
+                    let gaze_x = clamp_f64(eyes.look_x * r * 0.22, -max_gx, max_gx);
+                    let gaze_y =
+                        ap_mid + clamp_f64(eyes.look_y * r * 0.22 * y_aspect, -max_gy, max_gy);
+                    let mut pupil_pts = Vec::with_capacity(segs);
+                    for k in 0..segs {
+                        let ang = k as f64 / segs as f64 * TWO_PI;
+                        pupil_pts.push(proj(
+                            gaze_x + ang.cos() * pr_x,
+                            y_off + gaze_y + ang.sin() * pr_y,
+                        ));
+                    }
+                    if fill_pts(pixmap, &pupil_pts, 5, pupil_col, 1.0) {
+                        // Tiny crisp specular highlight dot bounded safely inside the pupil.
+                        let min_pr = pr_x.min(pr_y);
+                        let glint_r = (r * 0.14).min(min_pr * 0.36);
+                        if glint_r > 0.12 {
+                            let gx = gaze_x - side * (r * 0.10).min((pr_x - glint_r).max(0.0));
+                            let gy = y_off + gaze_y + (pr_y * 0.32).min((pr_y - glint_r).max(0.0));
+                            let mut glint_pts = Vec::with_capacity(12);
+                            for k in 0..12 {
+                                let ang = k as f64 / 12.0 * TWO_PI;
+                                glint_pts
+                                    .push(proj(gx + ang.cos() * glint_r, gy + ang.sin() * glint_r));
+                            }
+                            fill_pts(pixmap, &glint_pts, 2, palette.eye, 0.92);
+                        }
+                    }
+                }
+            }
+            continue;
         }
 
         if let Some(pupil_col) = palette.pupil {

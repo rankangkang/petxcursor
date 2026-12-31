@@ -34,6 +34,17 @@ pub enum WalkStance {
     Bounce,
 }
 
+/// Optional torso silhouette override for upright `Critter + Biped` rigs (PetPack v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorsoShape {
+    /// Default archetype torso proportions and stance.
+    #[default]
+    Default,
+    /// Sleek monotonic vertical egg torso with zero spine arch and centered planted feet.
+    Egg,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RootPose {
     pub x: f64,

@@ -14,6 +14,49 @@ pub const BUILTIN_TUXEDO_CAT_ID: &str = "builtin-tuxedo-cat";
 pub const BUILTIN_CALICO_CAT_ID: &str = "builtin-calico-cat";
 pub const BUILTIN_SHIBA_YELLOW_ID: &str = "builtin-shiba-yellow";
 pub const BUILTIN_SHIBA_BLACK_ID: &str = "builtin-shiba-black";
+pub const BUILTIN_GOLDEN_HAMSTER_ID: &str = "builtin-golden-hamster";
+pub const BUILTIN_SCARF_PENGUIN_ID: &str = "builtin-scarf-penguin";
+pub const BUILTIN_SNOW_GHOST_ID: &str = "builtin-snow-ghost";
+pub const BUILTIN_MINT_SLIME_ID: &str = "builtin-mint-slime";
+
+const BUILTIN_V2_PACKS: [(&str, &str); 4] = [
+    (
+        BUILTIN_GOLDEN_HAMSTER_ID,
+        include_str!("../builtins/golden-hamster/pack.toml"),
+    ),
+    (
+        BUILTIN_SCARF_PENGUIN_ID,
+        include_str!("../builtins/scarf-penguin/pack.toml"),
+    ),
+    (
+        BUILTIN_SNOW_GHOST_ID,
+        include_str!("../builtins/snow-ghost/pack.toml"),
+    ),
+    (
+        BUILTIN_MINT_SLIME_ID,
+        include_str!("../builtins/mint-slime/pack.toml"),
+    ),
+];
+
+pub(crate) fn builtin_v2_manifest_raw(id: &str) -> Option<&'static str> {
+    BUILTIN_V2_PACKS
+        .iter()
+        .find(|(entry_id, _)| *entry_id == id)
+        .map(|(_, raw)| *raw)
+}
+
+fn builtin_v2_manifest(id: &str) -> Option<PackManifest> {
+    let raw = builtin_v2_manifest_raw(id)?;
+    let manifest: PackManifest = toml::from_str(raw).ok()?;
+    debug_assert_eq!(manifest.meta.id, id);
+    debug_assert!(manifest.rig.is_some());
+    Some(manifest)
+}
+
+/// Returns `true` for the embedded PetPack v2 built-in 3D procedural packs.
+pub fn is_builtin_v2_pack_id(id: &str) -> bool {
+    BUILTIN_V2_PACKS.iter().any(|(entry_id, _)| *entry_id == id)
+}
 
 const FRAME_SIZE: u32 = 128;
 const SHEET_COLS: u32 = 8;
@@ -122,6 +165,10 @@ pub fn builtin_pack_ids() -> &'static [&'static str] {
         BUILTIN_CALICO_CAT_ID,
         BUILTIN_SHIBA_YELLOW_ID,
         BUILTIN_SHIBA_BLACK_ID,
+        BUILTIN_GOLDEN_HAMSTER_ID,
+        BUILTIN_SCARF_PENGUIN_ID,
+        BUILTIN_SNOW_GHOST_ID,
+        BUILTIN_MINT_SLIME_ID,
     ]
 }
 
@@ -130,19 +177,27 @@ pub fn builtin_summaries() -> Vec<PackSummary> {
         .iter()
         .map(|&id| {
             let manifest = builtin_manifest(id).expect("valid builtin id");
+            let animation_count = if manifest.rig.is_some() && manifest.animations.is_empty() {
+                16
+            } else {
+                manifest.animations.len()
+            };
             PackSummary {
                 meta: manifest.meta,
                 builtin: true,
                 source_path: None,
-                animation_count: manifest.animations.len(),
-                rig: None,
+                animation_count,
+                rig: manifest.rig,
             }
         })
         .collect()
 }
 
-/// Builds a `PackManifest` for one of the zero-copyright built-in procedural SDF cat packs.
+/// Builds a `PackManifest` for one of the built-in procedural pet packs (legacy 6 cats/dogs + 4 v2 rigs).
 pub fn builtin_manifest(id: &str) -> Option<PackManifest> {
+    if let Some(manifest) = builtin_v2_manifest(id) {
+        return Some(manifest);
+    }
     let meta = match id {
         BUILTIN_BLACK_CAT_ID => PackMeta {
             id: BUILTIN_BLACK_CAT_ID.to_string(),
@@ -243,6 +298,15 @@ pub fn builtin_manifest(id: &str) -> Option<PackManifest> {
 /// Bakes a complete `LoadedPetPack` in memory using our pure-Rust 3D capsule SDF + `smin` + 4x RGSS AA baker.
 pub fn builtin_pack(id: &str) -> Option<LoadedPetPack> {
     let manifest = builtin_manifest(id)?;
+    if is_builtin_v2_pack_id(id) {
+        return Some(LoadedPetPack {
+            manifest,
+            clips: BTreeMap::new(),
+            icon: None,
+            total_pixels: 0,
+            source_path: None,
+        });
+    }
     let style = style_for_id(id)?;
 
     let mut clips = BTreeMap::new();
@@ -484,11 +548,16 @@ mod tests {
 
     #[test]
     fn all_builtin_cats_validate_and_preserve_premul_invariants() {
-        assert_eq!(builtin_pack_ids().len(), 6);
+        assert_eq!(builtin_pack_ids().len(), 10);
         for &id in builtin_pack_ids() {
             let pack = builtin_pack(id).expect("builtin pack builds");
             let issues = validate_manifest(&pack.manifest);
             assert!(issues.is_empty(), "{id} manifest issues: {issues:?}");
+            if is_builtin_v2_pack_id(id) {
+                assert!(pack.manifest.rig.is_some(), "{id} should define [rig]");
+                assert!(pack.clips.is_empty(), "{id} should skip 2D sprite baking");
+                continue;
+            }
             assert_eq!(pack.clips.len(), BUILTIN_ROWS.len());
             assert!(pack.clips.contains_key(&PetAction::Stretch));
 

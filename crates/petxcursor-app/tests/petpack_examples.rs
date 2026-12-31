@@ -38,12 +38,12 @@ fn bundled_petpack_examples_load_validate_and_fit_rig_budgets() {
             },
         ),
         (
-            "emperor-penguin-v2",
+            "scarf-penguin-v2",
             RigBudget {
-                normal_ellipsoids: 34,
-                hi_detail_ellipsoids: 52,
-                normal_spans: 7,
-                hi_detail_spans: 7,
+                normal_ellipsoids: 40,
+                hi_detail_ellipsoids: 58,
+                normal_spans: 12,
+                hi_detail_spans: 12,
             },
         ),
         (

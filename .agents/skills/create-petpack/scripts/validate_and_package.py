@@ -43,6 +43,10 @@ BUILTIN_IDS = {
     "builtin-calico-cat",
     "builtin-shiba-yellow",
     "builtin-shiba-black",
+    "builtin-golden-hamster",
+    "builtin-scarf-penguin",
+    "builtin-snow-ghost",
+    "builtin-mint-slime",
 }
 
 VALID_ACTIONS = {
@@ -69,10 +73,12 @@ VALID_RIG_PRESETS = {"cat", "shiba", "mameshiba", "hamster"}
 VALID_RIG_VOICES = {"cat", "dog", "squeak"}
 VALID_RIG_ARCHETYPES = {"quadruped", "critter", "floater"}
 VALID_WALK_STANCES = {"scurry", "biped", "float", "bounce"}
+VALID_TORSO_SHAPES = {"default", "egg"}
 VALID_EAR_SHAPES = {"pointed", "shiba", "round", "long", "none"}
 VALID_TAIL_SHAPES = {"cat", "shiba", "pom", "none"}
 VALID_COAT_PATTERNS = {"solid", "tabby", "tuxedo", "calico", "urajiro", "shiba_black"}
 VALID_NOSE_STYLES = {"default", "none", "button", "beak"}
+VALID_EYE_STYLES = {"default", "cartoon"}
 VALID_RIG_BONES = {
     "head",
     "chest",
@@ -132,6 +138,7 @@ RIG_KNOWN_FIELDS = {
     *RIG_BOOL_FIELDS,
     "archetype",
     "walk_stance",
+    "torso_shape",
     *RIG_V2_NUMERIC_BOUNDS,
     "face",
     "parts",
@@ -140,6 +147,8 @@ RIG_KNOWN_FIELDS = {
 FACE_KNOWN_FIELDS = {
     "eye_az",
     "eye_el",
+    "eye_style",
+    "eye_aspect",
     "nose_style",
     "nose_scale",
     "mouth_el",
@@ -443,6 +452,13 @@ def _validate_rig_face(
         errors.append("[rig.face] must be a table")
         return
     _warn_unknown_keys(face, FACE_KNOWN_FIELDS, "rig.face", "[rig.face]", warnings)
+    if "eye_style" in face:
+        value = face["eye_style"]
+        if not isinstance(value, str) or value not in VALID_EYE_STYLES:
+            errors.append(
+                f"[rig.face.eye_style] invalid value {value!r} "
+                f"(expected one of {sorted(VALID_EYE_STYLES)})"
+            )
     if "nose_style" in face:
         value = face["nose_style"]
         if not isinstance(value, str) or value not in VALID_NOSE_STYLES:
@@ -455,6 +471,7 @@ def _validate_rig_face(
     for field, (lo, hi) in {
         "eye_az": (0.15, 0.90),
         "eye_el": (-0.35, 0.55),
+        "eye_aspect": (0.5, 2.0),
         "nose_scale": (0.4, 2.2),
         "mouth_el": (-0.55, 0.15),
     }.items():
@@ -819,6 +836,7 @@ def validate_rig_spec(
         ("pattern", VALID_COAT_PATTERNS),
         ("archetype", VALID_RIG_ARCHETYPES),
         ("walk_stance", VALID_WALK_STANCES),
+        ("torso_shape", VALID_TORSO_SHAPES),
     ):
         if field in rig:
             value = rig[field]
@@ -833,6 +851,7 @@ def validate_rig_spec(
             "walk_stance",
             "cheek_puff",
             "torso_pear",
+            "torso_shape",
             "leg_scale",
             "hide_front_limbs",
             "face",

@@ -5,7 +5,7 @@
 
   <p>
     <strong>A tiny, zero-GPU desktop pet &amp; cursor companion for macOS and Windows.</strong><br />
-    An independent <strong>Rust + <code>egui</code></strong> edition inspired by <a href="https://play.catcursor.space/">Cat Cursor</a>, with native transparent overlays, on-demand settings memory, and 6 adorable 3D companions.
+    An independent <strong>Rust + <code>egui</code></strong> edition inspired by <a href="https://play.catcursor.space/">Cat Cursor</a>, with native transparent overlays, on-demand settings memory, and 10 adorable 3D companions.
   </p>
 
   <p>
@@ -48,7 +48,7 @@
 
 ## Meet the Pets
 
-Six zero-copyright companions ship built in &mdash; four cats and two shiba inu &mdash; each with coat-tuned synthesized vocal cues. You can also pick **any** pet as your Dock / Finder / window app icon independently from the one following your cursor.
+Ten 3D companions ship built in &mdash; six classic pets (four cats and two shiba inu) plus four PetPack v2 critters &amp; floaters (**Golden Hamster** `builtin-golden-hamster`, **Scarf Penguin** `builtin-scarf-penguin`, **Snow Ghost** `builtin-snow-ghost`, and **Mint Slime** `builtin-mint-slime`) &mdash; each with species-tuned synthesized vocal cues. You can also pick **any** pet as your Dock / Finder / window app icon independently from the one following your cursor.
 
 <div align="center">
   <table>
@@ -156,7 +156,7 @@ petxcursor --export-icon ./icon.png --pack builtin-calico-cat --size 512
 
 ## Custom PetPacks
 
-Export a ready-to-edit **PetPack v1** template from any built-in pack and customize the sprites or sounds:
+Export a ready-to-edit **PetPack v1/v2** template from any built-in pack (v2 built-ins export a clean `pack.toml`; classic pets also include sprites and an icon):
 
 ```bash
 cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
@@ -165,7 +165,7 @@ cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-or
 **PetPack v1 &amp; v2** also support zero-art 3D procedural packs directly in `pack.toml`: `quadruped`, `critter`, and `floater` archetypes with composable parts, 3D markings, custom faces, and secondary motion. Before packaging, render and inspect all four offline verification sheets:
 
 ```bash
-cargo run -p petxcursor-app -- --preview-rig .agents/skills/create-petpack/examples/emperor-penguin-v2 --out ./rig-preview
+cargo run -p petxcursor-app -- --preview-rig .agents/skills/create-petpack/examples/scarf-penguin-v2 --out ./rig-preview
 ```
 
 `--preview-rig` writes `turntable-idle.png`, `turntable-walk.png`, `poses-sheet.png`, and `silhouette-compare.png`.
@@ -230,7 +230,7 @@ flowchart LR
 | Crate | Responsibility |
 | :--- | :--- |
 | `petxcursor-core` | Following physics, 16-action state machine, cursor morph &amp; recovery guard, blacklist/fullscreen policy, atomic TOML config, IPC protocol. |
-| `petxcursor-pack` | `PetPack v1/v2` manifest/archive loader with security guards, atlas cache, 6 built-in SDF-baked pets, icon renderer, template exporter. |
+| `petxcursor-pack` | `PetPack v1/v2` manifest/archive loader with security guards, atlas cache, 10 built-in pets (6 SDF-baked + 4 embedded v2 rigs), icon renderer, template exporter. |
 | `petxcursor-render` | Pure-CPU `tiny-skia` local compositor, procedural 3D rig &amp; coat renderer, studio squircle app-icon generator, anti-aliased cursor &amp; VFX. |
 | `petxcursor-platform` | Cross-platform traits (`PlatformOverlay`, `CursorController`, `InputSampler`, `ForegroundMonitor`, `Autostart`) with native macOS (`objc2`), Windows (`windows`), and `stub` backends. |
 | `petxcursor-settings` | On-demand `eframe + egui` studio UI (**Stage**, **Settings**, **Packs**) with live preview and drag-and-drop import. |

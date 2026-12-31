@@ -5,7 +5,7 @@
 
   <p>
     <strong>轻量、零 GPU 的跨平台桌面宠物与光标伴侣（macOS / Windows）。</strong><br />
-    受 <a href="https://play.catcursor.space/">Cat Cursor</a> 启发、基于 <strong>Rust + <code>egui</code></strong> 独立实现，拥有原生透明穿透覆盖层、按需释放的设置窗口内存与 6 只 3D 萌宠。
+    受 <a href="https://play.catcursor.space/">Cat Cursor</a> 启发、基于 <strong>Rust + <code>egui</code></strong> 独立实现，拥有原生透明穿透覆盖层、按需释放的设置窗口内存与 10 只 3D 萌宠。
   </p>
 
   <p>
@@ -48,7 +48,7 @@
 
 ## 内置宠物
 
-开箱即用 6 只零版权内置伙伴 —— 四只猫咪与两只柴犬 —— 每只都配有按毛色/物种调音的合成互动音效，而且你还可以**独立切换**程序坞 / Finder / 窗口的应用图标，不必与当前陪伴宠物相同。
+开箱即用 10 只 3D 内置伙伴 —— 6 只经典猫狗（四只猫咪与两只柴犬）外加 4 只 PetPack v2 萌宠与浮游生物（**金丝熊** `builtin-golden-hamster`、**围巾企鹅** `builtin-scarf-penguin`、**小雪幽灵** `builtin-snow-ghost`、**薄荷史莱姆** `builtin-mint-slime`）—— 每只都配有按物种调音的合成互动音效，而且你还可以**独立切换**程序坞 / Finder / 窗口的应用图标，不必与当前陪伴宠物相同。
 
 <div align="center">
   <table>
@@ -156,7 +156,7 @@ petxcursor --export-icon ./icon.png --pack builtin-calico-cat --size 512
 
 ## 自定义宠物包
 
-从任意内置宠物导出一份可直接编辑的 **PetPack v1** 模板：
+从任意内置宠物导出一份可直接编辑的 **PetPack v1/v2** 模板（v2 内置包导出纯 `pack.toml`，经典猫狗同时导出精灵图与图标）：
 
 ```bash
 cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
@@ -165,7 +165,7 @@ cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-or
 **PetPack v1 &amp; v2** 还支持零美术资源的 3D 程序化宠物包，直接在 `pack.toml` 中声明 `quadruped`、`critter`、`floater` 三种体型，以及可组合部件、3D 纹饰、自定义表情和次级运动。打包前先渲染并检查四张离线验证图：
 
 ```bash
-cargo run -p petxcursor-app -- --preview-rig .agents/skills/create-petpack/examples/emperor-penguin-v2 --out ./rig-preview
+cargo run -p petxcursor-app -- --preview-rig .agents/skills/create-petpack/examples/scarf-penguin-v2 --out ./rig-preview
 ```
 
 `--preview-rig` 会生成 `turntable-idle.png`、`turntable-walk.png`、`poses-sheet.png` 和 `silhouette-compare.png`。
@@ -230,7 +230,7 @@ flowchart LR
 | Crate | 职责 |
 | :--- | :--- |
 | `petxcursor-core` | 跟随物理、16 动作状态机、光标形变与恢复守卫、黑名单/全屏策略、原子 TOML 配置、IPC 协议。 |
-| `petxcursor-pack` | `PetPack v1/v2` 清单与归档加载器（含安全校验）、图集缓存、6 只内置宠物、图标渲染与模板导出。 |
+| `petxcursor-pack` | `PetPack v1/v2` 清单与归档加载器（含安全校验）、图集缓存、10 只内置宠物（6 经典 + 4 内嵌 v2）、图标渲染与模板导出。 |
 | `petxcursor-render` | 纯 CPU `tiny-skia` 局部合成器、3D 程序化骨骼与毛色渲染、圆角徽章应用图标生成器、抗锯齿光标与特效。 |
 | `petxcursor-platform` | 跨平台抽象（`PlatformOverlay`、`CursorController`、`InputSampler`、`ForegroundMonitor`、`Autostart`），含 macOS（`objc2`）、Windows（`windows`）与 `stub` 后端。 |
 | `petxcursor-settings` | 按需启动的 `eframe + egui` 设置界面（**舞台** / **偏好** / **宠物包**），支持实时预览与拖拽导入。 |

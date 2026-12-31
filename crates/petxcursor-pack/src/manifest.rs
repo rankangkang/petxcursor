@@ -1,5 +1,5 @@
 use petxcursor_core::state_machine::PetAction;
-pub use petxcursor_core::{RigArchetype, WalkStance};
+pub use petxcursor_core::{RigArchetype, TorsoShape, WalkStance};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -78,12 +78,24 @@ pub enum NoseStyle {
     Beak,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EyeStyle {
+    #[default]
+    Default,
+    Cartoon,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RigFaceSpec {
     #[serde(default)]
     pub eye_az: Option<f32>,
     #[serde(default)]
     pub eye_el: Option<f32>,
+    #[serde(default)]
+    pub eye_style: Option<EyeStyle>,
+    #[serde(default)]
+    pub eye_aspect: Option<f32>,
     #[serde(default)]
     pub nose_style: Option<NoseStyle>,
     #[serde(default)]
@@ -288,6 +300,8 @@ pub struct RigSpec {
     pub cheek_puff: Option<f32>,
     #[serde(default)]
     pub torso_pear: Option<f32>,
+    #[serde(default)]
+    pub torso_shape: Option<TorsoShape>,
     #[serde(default)]
     pub leg_scale: Option<f32>,
     #[serde(default)]
@@ -617,6 +631,7 @@ fn validate_v2_rig_face(issues: &mut Vec<ValidationIssue>, rig: &RigSpec) {
     for (field, value, min, max) in [
         ("rig.face.eye_az", face.eye_az, 0.15, 0.90),
         ("rig.face.eye_el", face.eye_el, -0.35, 0.55),
+        ("rig.face.eye_aspect", face.eye_aspect, 0.5, 2.0),
         ("rig.face.nose_scale", face.nose_scale, 0.4, 2.2),
         ("rig.face.mouth_el", face.mouth_el, -0.55, 0.15),
     ] {
@@ -1020,6 +1035,7 @@ pub fn validate_manifest(manifest: &PackManifest) -> Vec<ValidationIssue> {
             for (field, present) in [
                 ("rig.cheek_puff", rig.cheek_puff.is_some()),
                 ("rig.torso_pear", rig.torso_pear.is_some()),
+                ("rig.torso_shape", rig.torso_shape.is_some()),
                 ("rig.leg_scale", rig.leg_scale.is_some()),
                 ("rig.hide_front_limbs", rig.hide_front_limbs.is_some()),
                 ("rig.ear_shape", rig.ear_shape == Some(EarShape::None)),
@@ -1533,6 +1549,8 @@ hide_front_limbs = true
             face: Some(RigFaceSpec {
                 eye_az: Some(0.5),
                 eye_el: Some(0.1),
+                eye_style: None,
+                eye_aspect: None,
                 nose_style: Some(NoseStyle::Beak),
                 nose_scale: Some(1.2),
                 mouth_el: Some(-0.2),
@@ -1952,5 +1970,70 @@ anti_phase = true
         assert!(validate_manifest(&invalid)
             .iter()
             .any(|issue| issue.field == "rig.parts[0].motion.freq"));
+    }
+
+    #[test]
+    fn torso_shape_eye_style_and_eye_aspect_validate_strictly() {
+        let v1: PackManifest = toml::from_str(
+            r##"
+schema_version = 1
+
+[meta]
+id = "egg-v1-reject"
+name = "Egg v1 Reject"
+
+[rig]
+torso_shape = "egg"
+"##,
+        )
+        .expect("parse v1 torso_shape manifest");
+        assert!(validate_manifest(&v1)
+            .iter()
+            .any(|issue| issue.field == "rig.torso_shape"));
+
+        let parsed: PackManifest = toml::from_str(
+            r##"
+schema_version = 2
+
+[meta]
+id = "egg-cartoon-test"
+name = "Egg Cartoon"
+
+[rig]
+preset = "hamster"
+archetype = "critter"
+walk_stance = "biped"
+torso_shape = "egg"
+
+[rig.face]
+eye_style = "cartoon"
+eye_aspect = 1.48
+"##,
+        )
+        .expect("parse egg cartoon manifest");
+        assert_eq!(validate_manifest(&parsed), Vec::new());
+        let rig = parsed.rig.clone().expect("rig");
+        assert_eq!(rig.torso_shape, Some(TorsoShape::Egg));
+        let face = rig.face.expect("face");
+        assert_eq!(face.eye_style, Some(EyeStyle::Cartoon));
+        assert_eq!(face.eye_aspect, Some(1.48));
+
+        for bad in [0.49, 2.01, f32::NAN, f32::INFINITY] {
+            let mut invalid = parsed.clone();
+            invalid
+                .rig
+                .as_mut()
+                .expect("rig")
+                .face
+                .as_mut()
+                .expect("face")
+                .eye_aspect = Some(bad);
+            assert!(
+                validate_manifest(&invalid)
+                    .iter()
+                    .any(|issue| issue.field == "rig.face.eye_aspect"),
+                "expected eye_aspect rejection for {bad}"
+            );
+        }
     }
 }

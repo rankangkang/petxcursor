@@ -8,7 +8,7 @@ use egui::{
     Color32, ColorImage, Pos2, Rect, Sense, Shape, TextureHandle, TextureOptions, Ui,
     Vec2 as EguiVec2,
 };
-use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+use petxcursor_core::clips::{eval_clip_for_rig_shape, ClipId};
 use petxcursor_core::config::{AppConfig, OcclusionFadeStyle, OcclusionMode, PointerStyle};
 use petxcursor_core::controller::{CatController, OcclusionInput, PawSide, COS_ELEV, SIN_ELEV};
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
@@ -176,8 +176,11 @@ impl PetPreviewState {
     }
 
     fn sync_procedural_archetype(&mut self, style: &ProceduralStyle) {
-        self.controller
-            .set_archetype(style.profile.archetype, style.profile.walk_stance);
+        self.controller.set_rig_shape(
+            style.profile.archetype,
+            style.profile.walk_stance,
+            style.profile.torso_shape,
+        );
     }
 
     fn reset_live_hold(&mut self) {
@@ -963,9 +966,10 @@ impl PetPreviewState {
                 } else {
                     ((self.elapsed as f64) % dur) / dur
                 };
-                let mut pose = eval_clip_for_archetype(
+                let mut pose = eval_clip_for_rig_shape(
                     style.profile.archetype,
                     style.profile.walk_stance,
+                    style.profile.torso_shape,
                     self.clip,
                     phase,
                     self.display_yaw,
@@ -1340,9 +1344,10 @@ impl PetPreviewState {
 /// for circular coat avatar buttons and pack tiles.
 pub fn render_style_avatar_image(style: ProceduralStyle, size_px: u32) -> Option<ColorImage> {
     let mut comp = Compositor::new();
-    let mut pose = eval_clip_for_archetype(
+    let mut pose = eval_clip_for_rig_shape(
         style.profile.archetype,
         style.profile.walk_stance,
+        style.profile.torso_shape,
         ClipId::Sit,
         0.0,
         -0.35,

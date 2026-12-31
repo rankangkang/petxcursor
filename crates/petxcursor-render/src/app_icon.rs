@@ -2,7 +2,7 @@
 //! (`#F6F6F3` -> `#E6E6E2` + tilted turntable disc) with either a 3D procedural
 //! built-in pet (`Rig3dRenderer`) or any custom `PetPack v1` sprite/icon frame.
 
-use petxcursor_core::clips::{eval_clip_for_archetype, ClipId};
+use petxcursor_core::clips::{eval_clip_for_rig_shape, ClipId};
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{LoadedPetPack, SpriteFrame};
 use tiny_skia::{
@@ -119,9 +119,10 @@ pub fn render_studio_style_app_icon_pixmap(style: ProceduralStyle, size: u32) ->
     let mut pm = new_studio_badge_pixmap(size)?;
     let s = size as f32;
 
-    let mut pose = eval_clip_for_archetype(
+    let mut pose = eval_clip_for_rig_shape(
         style.profile.archetype,
         style.profile.walk_stance,
+        style.profile.torso_shape,
         ClipId::Sit,
         0.0,
         -0.55,
@@ -195,10 +196,20 @@ pub fn render_sprite_app_icon_pixmap(frame: &SpriteFrame, size: u32) -> Option<P
     Some(pm)
 }
 
+fn resolve_builtin_style(pack_id: &str) -> Option<ProceduralStyle> {
+    if let Some(coat) = ProceduralCoat::from_pack_id(pack_id) {
+        return Some(ProceduralStyle::from_coat(coat));
+    }
+    let pack = petxcursor_pack::builtin_pack_light(pack_id)?;
+    ProceduralStyle::from_pack(&pack)
+}
+
 /// Encodes the studio app icon for a built-in pack ID as PNG bytes.
 pub fn render_studio_app_icon_png(pack_id: &str, size: u32) -> Option<Vec<u8>> {
-    let coat = ProceduralCoat::from_pack_id(pack_id)?;
-    render_studio_app_icon_pixmap(coat, size)?.encode_png().ok()
+    let style = resolve_builtin_style(pack_id)?;
+    render_studio_style_app_icon_pixmap(style, size)?
+        .encode_png()
+        .ok()
 }
 
 /// Encodes the studio app icon for any loaded pet pack (built-in or custom) as PNG bytes.
@@ -208,8 +219,12 @@ pub fn render_pack_app_icon_png(pack: &LoadedPetPack, size: u32) -> Option<Vec<u
 
 /// Encodes a multi-size Windows `.ico` file (16, 32, 48, 256 px PNG entries) for a built-in pack ID.
 pub fn render_studio_app_icon_ico(pack_id: &str) -> Option<Vec<u8>> {
-    let coat = ProceduralCoat::from_pack_id(pack_id)?;
-    encode_ico_from_renderer(|sz| render_studio_app_icon_pixmap(coat, sz)?.encode_png().ok())
+    let style = resolve_builtin_style(pack_id)?;
+    encode_ico_from_renderer(|sz| {
+        render_studio_style_app_icon_pixmap(style.clone(), sz)?
+            .encode_png()
+            .ok()
+    })
 }
 
 /// Encodes a multi-size Windows `.ico` file (16, 32, 48, 256 px PNG entries) for any loaded pet pack.

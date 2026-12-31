@@ -1,0 +1,97 @@
+# Built-in PetPack v2: hovering snow ghost with wavy fused skirt tails and floating arms.
+schema_version = 2
+
+[meta]
+id = "builtin-snow-ghost"
+name = "Snow Ghost"
+name_zh = "小雪幽灵"
+author = "petxcursor"
+version = "1.0.0"
+license = "MIT"
+
+[rig]
+preset = "hamster"
+voice = "squeak"
+archetype = "floater"
+walk_stance = "float"
+pattern = "solid"
+fur = "#F7F6FF"
+rim = "#B9A5E8"
+eye = "#292338"
+lid = "#292338"
+pupil = "#FFFFFF"
+nose = "#B6A7D8"
+mouth = "#806FA8"
+secondary = "#EBE5FF"
+cheek_blush = "#F3A5C7"
+has_muzzle = false
+torso_pear = 0.70
+body_chub = 1.06
+skull_radii = [24.0, 20.5, 21.5]
+head_scale = 0.94
+
+[rig.face]
+eye_az = 0.43
+eye_el = 0.14
+nose_style = "none"
+mouth_el = -0.29
+whiskers = false
+
+[[rig.parts]]
+bone = "pelvis"
+mode = "fused"
+shape = "capsule_chain"
+pos = [7.5, -3.0, 0.0]
+radii = [6.2, 6.2, 6.2]
+end = [11.0, -20.0, 1.0]
+end_scale = 0.25
+segments = 5
+melt = 5.0
+mirror_x = true
+
+[rig.parts.motion]
+freq = 1.3
+phase_offset = -0.4
+sway = [1.5, 0.0, 0.6]
+flap = [2.0, 0.0, 2.5]
+speed_gain = 1.4
+anti_phase = false
+
+[[rig.parts]]
+bone = "pelvis"
+mode = "fused"
+shape = "capsule_chain"
+pos = [0.0, -4.0, 2.0]
+radii = [5.8, 5.8, 5.8]
+end = [0.0, -19.0, 4.0]
+end_scale = 0.30
+segments = 4
+melt = 4.5
+
+[rig.parts.motion]
+freq = 1.2
+phase_offset = 0.5
+sway = [0.0, 0.0, 1.0]
+flap = [0.0, 0.0, 2.0]
+speed_gain = 1.2
+anti_phase = false
+
+[[rig.parts]]
+bone = "chest"
+mode = "fused"
+shape = "capsule_chain"
+pos = [15.5, 3.0, 3.0]
+radii = [5.8, 5.2, 5.5]
+end = [28.0, 1.0, 6.0]
+end_scale = 0.50
+segments = 3
+melt = 3.0
+mirror_x = true
+
+[rig.parts.motion]
+freq = 1.6
+phase_offset = 1.0
+sway = [0.5, 1.2, 0.3]
+flap = [0.0, 3.5, 1.5]
+speed_gain = 1.3
+anti_phase = false

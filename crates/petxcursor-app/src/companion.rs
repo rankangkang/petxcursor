@@ -305,7 +305,11 @@ impl CompanionEngine {
         let metrics = procedural_style.as_ref().map_or_else(
             || ArchetypeMetrics::for_archetype(Default::default(), Default::default()),
             |style| {
-                cat_controller.set_archetype(style.profile.archetype, style.profile.walk_stance);
+                cat_controller.set_rig_shape(
+                    style.profile.archetype,
+                    style.profile.walk_stance,
+                    style.profile.torso_shape,
+                );
                 ArchetypeMetrics::for_archetype(style.profile.archetype, style.profile.walk_stance)
             },
         );
@@ -825,8 +829,11 @@ impl CompanionEngine {
 
         self.procedural_style = ProceduralStyle::from_pack(&pack);
         if let Some(style) = self.procedural_style.as_ref() {
-            self.cat_controller
-                .set_archetype(style.profile.archetype, style.profile.walk_stance);
+            self.cat_controller.set_rig_shape(
+                style.profile.archetype,
+                style.profile.walk_stance,
+                style.profile.torso_shape,
+            );
         }
         let pet_scale = (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0) as f64;
         self.cat_controller.set_scale(pet_scale);

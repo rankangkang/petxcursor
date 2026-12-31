@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use crate::pose::{
-    clamp_f64, mix_f64, smoothstep_f64, CatPose, LegId, RigArchetype, WalkStance, DEG,
+    clamp_f64, mix_f64, smoothstep_f64, CatPose, LegId, RigArchetype, TorsoShape, WalkStance, DEG,
     POSE_CHANNELS, TAU,
 };
 use crate::state_machine::PetAction;
@@ -1790,7 +1790,29 @@ pub fn eval_clip(clip: ClipId, q: f64, yaw: f64) -> CatPose {
     }
 }
 
-/// Evaluates a clip through the active rig archetype and movement stance.
+/// Evaluates a clip through the active rig archetype, movement stance, and optional torso shape.
+pub fn eval_clip_for_rig_shape(
+    archetype: RigArchetype,
+    stance: WalkStance,
+    torso_shape: TorsoShape,
+    clip: ClipId,
+    phase: f64,
+    seed: f64,
+) -> CatPose {
+    match archetype {
+        RigArchetype::Quadruped => eval_clip(clip, phase, seed),
+        RigArchetype::Critter => crate::clips_critter::eval_critter_clip_with_torso(
+            stance,
+            torso_shape,
+            clip,
+            phase,
+            seed,
+        ),
+        RigArchetype::Floater => crate::clips_floater::eval_floater_clip(stance, clip, phase, seed),
+    }
+}
+
+/// Evaluates a clip through the active rig archetype and movement stance using the default torso shape.
 pub fn eval_clip_for_archetype(
     archetype: RigArchetype,
     stance: WalkStance,
@@ -1798,11 +1820,7 @@ pub fn eval_clip_for_archetype(
     phase: f64,
     seed: f64,
 ) -> CatPose {
-    match archetype {
-        RigArchetype::Quadruped => eval_clip(clip, phase, seed),
-        RigArchetype::Critter => crate::clips_critter::eval_critter_clip(stance, clip, phase, seed),
-        RigArchetype::Floater => crate::clips_floater::eval_floater_clip(stance, clip, phase, seed),
-    }
+    eval_clip_for_rig_shape(archetype, stance, TorsoShape::Default, clip, phase, seed)
 }
 
 #[cfg(test)]

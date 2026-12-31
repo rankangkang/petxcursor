@@ -185,7 +185,7 @@ The selected voice drives the synthesized cue bank (cat meow/purr, dog bark/pant
 
 `schema_version = 2` keeps every v1 field and adds three body archetypes, face overrides, composable 3D parts, surface markings, and secondary part motion.
 
-The exact v1/v2 boundary: if `schema_version = 1` and any of `archetype`, `walk_stance`, `cheek_puff`, `torso_pear`, `leg_scale`, `hide_front_limbs`, `ear_shape = "none"`, `[rig.face]`, non-empty `[[rig.parts]]`, or non-empty `[[rig.markings]]` is present, validation fails with a message to upgrade to `schema_version = 2`. Any value other than `1` or `2` is rejected.
+The exact v1/v2 boundary: if `schema_version = 1` and any of `archetype`, `walk_stance`, `torso_shape`, `cheek_puff`, `torso_pear`, `leg_scale`, `hide_front_limbs`, `ear_shape = "none"`, `[rig.face]`, non-empty `[[rig.parts]]`, or non-empty `[[rig.markings]]` is present, validation fails with a message to upgrade to `schema_version = 2`. Any value other than `1` or `2` is rejected.
 
 #### Archetypes, Stances, and Body Fields
 
@@ -193,6 +193,7 @@ The exact v1/v2 boundary: if `schema_version = 1` and any of `archetype`, `walk_
 | :--- | :--- | :--- |
 | `archetype` | `"quadruped"` \| `"critter"` \| `"floater"` | `"quadruped"`. `critter` uses an upright/round torso with two front leg chains and two hind leg chains; `floater` removes all leg chains. |
 | `walk_stance` | `"scurry"` \| `"biped"` \| `"float"` \| `"bounce"` | `"scurry"` for `quadruped`/`critter`; `"float"` for `floater`. Intended pairings: quadruped → scurry; critter → scurry or biped; floater → float or bounce. An explicit value overrides the default. |
+| `torso_shape` | `"default"` \| `"egg"` | `"default"`. When paired with `archetype = "critter"` and `walk_stance = "biped"`, `"egg"` enables a smooth vertical egg torso with zero spine arch and centered planted feet (ideal for penguins/birds/egg mascots). Default `biped` keeps original proportions. |
 | `cheek_puff` | finite `[0.0, 1.5]` | `0.0` quadruped/floater; `0.9` critter. Values `> 0.01` add two cheek ellipsoids and one cheek span. |
 | `torso_pear` | finite `[0.0, 1.5]` | `0.0` quadruped; `0.45` floater; `0.55` critter. |
 | `leg_scale` | finite `[0.35, 1.4]` | `1.0` quadruped/floater; `0.58` critter. |
@@ -212,6 +213,8 @@ All fields are optional. Unknown keys emit warnings and fail under `--strict`.
 | :--- | :--- | :---: |
 | `eye_az` | finite `[0.15, 0.90]` | `0.485` |
 | `eye_el` | finite `[-0.35, 0.55]` | `0.12` |
+| `eye_style` | `"default"` \| `"cartoon"` | `"default"`. `"cartoon"` draws solid sclera ovals (`eye`) with gaze-tracking pupils (`pupil`, fallback `#0A0A0D`) and specular glints when open; `eye_w` is used only for closed/happy/dizzy strokes and default eyes. |
+| `eye_aspect` | finite `[0.5, 2.0]` | `1.0`. Vertical height multiplier applied to both eye styles (`> 1.0` makes tall oval eyes). |
 | `nose_style` | `"default"` \| `"none"` \| `"button"` \| `"beak"` | `"default"` |
 | `nose_scale` | finite `[0.4, 2.2]` | `1.0` |
 | `mouth_el` | finite `[-0.55, 0.15]` | `-0.34` |
@@ -321,6 +324,10 @@ Importing a pack with any of these IDs is rejected:
 - `builtin-calico-cat`
 - `builtin-shiba-yellow`
 - `builtin-shiba-black`
+- `builtin-golden-hamster`
+- `builtin-scarf-penguin`
+- `builtin-snow-ghost`
+- `builtin-mint-slime`
 
 ## 4. Track 2 Direction Layouts (`sheets.<name>.directions`)
 

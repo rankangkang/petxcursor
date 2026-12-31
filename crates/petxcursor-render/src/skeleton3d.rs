@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 
 use petxcursor_core::controller::{COS_ELEV, SIN_ELEV};
 use petxcursor_core::pose::{clamp_f64, mix_f64, smoothstep_f64, CatPose, EarPose, LegPose};
-use petxcursor_core::{RigArchetype, WalkStance};
+use petxcursor_core::{RigArchetype, TorsoShape, WalkStance};
 use petxcursor_pack::{EarShape, RigBone, RigPreset, RigSpec, RigVoice, TailShape};
 
 pub const SKULL_RADII: [f64; 3] = [26.0, 20.0, 21.5];
@@ -122,6 +122,7 @@ pub struct RigProfile {
     pub walk_stance: WalkStance,
     pub cheek_puff: f64,
     pub torso_pear: f64,
+    pub torso_shape: TorsoShape,
     pub leg_scale: f64,
     pub hide_front_limbs: bool,
 }
@@ -154,6 +155,7 @@ impl RigProfile {
             walk_stance: WalkStance::Scurry,
             cheek_puff: 0.0,
             torso_pear: 0.0,
+            torso_shape: TorsoShape::Default,
             leg_scale: 1.0,
             hide_front_limbs: false,
         }
@@ -181,6 +183,7 @@ impl RigProfile {
                 walk_stance: WalkStance::Scurry,
                 cheek_puff: 0.0,
                 torso_pear: 0.0,
+                torso_shape: TorsoShape::Default,
                 leg_scale: 1.0,
                 hide_front_limbs: false,
             },
@@ -275,6 +278,9 @@ impl RigProfile {
         }
         if let Some(value) = spec.torso_pear {
             profile.torso_pear = f64::from(value);
+        }
+        if let Some(value) = spec.torso_shape {
+            profile.torso_shape = value;
         }
         if let Some(value) = spec.leg_scale {
             profile.leg_scale = f64::from(value);
@@ -954,8 +960,14 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
     back_l = back_l
         .add_scaled(spine_dir, -back_l.dot(spine_dir))
         .norm_or(Vec3::new(0.0, 1.0, 0.0));
-    let arch =
-        clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0) * if is_critter { 0.55 } else { 1.0 };
+    let arch = if is_critter
+        && profile.walk_stance == WalkStance::Biped
+        && profile.torso_shape == TorsoShape::Egg
+    {
+        0.0
+    } else {
+        clamp_f64(1.5 + (28.0 - spine_len) * 0.35, -2.0, 7.0) * if is_critter { 0.55 } else { 1.0 }
+    };
     let mid_l = pelvis_l.lerp(chest_l, 0.5).add_scaled(back_l, arch);
 
     // Prevent pelvis/chest from dipping through ground during roll/fall

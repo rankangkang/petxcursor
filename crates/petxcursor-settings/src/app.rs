@@ -24,9 +24,10 @@ use petxcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
     builtin_pack_light, delete_pack_from_dir, export_pack_template, format_pack_error,
-    import_pack_to_dir, list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack,
-    PackSummary, RigVoice, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-    BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+    import_pack_to_dir, is_builtin_v2_pack_id, list_all_pack_summaries, load_pack,
+    load_with_fallback, LoadedPetPack, PackSummary, RigVoice, BUILTIN_BLACK_CAT_ID,
+    BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID,
+    BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{apply_app_icon_png, Autostart, PlatformAutostart};
 use petxcursor_render::{
@@ -1885,7 +1886,38 @@ impl SettingsApp {
                     let avatar_d = 62.0_f32;
 
                     ui.spacing_mut().item_spacing.y = gap;
-                    for row_pair in summaries.chunks(2) {
+                    let classic_group: Vec<PackSummary> = summaries
+                        .iter()
+                        .filter(|s| s.builtin && !is_builtin_v2_pack_id(&s.meta.id))
+                        .cloned()
+                        .collect();
+                    let v2_group: Vec<PackSummary> = summaries
+                        .iter()
+                        .filter(|s| s.builtin && is_builtin_v2_pack_id(&s.meta.id))
+                        .cloned()
+                        .collect();
+                    let custom_group: Vec<PackSummary> =
+                        summaries.iter().filter(|s| !s.builtin).cloned().collect();
+                    let groups = [
+                        (lang.t("经典猫狗", "Classic Cats & Dogs"), classic_group),
+                        (lang.t("萌宠与幻想", "Critters & Floaters"), v2_group),
+                        (lang.t("我的宠物包", "My PetPacks"), custom_group),
+                    ];
+                    let mut rendered_any_group = false;
+                    for (group_title, group_items) in groups {
+                        if group_items.is_empty() {
+                            continue;
+                        }
+                        if rendered_any_group {
+                            ui.add_space(6.0);
+                        }
+                        rendered_any_group = true;
+                        ui.label(
+                            RichText::new(group_title)
+                                .font(fonts::semibold_font(13.0))
+                                .color(palette::INK_MUTED),
+                        );
+                        for row_pair in group_items.chunks(2) {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for summary in row_pair {
@@ -2198,6 +2230,7 @@ impl SettingsApp {
                                 }
                             }
                         });
+                    }
                     }
 
                     let primary_clicked = ui.input(|i| i.pointer.primary_clicked());

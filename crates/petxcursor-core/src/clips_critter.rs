@@ -11,7 +11,7 @@ use crate::clips::{
     apply_head_shake, bake_root_xz_into_body, bump, ccos, csin, frac, gait_foot, make_lags,
     meow_envelope, paw_silhouette_blend, win, ClipId, PchipSeq, PAW_HIT_PHASE,
 };
-use crate::pose::{clamp_f64, smoothstep_f64, CatPose, LegId, WalkStance, DEG, TAU};
+use crate::pose::{clamp_f64, smoothstep_f64, CatPose, LegId, TorsoShape, WalkStance, DEG, TAU};
 
 pub const CRITTER_WALK_STRIDE_SCURRY: f64 = 22.0;
 pub const CRITTER_WALK_STRIDE_BIPED: f64 = 20.0;
@@ -599,7 +599,7 @@ fn critter_paw_right_pair() -> &'static CritterPawPair {
     })
 }
 
-fn eval_critter_single_paw(q: f64, yaw: f64, side: f64) -> CatPose {
+fn eval_critter_single_paw(q: f64, yaw: f64, side: f64, torso_shape: TorsoShape) -> CatPose {
     let blend = paw_silhouette_blend(yaw, side);
     let pair = if side > 0.0 {
         critter_paw_left_pair()
@@ -607,6 +607,10 @@ fn eval_critter_single_paw(q: f64, yaw: f64, side: f64) -> CatPose {
         critter_paw_right_pair()
     };
     let mut p = pair.narrow.eval(q).lerp(&pair.wide.eval(q), blend);
+    if torso_shape == TorsoShape::Egg {
+        // Apply egg-stance foot recentering before yaw un-rotation so planted feet stay locked.
+        adjust_egg_stance(&mut p);
+    }
     let c = p.root.yaw.cos();
     let s = p.root.yaw.sin();
     for leg_id in [LegId::FR, LegId::BL, LegId::BR] {
@@ -634,14 +638,6 @@ fn eval_critter_single_paw(q: f64, yaw: f64, side: f64) -> CatPose {
     } else {
         p.mirrored()
     }
-}
-
-pub fn pose_critter_paw_left(q: f64, yaw: f64) -> CatPose {
-    eval_critter_single_paw(q, yaw, 1.0)
-}
-
-pub fn pose_critter_paw_right(q: f64, yaw: f64) -> CatPose {
-    eval_critter_single_paw(q, yaw, -1.0)
 }
 
 fn critter_paw_both_seq() -> &'static PchipSeq {
@@ -725,8 +721,12 @@ fn critter_paw_both_seq() -> &'static PchipSeq {
     })
 }
 
-pub fn pose_critter_paw_both(q: f64, yaw: f64) -> CatPose {
+fn eval_critter_paw_both_with_torso(q: f64, yaw: f64, torso_shape: TorsoShape) -> CatPose {
     let mut p = critter_paw_both_seq().eval(q);
+    if torso_shape == TorsoShape::Egg {
+        // Apply egg-stance foot recentering before yaw un-rotation so planted feet stay locked.
+        adjust_egg_stance(&mut p);
+    }
     let a = -24.0
         * DEG
         * yaw.sin()
@@ -1009,6 +1009,20 @@ pub fn critter_stretch_at(q: f64, height: f64) -> CatPose {
     p.eyes.happy = smoothstep_f64(0.25, 0.60, env);
     p.eyes.open = 1.0 - 0.35 * env;
     p.mouth.open = 0.65 * env;
+    p
+}
+
+/// Evaluates the Critter stretch/grab overlay while respecting `Biped` + `TorsoShape::Egg`.
+pub fn critter_stretch_at_for_torso(
+    stance: WalkStance,
+    torso_shape: TorsoShape,
+    q: f64,
+    height: f64,
+) -> CatPose {
+    let mut p = critter_stretch_at(q, height);
+    if stance == WalkStance::Biped && torso_shape == TorsoShape::Egg {
+        adjust_egg_stance(&mut p);
+    }
     p
 }
 
@@ -1499,9 +1513,42 @@ pub fn pose_critter_roll(q: f64) -> CatPose {
     p
 }
 
-/// Evaluates any of the 16 Critter clips for the requested movement stance and heading.
-pub fn eval_critter_clip(stance: WalkStance, clip: ClipId, q: f64, yaw: f64) -> CatPose {
-    match clip {
+/// Refines upright Critter poses for `WalkStance::Biped` + `TorsoShape::Egg` (penguins, birds):
+/// aligns pelvis/chest/head vertically into a sleek egg silhouette with zero hunched rump and
+/// plants both hind feet cleanly beneath the body instead of kicked forward like a seated hamster.
+fn adjust_egg_stance(p: &mut CatPose) {
+    let upright = smoothstep_f64(4.0, 12.0, p.chest.y - p.pelvis.y);
+    if upright <= 1e-4 {
+        return;
+    }
+    p.pelvis.y += 2.5 * upright;
+    p.pelvis.z += 3.5 * upright;
+    p.chest.y += 1.0 * upright;
+    p.chest.z -= 1.5 * upright;
+    p.head.y -= 3.25 * upright;
+    p.head.z -= 4.0 * upright;
+
+    p.leg_bl.x *= 1.0 - 0.14 * upright;
+    p.leg_br.x *= 1.0 - 0.14 * upright;
+    p.leg_bl.z -= 9.0 * upright;
+    p.leg_br.z -= 9.0 * upright;
+}
+
+/// Evaluates any of the 16 Critter clips for the requested movement stance, torso shape, and heading.
+pub fn eval_critter_clip_with_torso(
+    stance: WalkStance,
+    torso_shape: TorsoShape,
+    clip: ClipId,
+    q: f64,
+    yaw: f64,
+) -> CatPose {
+    let use_egg = stance == WalkStance::Biped && torso_shape == TorsoShape::Egg;
+    let egg_shape = if use_egg {
+        TorsoShape::Egg
+    } else {
+        TorsoShape::Default
+    };
+    let mut pose = match clip {
         ClipId::Idle => pose_critter_idle(q),
         ClipId::Walk => match stance {
             WalkStance::Scurry => pose_critter_walk_scurry(q),
@@ -1518,15 +1565,25 @@ pub fn eval_critter_clip(stance: WalkStance, clip: ClipId, q: f64, yaw: f64) -> 
         ClipId::LieDown => pose_critter_lie_down(q),
         ClipId::Sleep => pose_critter_sleep(q),
         ClipId::Wake => pose_critter_wake(q),
-        ClipId::PawLeft => pose_critter_paw_left(q, yaw),
-        ClipId::PawRight => pose_critter_paw_right(q, yaw),
-        ClipId::PawBoth => pose_critter_paw_both(q, yaw),
+        ClipId::PawLeft => return eval_critter_single_paw(q, yaw, 1.0, egg_shape),
+        ClipId::PawRight => return eval_critter_single_paw(q, yaw, -1.0, egg_shape),
+        ClipId::PawBoth => return eval_critter_paw_both_with_torso(q, yaw, egg_shape),
         ClipId::SpinFall => pose_critter_spin_fall(q),
         ClipId::Purr360 => pose_critter_purr360(q),
         ClipId::Stretch => pose_critter_stretch(q),
         ClipId::Meow => pose_critter_meow(q),
         ClipId::Roll => pose_critter_roll(q),
+    };
+    if use_egg {
+        adjust_egg_stance(&mut pose);
     }
+    pose
+}
+
+/// Evaluates any of the 16 Critter clips using the default torso shape.
+#[cfg(test)]
+pub fn eval_critter_clip(stance: WalkStance, clip: ClipId, q: f64, yaw: f64) -> CatPose {
+    eval_critter_clip_with_torso(stance, TorsoShape::Default, clip, q, yaw)
 }
 
 #[cfg(test)]
@@ -1697,5 +1754,71 @@ mod tests {
         assert!((seq.head.y - 28.8).abs() < 0.4);
         assert!(fall.head.pitch < 8.0 * DEG);
         assert!(fall.head.roll.abs() < 8.0 * DEG);
+    }
+
+    #[test]
+    fn egg_torso_is_opt_in_and_preserves_stretch_and_paw_foot_locking() {
+        let default_biped = eval_critter_clip(WalkStance::Biped, ClipId::Idle, 0.0, 0.0);
+        let scurry_idle = eval_critter_clip(WalkStance::Scurry, ClipId::Idle, 0.0, 0.0);
+        assert_eq!(
+            default_biped.head.y, scurry_idle.head.y,
+            "default biped must stay untouched when torso_shape is default"
+        );
+
+        let egg_idle = eval_critter_clip_with_torso(
+            WalkStance::Biped,
+            TorsoShape::Egg,
+            ClipId::Idle,
+            0.0,
+            0.0,
+        );
+        assert!(
+            egg_idle.leg_bl.z < default_biped.leg_bl.z - 8.0,
+            "egg torso should center hind feet beneath the body"
+        );
+        assert!(
+            egg_idle.head.y < default_biped.head.y - 3.0,
+            "egg torso should tuck the skull closer to the scarf line"
+        );
+
+        let egg_stretch_clip = eval_critter_clip_with_torso(
+            WalkStance::Biped,
+            TorsoShape::Egg,
+            ClipId::Stretch,
+            0.5,
+            0.0,
+        );
+        let egg_stretch_overlay =
+            critter_stretch_at_for_torso(WalkStance::Biped, TorsoShape::Egg, 0.5, 0.0);
+        assert!((egg_stretch_clip.head.y - egg_stretch_overlay.head.y).abs() < 1e-9);
+        assert!((egg_stretch_clip.head.z - egg_stretch_overlay.head.z).abs() < 1e-9);
+        assert!((egg_stretch_clip.pelvis.y - egg_stretch_overlay.pelvis.y).abs() < 1e-9);
+        assert!((egg_stretch_clip.pelvis.z - egg_stretch_overlay.pelvis.z).abs() < 1e-9);
+
+        // Verify PawLeft applies egg stance before yaw un-rotation: rotated foot matches unrotated egg foot.
+        let paw = eval_critter_clip_with_torso(
+            WalkStance::Biped,
+            TorsoShape::Egg,
+            ClipId::PawLeft,
+            PAW_HIT_PHASE,
+            -38.0 * DEG,
+        );
+        let base_paw = eval_critter_clip_with_torso(
+            WalkStance::Biped,
+            TorsoShape::Default,
+            ClipId::PawLeft,
+            PAW_HIT_PHASE,
+            -38.0 * DEG,
+        );
+        let c = paw.root.yaw.cos();
+        let s = paw.root.yaw.sin();
+        let dx = paw.leg_bl.x - base_paw.leg_bl.x;
+        let dz = paw.leg_bl.z - base_paw.leg_bl.z;
+        let unrot_dx = dx * c + dz * s;
+        let unrot_dz = -dx * s + dz * c;
+        assert!(
+            unrot_dz < -8.0 && unrot_dx.abs() < 2.0,
+            "egg paw foot offset should happen in pre-rotation local frame: ({unrot_dx}, {unrot_dz})"
+        );
     }
 }

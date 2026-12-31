@@ -15,8 +15,7 @@ use petxcursor_core::config::AppConfig;
 use petxcursor_core::{RigArchetype, WalkStance};
 use petxcursor_pack::{
     builtin_pack, export_pack_template, load_pack, load_pack_from_dir, render_builtin_app_icon_ico,
-    render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
-    BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+    render_builtin_app_icon_png, BUILTIN_BLACK_CAT_ID,
 };
 use petxcursor_render::{
     render_pack_app_icon_ico, render_pack_app_icon_png, render_studio_app_icon_ico,
@@ -203,7 +202,8 @@ fn main() -> ExitCode {
                         continue;
                     } else {
                         eprintln!(
-                            "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID} | {BUILTIN_SHIBA_YELLOW_ID} | {BUILTIN_SHIBA_BLACK_ID})"
+                            "error: --pack requires an id ({})",
+                            petxcursor_pack::builtin_pack_ids().join(" | ")
                         );
                         return ExitCode::FAILURE;
                     }
@@ -218,12 +218,18 @@ fn main() -> ExitCode {
                         println!(
                             "Exported pet pack template '{}' ({} animations) to {}",
                             reloaded.id(),
-                            reloaded.clips.len(),
+                            if reloaded.manifest.rig.is_some() && reloaded.clips.is_empty() {
+                                16
+                            } else {
+                                reloaded.clips.len()
+                            },
                             exported.root_dir.display()
                         );
                         println!("  - {}", exported.manifest_path.display());
-                        println!("  - {}", exported.sheet_path.display());
-                        println!("  - {}", exported.icon_path.display());
+                        if !reloaded.clips.is_empty() {
+                            println!("  - {}", exported.sheet_path.display());
+                            println!("  - {}", exported.icon_path.display());
+                        }
                         ExitCode::SUCCESS
                     }
                     Err(err) => {
@@ -368,7 +374,8 @@ fn launch_resident(args: &[String]) -> ExitCode {
             "--pack" => {
                 let Some(id) = args.get(i + 1) else {
                     eprintln!(
-                        "error: --pack requires an id ({BUILTIN_BLACK_CAT_ID} | {BUILTIN_ORANGE_CAT_ID} | {BUILTIN_TUXEDO_CAT_ID} | {BUILTIN_CALICO_CAT_ID})"
+                        "error: --pack requires an id ({})",
+                        petxcursor_pack::builtin_pack_ids().join(" | ")
                     );
                     return ExitCode::FAILURE;
                 };

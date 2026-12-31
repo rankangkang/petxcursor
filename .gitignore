@@ -1,6 +1,7 @@
 /target
 /dist
 /smoke-output
+/rig-preview
 **/*.rs.bk
 .DS_Store
 Thumbs.db

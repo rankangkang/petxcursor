@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use crate::clips::{
-    apply_scream, eval_clip_for_archetype, meow_envelope, stretch_at, ClipId, MEOW_DOWN, MEOW_UP,
+    apply_scream, eval_clip_for_rig_shape, meow_envelope, stretch_at, ClipId, MEOW_DOWN, MEOW_UP,
     PAW_HIT_PHASE, PAW_REACH_Z, RUN_STRIDE, WALK_STRIDE,
 };
 use crate::clips_critter::{
@@ -30,7 +30,7 @@ use crate::clips_floater::{
 };
 use crate::pose::{
     clamp_f64, exp_alpha, mix_f64, smoothstep_f64, wrap_angle_f64, CatPose, LegId, PoseBlender,
-    RigArchetype, WalkStance, DEG, TAU,
+    RigArchetype, TorsoShape, WalkStance, DEG, TAU,
 };
 use crate::state_machine::PetAction;
 use crate::Vec2;
@@ -468,8 +468,29 @@ struct ClipFacts {
     spin0: f64,
 }
 
+#[cfg(test)]
 fn clip_facts_for(archetype: RigArchetype, stance: WalkStance) -> &'static ClipFacts {
-    static FACTS: [OnceLock<ClipFacts>; 12] = [
+    clip_facts_for_shape(archetype, stance, TorsoShape::Default)
+}
+
+fn clip_facts_for_shape(
+    archetype: RigArchetype,
+    stance: WalkStance,
+    torso_shape: TorsoShape,
+) -> &'static ClipFacts {
+    static FACTS: [OnceLock<ClipFacts>; 24] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -494,11 +515,16 @@ fn clip_facts_for(archetype: RigArchetype, stance: WalkStance) -> &'static ClipF
         WalkStance::Float => 2usize,
         WalkStance::Bounce => 3usize,
     };
-    let idx = archetype_idx * 4 + stance_idx;
+    let torso_idx = match torso_shape {
+        TorsoShape::Default => 0usize,
+        TorsoShape::Egg => 1usize,
+    };
+    let idx = (archetype_idx * 4 + stance_idx) * 2 + torso_idx;
     FACTS[idx].get_or_init(|| {
         let metrics = ArchetypeMetrics::for_archetype(archetype, stance);
-        let eval =
-            |clip, phase, seed| eval_clip_for_archetype(archetype, stance, clip, phase, seed);
+        let eval = |clip, phase, seed| {
+            eval_clip_for_rig_shape(archetype, stance, torso_shape, clip, phase, seed)
+        };
         // sit_at: phase in lieDown closest to sit(0)
         let sit0 = eval(ClipId::Sit, 0.0, 0.0);
         let mut sit_at = 0.0;
@@ -825,6 +851,7 @@ pub struct ControllerTickOutput {
 pub struct CatController {
     archetype: RigArchetype,
     walk_stance: WalkStance,
+    torso_shape: TorsoShape,
     scale: f64,
     reduced_motion: bool,
     bounds_min_x: f64,
@@ -939,7 +966,8 @@ impl CatController {
     pub fn new(initial_cursor: Vec2, scale: f64) -> Self {
         let archetype = RigArchetype::Quadruped;
         let walk_stance = WalkStance::Scurry;
-        let facts = clip_facts_for(archetype, walk_stance);
+        let torso_shape = TorsoShape::Default;
+        let facts = clip_facts_for_shape(archetype, walk_stance, torso_shape);
         let sc = scale.max(0.2);
         let cx = initial_cursor.x as f64;
         let cy = initial_cursor.y as f64;
@@ -948,13 +976,15 @@ impl CatController {
         let wz = cy / (sc * SIN_ELEV);
         let pos_x = wx - facts.reach * yaw.sin();
         let pos_z = wz - facts.reach * yaw.cos();
-        let initial_pose = eval_clip_for_archetype(archetype, walk_stance, ClipId::Idle, 0.0, yaw);
+        let initial_pose =
+            eval_clip_for_rig_shape(archetype, walk_stance, torso_shape, ClipId::Idle, 0.0, yaw);
         let mut blender = PoseBlender::new();
         blender.seed(&initial_pose);
 
         Self {
             archetype,
             walk_stance,
+            torso_shape,
             scale: sc,
             reduced_motion: false,
             bounds_min_x: f64::NEG_INFINITY,
@@ -1058,11 +1088,24 @@ impl CatController {
     }
 
     pub fn set_archetype(&mut self, archetype: RigArchetype, walk_stance: WalkStance) {
-        if self.archetype == archetype && self.walk_stance == walk_stance {
+        self.set_rig_shape(archetype, walk_stance, TorsoShape::Default);
+    }
+
+    pub fn set_rig_shape(
+        &mut self,
+        archetype: RigArchetype,
+        walk_stance: WalkStance,
+        torso_shape: TorsoShape,
+    ) {
+        if self.archetype == archetype
+            && self.walk_stance == walk_stance
+            && self.torso_shape == torso_shape
+        {
             return;
         }
         self.archetype = archetype;
         self.walk_stance = walk_stance;
+        self.torso_shape = torso_shape;
         self.feet = [None; 4];
         self.begin_blend(0.2);
     }
@@ -1075,6 +1118,10 @@ impl CatController {
         self.walk_stance
     }
 
+    pub fn torso_shape(&self) -> TorsoShape {
+        self.torso_shape
+    }
+
     #[inline]
     fn metrics(&self) -> ArchetypeMetrics {
         ArchetypeMetrics::for_archetype(self.archetype, self.walk_stance)
@@ -1082,7 +1129,7 @@ impl CatController {
 
     #[inline]
     fn clip_facts(&self) -> &'static ClipFacts {
-        clip_facts_for(self.archetype, self.walk_stance)
+        clip_facts_for_shape(self.archetype, self.walk_stance, self.torso_shape)
     }
 
     pub fn set_timing(&mut self, timing: ControllerTiming) {
@@ -2380,7 +2427,14 @@ impl CatController {
         let mut best_err = f64::INFINITY;
         for u in 0..24 {
             let q = u as f64 / 24.0;
-            let p = eval_clip_for_archetype(self.archetype, self.walk_stance, clip, q, self.yaw);
+            let p = eval_clip_for_rig_shape(
+                self.archetype,
+                self.walk_stance,
+                self.torso_shape,
+                clip,
+                q,
+                self.yaw,
+            );
             let mut err = 0.0;
             for (idx, id) in LegId::ALL.iter().enumerate() {
                 let Some(foot) = self.feet[idx] else {
@@ -2439,8 +2493,22 @@ impl CatController {
             return;
         }
 
-        let u = eval_clip_for_archetype(self.archetype, self.walk_stance, clip, paw.t, self.yaw);
-        let d = eval_clip_for_archetype(self.archetype, self.walk_stance, clip, 0.0, self.yaw);
+        let u = eval_clip_for_rig_shape(
+            self.archetype,
+            self.walk_stance,
+            self.torso_shape,
+            clip,
+            paw.t,
+            self.yaw,
+        );
+        let d = eval_clip_for_rig_shape(
+            self.archetype,
+            self.walk_stance,
+            self.torso_shape,
+            clip,
+            0.0,
+            self.yaw,
+        );
         let target_mv = if self.gait == ClipId::Idle { 0.0 } else { 1.0 };
         let mv = match paw.mv {
             Some(prev) => prev + (target_mv - prev) * exp_alpha(dt, 0.05),
@@ -2826,9 +2894,10 @@ impl CatController {
                 }
             } else if active_legs.contains(id) {
                 if let Some(paw) = &mut self.paw {
-                    let hit_pose = eval_clip_for_archetype(
+                    let hit_pose = eval_clip_for_rig_shape(
                         self.archetype,
                         self.walk_stance,
+                        self.torso_shape,
                         paw.side.clip(),
                         facts.hit,
                         self.yaw,
@@ -3585,8 +3654,11 @@ impl CatController {
 
         let archetype = self.archetype;
         let walk_stance = self.walk_stance;
+        let torso_shape = self.torso_shape;
         let yaw = self.yaw;
-        let eval = |clip, phase| eval_clip_for_archetype(archetype, walk_stance, clip, phase, yaw);
+        let eval = |clip, phase| {
+            eval_clip_for_rig_shape(archetype, walk_stance, torso_shape, clip, phase, yaw)
+        };
         let mut pose = if clip_now == ClipId::Idle {
             if self.gait == ClipId::Idle {
                 eval(
@@ -3663,9 +3735,12 @@ impl CatController {
                     frac(g.t / ClipId::Stretch.spec().duration)
                 };
                 let sp = match self.archetype {
-                    RigArchetype::Critter => {
-                        crate::clips_critter::critter_stretch_at(stretch_phase, g.height)
-                    }
+                    RigArchetype::Critter => crate::clips_critter::critter_stretch_at_for_torso(
+                        self.walk_stance,
+                        self.torso_shape,
+                        stretch_phase,
+                        g.height,
+                    ),
                     RigArchetype::Floater => crate::clips_floater::floater_stretch_at(
                         self.walk_stance,
                         stretch_phase,
@@ -4137,6 +4212,54 @@ mod tests {
             "expected 12 distinct archetype/stance slots"
         );
 
+        let mut egg_ctrl = CatController::new(Vec2::new(400.0, 300.0), 1.0);
+        egg_ctrl.set_rig_shape(RigArchetype::Critter, WalkStance::Biped, TorsoShape::Egg);
+        assert_eq!(egg_ctrl.torso_shape(), TorsoShape::Egg);
+        let egg_idle =
+            clip_facts_for_shape(RigArchetype::Critter, WalkStance::Biped, TorsoShape::Egg);
+        let def_idle = clip_facts_for_shape(
+            RigArchetype::Critter,
+            WalkStance::Biped,
+            TorsoShape::Default,
+        );
+        assert_ne!(
+            egg_idle as *const ClipFacts as usize, def_idle as *const ClipFacts as usize,
+            "egg torso should have its own ClipFacts slot"
+        );
+        for i in 0..30 {
+            let _ = egg_ctrl.update(1.0 / 60.0, Some((i + 1) as f64 * 16.0));
+        }
+        egg_ctrl.grab = Some(GrabState {
+            on: true,
+            g: 1.0,
+            height: 0.0,
+            dy: 0.0,
+            standoff: 0.0,
+            off: 0.0,
+            t: 0.0,
+            until_ms: 1000.0,
+            x: egg_ctrl.pos_x,
+            z: egg_ctrl.pos_z,
+        });
+        let out = egg_ctrl.update(1.0 / 60.0, Some(500.0));
+        let egg_pose = out.pose;
+        let sp_egg = crate::clips_critter::critter_stretch_at_for_torso(
+            WalkStance::Biped,
+            TorsoShape::Egg,
+            0.0,
+            0.0,
+        );
+        let sp_default = crate::clips_critter::critter_stretch_at(0.0, 0.0);
+        assert!(
+            (egg_pose.head.y - sp_egg.head.y).abs() < 0.8
+                && (egg_pose.head.y - sp_egg.head.y).abs()
+                    < (egg_pose.head.y - sp_default.head.y).abs(),
+            "grab/stretch overlay must stay on egg torso pose, got head.y={} vs egg={} default={}",
+            egg_pose.head.y,
+            sp_egg.head.y,
+            sp_default.head.y
+        );
+
         let mut ctrl = CatController::new(Vec2::new(400.0, 300.0), 1.0);
         assert_eq!(ctrl.archetype(), RigArchetype::Quadruped);
         assert_eq!(ctrl.walk_stance(), WalkStance::Scurry);
@@ -4356,7 +4479,14 @@ mod tests {
             ctrl.speed_smooth = 0.0;
             ctrl.gait = ClipId::Idle;
 
-            let initial = eval_clip_for_archetype(archetype, stance, ClipId::Idle, 0.0, 0.0);
+            let initial = eval_clip_for_rig_shape(
+                archetype,
+                stance,
+                TorsoShape::Default,
+                ClipId::Idle,
+                0.0,
+                0.0,
+            );
             let mut first = initial;
             ctrl.apply_foot_locking(&mut first, 1.0 / 60.0, ClipId::Idle, &[], 0.0);
 

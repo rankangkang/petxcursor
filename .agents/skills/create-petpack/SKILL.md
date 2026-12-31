@@ -25,9 +25,9 @@ PetPack has two tracks. Choose the one that fits the character before gathering 
   - `quadruped`: cats, dogs/shibas, foxes, corgis, rabbits, red pandas, and other 4-legged furry pets.
   - `critter`: `scurry` hamsters, pandas, bears, and squirrels; `biped` penguins, ducks, chicks, and chibi characters.
   - `floater`: `float` ghosts, jellyfish, clouds, hovering birds, and spirits; `bounce` slimes and mochi blobs.
-- **Composable v2 sculpting**: add up to 16 `[[rig.parts]]` (`fused` or `solid`, ellipsoid or capsule chain, `mirror_x`, optional secondary `motion`), 16 3D `[[rig.markings]]`, `[rig.face]` (`default`/`none`/`button`/`beak` nose, eye/mouth placement, whiskers), `ear_shape = "none"`, and `hide_front_limbs`.
+- **Composable v2 sculpting**: add up to 16 `[[rig.parts]]` (`fused` or `solid`, ellipsoid or capsule chain, `mirror_x`, optional secondary `motion`), 16 3D `[[rig.markings]]`, `[rig.face]` (`default`/`cartoon` sclera eyes with `eye_aspect`, `default`/`none`/`button`/`beak` nose, eye/mouth placement, whiskers), `ear_shape = "none"`, and `hide_front_limbs`.
 - `schema_version = 1` remains fully supported with the original quadruped behavior; any v2-only field requires `schema_version = 2`.
-- Bundled 3D examples: [orange-cat-3d](./examples/orange-cat-3d/pack.toml) (v1 quadruped), [golden-hamster-v2](./examples/golden-hamster-v2/pack.toml) (`critter`/`scurry`), [emperor-penguin-v2](./examples/emperor-penguin-v2/pack.toml) (`critter`/`biped`, flippers, beak, markings), and [mint-slime-v2](./examples/mint-slime-v2/pack.toml) (`floater`/`bounce`, animated sprout, glossy marking).
+- Bundled 3D examples: [orange-cat-3d](./examples/orange-cat-3d/pack.toml) (v1 quadruped), [golden-hamster-v2](./examples/golden-hamster-v2/pack.toml) (`critter`/`scurry`), [scarf-penguin-v2](./examples/scarf-penguin-v2/pack.toml) (`critter`/`biped` with `torso_shape = "egg"`, cartoon oval eyes, red scarf, flippers, feet, markings), and [mint-slime-v2](./examples/mint-slime-v2/pack.toml) (`floater`/`bounce`, animated sprout, glossy marking).
 - Define the pet directly in `pack.toml`; no `sprites/`, `[sheets]`, `[animations]`, or `icon.png` are needed.
 
 ### Track 2 — 2D Sprite Sheet Pack (`[sheets]` + `[animations]`)
@@ -50,10 +50,10 @@ If the user wants pixel art, hand-drawn 2D illustration, anime/mecha styling, or
 
 Clarify only what is missing (make sensible defaults when the user leaves choices open):
 
-- **Pack ID (`meta.id`)**: Unique lowercase `[a-z0-9-_]{1,64}`. **Never** reuse any built-in ID (`builtin-black-cat`, `builtin-orange-cat`, `builtin-tuxedo-cat`, `builtin-calico-cat`, `builtin-shiba-yellow`, `builtin-shiba-black`) — petxcursor rejects collisions on import.
+- **Pack ID (`meta.id`)**: Unique lowercase `[a-z0-9-_]{1,64}`. **Never** reuse any built-in ID (`builtin-black-cat`, `builtin-orange-cat`, `builtin-tuxedo-cat`, `builtin-calico-cat`, `builtin-shiba-yellow`, `builtin-shiba-black`, `builtin-golden-hamster`, `builtin-scarf-penguin`, `builtin-snow-ghost`, `builtin-mint-slime`) — petxcursor rejects collisions on import.
 - **Display names**: `meta.name` (English/default) and optional `meta.name_zh` (Chinese).
 - **Track / art source**:
-  - **Track 1 — 3D Procedural Rig Pack**: Start from the closest bundled 3D example - `orange-cat-3d` for v1 quadrupeds, `golden-hamster-v2` for scurrying critters, `emperor-penguin-v2` for biped critters with solid parts/beak/markings, or `mint-slime-v2` for bouncing floaters with animated parts. Use `schema_version = 2` for any archetype, face, part, marking, or secondary motion field.
+  - **Track 1 — 3D Procedural Rig Pack**: Start from the closest bundled 3D example - `orange-cat-3d` for v1 quadrupeds, `golden-hamster-v2` for scurrying critters, `scarf-penguin-v2` for egg-bodied biped critters with solid parts/cartoon eyes/markings, or `mint-slime-v2` for bouncing floaters with animated parts. Use `schema_version = 2` for any archetype, face, part, marking, or secondary motion field.
   - **Track 2 — User provides images / sprite sheet(s)**: Inspect image dimensions, alpha transparency, and facing direction, then slice/align frames onto a clean transparent grid.
   - **Track 2 — Start from the bundled orange-cat reference or export a built-in template**: Inspect [examples/orange-cat/](./examples/orange-cat/) directly, or export a fresh copy via:
     ```bash
@@ -68,7 +68,7 @@ Clarify only what is missing (make sensible defaults when the user leaves choice
   - `preset` supplies palette and base proportions for `cat`, `shiba`, `mameshiba`, or `hamster`. `archetype` changes the body plan: `quadruped` (`scurry`), `critter` (`scurry` or `biped`), or `floater` (`float` or `bounce`).
   - Choose `voice = "cat" | "dog" | "squeak"` (preset defaults: cat → `cat`, shiba/mameshiba → `dog`, hamster → `squeak`). Optional `[sounds]` entries override semantic synthesized cues.
   - Use `pattern = "solid" | "tabby" | "tuxedo" | "calico" | "urajiro" | "shiba_black"` and valid `#RRGGBB`/`#RRGGBBAA` colors.
-  - In v2, sculpt with `[[rig.parts]]` (`fused` blends into the body; `solid` keeps a crisp rim), `[[rig.markings]]` (ellipsoid or band in target-local 3D coordinates), `[rig.face]` (`nose_style = "beak" | "button" | "none" | "default"`, whiskers, eye/mouth placement), `cheek_puff`, `torso_pear`, `leg_scale`, `ear_shape = "none"`, and `hide_front_limbs`.
+  - In v2, sculpt with `[[rig.parts]]` (`fused` blends into the body; `solid` keeps a crisp rim), `[[rig.markings]]` (ellipsoid or band in target-local 3D coordinates), `[rig.face]` (`eye_style = "cartoon" | "default"`, `eye_aspect`, `nose_style = "beak" | "button" | "none" | "default"`, whiskers, eye/mouth placement), `torso_shape = "egg" | "default"`, `cheek_puff`, `torso_pear`, `leg_scale`, `ear_shape = "none"`, and `hide_front_limbs`.
   - Check [petpack-v1-spec.md](./references/petpack-v1-spec.md) Section 2B for v1 fields and Section 2C for every v2 enum, default, local coordinate system, numeric range, and dual-LOD limit (`224` ellipsoids / `48` spans).
 - **Resolution, frame count & direction budget** *(three independent knobs)*:
   - **Frame resolution** (`frame_width × frame_height`) controls **Retina sharpness** — adding more frames does *not* make a blurry frame sharper.
@@ -117,7 +117,7 @@ Track 2 — 2D sprite sheet:
 ```
 
 Track 1 rig rules:
-- Copy the closest example - `orange-cat-3d`, `golden-hamster-v2`, `emperor-penguin-v2`, or `mint-slime-v2` - as a clean starting point and customize `[meta]` and `[rig]`; no sprite or icon assets are required.
+- Copy the closest example - `orange-cat-3d`, `golden-hamster-v2`, `scarf-penguin-v2`, or `mint-slime-v2` - as a clean starting point and customize `[meta]` and `[rig]`; no sprite or icon assets are required.
 - Only `schema_version`, `[meta]`, and `[rig]` are required. `[sheets]` and `[animations]` are optional in a rig pack and are validated only when present and non-empty.
 - Omitted `[rig]` fields inherit the selected preset and archetype defaults; unknown keys in `[rig]`, `[rig.face]`, `[[rig.parts]]`, `[rig.parts.motion]`, and `[[rig.markings]]` trigger warnings, so run with `--strict` to catch typos.
 - A `schema_version = 1` pack cannot use any v2-only feature; upgrade to `schema_version = 2` when adding them.
@@ -171,7 +171,7 @@ python3 .agents/skills/create-petpack/scripts/validate_and_package.py ./<pack-id
   - `1_flip` facing direction (right-facing source, sensible when mirrored left),
   - whether `walk`/`run`/`sleep`/`stretch`/`fall` actually change pose rather than just bobbing/rotating.
 - If the `petxcursor` Rust workspace is available, confirm strict loader compatibility as well (optional):
-  - All bundled rig examples (`orange-cat-3d`, `golden-hamster-v2`, `emperor-penguin-v2`, `mint-slime-v2`) are covered by integration tests that load them, validate their manifests, and check their rig budgets.
+  - All bundled rig examples (`orange-cat-3d`, `golden-hamster-v2`, `scarf-penguin-v2`, `mint-slime-v2`) are covered by integration tests that load them, validate their manifests, and check their rig budgets.
   - All five bundled examples pass `validate_and_package.py --strict` with zero warnings; the sprite example uses the non-built-in ID `orange-cat-example` so it can be inspected and imported directly.
   - Remember `--export-template` already does a round-trip load; for custom packs, importing directly into the app gives instant bilingual diagnostics.
 

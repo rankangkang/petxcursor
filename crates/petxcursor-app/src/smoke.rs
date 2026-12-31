@@ -1,5 +1,5 @@
 use crate::companion::CompanionEngine;
-use petxcursor_core::clips::{eval_clip_for_archetype, ClipId, PAW_HIT_PHASE};
+use petxcursor_core::clips::{eval_clip_for_rig_shape, ClipId, PAW_HIT_PHASE};
 use petxcursor_core::config::{AppConfig, PointerStyle};
 use petxcursor_core::controller::CatController;
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
@@ -967,9 +967,10 @@ pub fn run_rig_preview(pack_spec: &str, output_dir: &Path) -> Result<RigPreviewR
 }
 
 fn preview_pose(style: &ProceduralStyle, clip: ClipId, phase: f64, view_yaw: f64) -> CatPose {
-    let mut pose = eval_clip_for_archetype(
+    let mut pose = eval_clip_for_rig_shape(
         style.profile.archetype,
         style.profile.walk_stance,
+        style.profile.torso_shape,
         clip,
         phase,
         view_yaw,
