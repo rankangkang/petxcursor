@@ -292,6 +292,8 @@ This project is an independent **Rust + `egui`** implementation inspired by [**C
 
 All respect and credit for the original concept, charm, and inspiration go to the original creator. If you enjoy the idea, please check out and support the official [Cat Cursor](https://play.catcursor.space/) project!
 
+The built-in **Scarf Penguin** (`builtin-scarf-penguin`) is an independent, non-official homage inspired by classic penguin mascot design conventions (including Tencent's [QQ Design Image Specification](https://qq.design/brand/BrandDesign/ImageSpecification/)). All rights to original brand characters belong to their respective owners.
+
 ---
 
 <div align="center">

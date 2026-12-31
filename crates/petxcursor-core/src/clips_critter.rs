@@ -864,6 +864,87 @@ pub fn pose_critter_sleep(q: f64) -> CatPose {
     p
 }
 
+/// Real penguins and many upright birds sleep standing in short "microsleeps" rather than
+/// lying flat on their bellies: feet planted, neck tucked low for warmth, head gently nodding,
+/// and wings relaxed alongside the body.
+fn base_critter_biped_sleep() -> CatPose {
+    let mut p = base_critter_sit();
+    p.pelvis.y -= 1.0;
+    p.chest.y -= 1.8;
+    p.head.y -= 3.2;
+    p.head.z += 0.6;
+    p.head.yaw = 8.0 * DEG;
+    p.head.pitch = 16.0 * DEG;
+    p.head.roll = 7.0 * DEG;
+    p.leg_fl.x = 13.0;
+    p.leg_fl.y = 21.8;
+    p.leg_fl.z = 9.0;
+    p.leg_fl.curl = 0.5;
+    p.leg_fr.x = -13.0;
+    p.leg_fr.y = 21.8;
+    p.leg_fr.z = 9.0;
+    p.leg_fr.curl = 0.5;
+    p.eyes.open = 0.0;
+    p.tail.side = 0.0;
+    p.tail.wave = 0.0;
+    p.shadow.scale = 1.0;
+    p
+}
+
+fn pose_critter_biped_lie_down(q: f64) -> CatPose {
+    let sit = base_critter_sit();
+    let sleep = base_critter_biped_sleep();
+    let settle = smoothstep_f64(0.0, 0.86, q);
+    let mut p = sit.lerp(&sleep, settle);
+    // Drowsy blink before eyes stay closed for the nap.
+    let blink = bump(q, 0.34, 0.06);
+    p.eyes.open = ((1.0 - smoothstep_f64(0.45, 0.82, q)) * (1.0 - 0.85 * blink)).clamp(0.0, 1.0);
+    p.head.pitch += 4.0 * DEG * bump(q, 0.65, 0.16);
+    p.fx.zzz = smoothstep_f64(0.86, 1.0, q);
+    p.fx.phase = 0.0;
+    p
+}
+
+fn pose_critter_biped_sleep(q: f64) -> CatPose {
+    let mut p = base_critter_biped_sleep();
+    let breathe = 0.5 - 0.5 * ccos(q);
+    let sway = csin(q);
+    // Subtle microsleep head nod that drifts down then gently steadies upright.
+    let nod = bump(q, 0.52, 0.14);
+    p.root.squash = 1.0 + 0.025 * breathe;
+    p.pelvis.y += 0.45 * breathe;
+    p.pelvis.x += 0.6 * sway;
+    p.pelvis.roll += 2.2 * DEG * sway;
+    p.chest.y += 0.65 * breathe;
+    p.chest.x += 0.8 * sway;
+    p.chest.roll += 2.8 * DEG * sway;
+    p.head.y += 0.45 * (0.5 - 0.5 * ccos(q - 0.08)) - 0.8 * nod;
+    p.head.x += 0.9 * sway;
+    p.head.pitch += 7.5 * DEG * nod;
+    p.head.roll += 3.5 * DEG * sway + 2.0 * DEG * nod;
+    p.fx.zzz = 1.0;
+    p.fx.phase = q;
+    p
+}
+
+fn pose_critter_biped_wake(q: f64) -> CatPose {
+    let sleep = base_critter_biped_sleep();
+    let idle = base_critter_upright();
+    let rise = smoothstep_f64(0.08, 0.52, q);
+    let mut p = sleep.lerp(&idle, rise);
+    // Quick startled upright perk before settling back into idle.
+    let perk = bump(q, 0.46, 0.12);
+    p.pelvis.y += 0.8 * perk;
+    p.chest.y += 1.6 * perk;
+    p.head.y += 2.2 * perk;
+    p.head.pitch += -7.0 * DEG * perk;
+    p.eyes.open = smoothstep_f64(0.06, 0.28, q);
+    p.fx.zzz = 1.0 - smoothstep_f64(0.0, 0.10, q);
+    p.fx.phase = 0.0;
+    apply_head_shake(&mut p, q, 0.72, 0.90, 2.5);
+    p
+}
+
 fn critter_wake_seq() -> &'static PchipSeq {
     static SEQ: OnceLock<PchipSeq> = OnceLock::new();
     SEQ.get_or_init(|| {
@@ -1562,9 +1643,18 @@ pub fn eval_critter_clip_with_torso(
         },
         ClipId::Sit => pose_critter_sit(q),
         ClipId::Loading => pose_critter_loading(q),
-        ClipId::LieDown => pose_critter_lie_down(q),
-        ClipId::Sleep => pose_critter_sleep(q),
-        ClipId::Wake => pose_critter_wake(q),
+        ClipId::LieDown => match stance {
+            WalkStance::Biped => pose_critter_biped_lie_down(q),
+            _ => pose_critter_lie_down(q),
+        },
+        ClipId::Sleep => match stance {
+            WalkStance::Biped => pose_critter_biped_sleep(q),
+            _ => pose_critter_sleep(q),
+        },
+        ClipId::Wake => match stance {
+            WalkStance::Biped => pose_critter_biped_wake(q),
+            _ => pose_critter_wake(q),
+        },
         ClipId::PawLeft => return eval_critter_single_paw(q, yaw, 1.0, egg_shape),
         ClipId::PawRight => return eval_critter_single_paw(q, yaw, -1.0, egg_shape),
         ClipId::PawBoth => return eval_critter_paw_both_with_torso(q, yaw, egg_shape),
@@ -1819,6 +1909,36 @@ mod tests {
         assert!(
             unrot_dz < -8.0 && unrot_dx.abs() < 2.0,
             "egg paw foot offset should happen in pre-rotation local frame: ({unrot_dx}, {unrot_dz})"
+        );
+    }
+
+    #[test]
+    fn biped_sleeps_standing_upright_while_scurry_sleeps_curled_flat() {
+        for clip in [ClipId::LieDown, ClipId::Sleep, ClipId::Wake] {
+            for step in 0..=20 {
+                let q = step as f64 / 20.0;
+                let biped =
+                    eval_critter_clip_with_torso(WalkStance::Biped, TorsoShape::Egg, clip, q, 0.0);
+                assert!(
+                    biped.chest.y - biped.pelvis.y > 10.0,
+                    "biped {clip:?} must stay standing upright at q={q}: pelvis={} chest={}",
+                    biped.pelvis.y,
+                    biped.chest.y
+                );
+            }
+        }
+        let biped_sleep = eval_critter_clip(WalkStance::Biped, ClipId::Sleep, 0.52, 0.0);
+        assert_eq!(biped_sleep.eyes.open, 0.0);
+        assert!(biped_sleep.fx.zzz > 0.99);
+        assert!(
+            biped_sleep.head.pitch > 18.0 * DEG,
+            "biped microsleep should nod head forward"
+        );
+
+        let scurry_sleep = eval_critter_clip(WalkStance::Scurry, ClipId::Sleep, 0.0, 0.0);
+        assert!(
+            (scurry_sleep.chest.y - scurry_sleep.pelvis.y).abs() < 2.0,
+            "scurry hamster sleep should remain curled flat"
         );
     }
 }

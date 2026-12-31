@@ -292,6 +292,8 @@ bash scripts/publish-release.sh v0.1.0
 
 向原作者的创意与用心致敬！如果你喜欢这个点子，也请前往并支持原作者的 [Cat Cursor](https://play.catcursor.space/)。
 
+内置的 **围巾企鹅**（`builtin-scarf-penguin`）为个人学习与非官方致敬作品，造型参考了经典企鹅吉祥物设计规范（含腾讯 [QQ Design 形象规范](https://qq.design/brand/BrandDesign/ImageSpecification/)），相关原始品牌形象权利归原权利人所有。
+
 ---
 
 <div align="center">
