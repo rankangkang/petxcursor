@@ -7,6 +7,10 @@ use directories::ProjectDirs;
 use petxcursor_core::blacklist::AutoPauseReason;
 use petxcursor_core::config::{AppConfig, CursorMode, Language, PointerStyle};
 use petxcursor_core::ipc::SettingsToMain;
+use petxcursor_core::update::{
+    reveal_in_file_manager, AvailableUpdate, DownloadedUpdate, UpdateCheckResult, UpdateEvent,
+    UpdateWorker,
+};
 use petxcursor_pack::{builtin_pack, export_pack_template, load_pack};
 use petxcursor_platform::{
     apply_app_icon_png, detect_system_language_is_zh, CursorController, ForegroundMonitor,
@@ -25,6 +29,10 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 const FULLSCREEN_FALLBACK_INTERVAL: Duration = Duration::from_millis(1000);
+const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(15);
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(2 * 60);
+const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(target_os = "windows")]
 const BLACKLIST_FALLBACK_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(not(target_os = "windows"))]
@@ -133,6 +141,13 @@ struct ResidentState<
     last_tick: Instant,
     last_foreground_poll: Instant,
     last_tray_key: Option<TraySyncKey>,
+    update_worker: UpdateWorker,
+    available_update: Option<AvailableUpdate>,
+    downloaded_update: Option<DownloadedUpdate>,
+    launched_at: Instant,
+    last_update_check: Option<Instant>,
+    update_retry_at: Option<Instant>,
+    update_wake_check_at: Option<Instant>,
 }
 
 impl<
@@ -155,6 +170,9 @@ impl<
             self.cursor_overlay.refresh_active_space();
             self.overlay.reassert_topmost();
             self.cursor_overlay.reassert_topmost();
+        }
+        if lifecycle.did_wake {
+            self.update_wake_check_at = Some(Instant::now() + UPDATE_STARTUP_DELAY);
         }
 
         let now = Instant::now();
@@ -205,6 +223,9 @@ impl<
                 self.sync_settings_subprocess();
             }
         }
+
+        self.poll_update_worker();
+        self.maybe_auto_check_updates(now);
 
         // 2. Poll tray menu actions (and tray double-click).
         for cmd in self.tray.poll_commands() {
@@ -335,6 +356,17 @@ impl<
                     info!(dir = %self.logs_dir.display(), "opening logs directory");
                     open_directory_in_file_manager(&self.logs_dir);
                 }
+                TrayCommand::CheckUpdates => {
+                    self.start_update_check(true);
+                }
+                TrayCommand::DownloadUpdate => {
+                    self.start_update_download();
+                }
+                TrayCommand::OpenDownloadedUpdate => {
+                    if let Some(downloaded) = &self.downloaded_update {
+                        reveal_in_file_manager(&downloaded.path);
+                    }
+                }
                 TrayCommand::Quit => {
                     info!(
                         frames_presented = self.engine.frames_presented(),
@@ -382,6 +414,9 @@ impl<
                     }
                     if prev_hotkey != next_hotkey || prev_language != next_language {
                         self.refresh_tray_menu();
+                    }
+                    if self.engine.config().auto_check_updates {
+                        self.maybe_auto_check_updates(Instant::now());
                     }
                     self.sync_app_icon_if_changed();
                     if degraded {
@@ -551,6 +586,12 @@ impl<
             sound_enabled: self.engine.config().sound_enabled,
             hotkey_label: self.hotkey.label(),
             language: self.engine.config().language,
+            update_available_version: self
+                .available_update
+                .as_ref()
+                .map(|update| update.version.as_str()),
+            update_busy: self.update_worker.is_busy(),
+            update_downloaded: self.downloaded_update.is_some(),
         }
     }
 
@@ -587,6 +628,12 @@ impl<
             sound_enabled: self.engine.config().sound_enabled,
             hotkey_label: self.hotkey.label(),
             language: self.engine.config().language,
+            update_available_version: self
+                .available_update
+                .as_ref()
+                .map(|update| update.version.as_str()),
+            update_busy: self.update_worker.is_busy(),
+            update_downloaded: self.downloaded_update.is_some(),
         };
         match self.tray.refresh_menu(&snap, self.packs_dir.as_deref()) {
             Ok(()) => self.last_tray_key = Some(key),
@@ -649,6 +696,165 @@ impl<
             Err(err) => {
                 warn!(error = %err, pack_id = %pack_id, "failed to export template");
             }
+        }
+    }
+
+    fn updates_dir(&self) -> PathBuf {
+        AppConfig::default_updates_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("petxcursor-updates"))
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_worker.start_check(CURRENT_APP_VERSION) {
+            info!(manual, "checking GitHub Releases for petxcursor updates");
+            append_log_entry(
+                &self.logs_dir,
+                "[info] checking GitHub Releases for updates",
+            );
+            self.refresh_tray_menu();
+        } else if manual {
+            info!("update check already in progress");
+        }
+    }
+
+    fn start_update_download(&mut self) {
+        let Some(update) = self.available_update.clone() else {
+            warn!("download requested but no update is available");
+            return;
+        };
+        let dest_dir = self.updates_dir();
+        if self
+            .update_worker
+            .start_download(CURRENT_APP_VERSION, dest_dir)
+        {
+            info!(
+                version = %update.version,
+                asset = %update.asset_name,
+                "rechecking GitHub Releases and downloading petxcursor update"
+            );
+            append_log_entry(
+                &self.logs_dir,
+                &format!("[info] downloading update v{}", update.version),
+            );
+            self.refresh_tray_menu();
+        }
+    }
+
+    fn poll_update_worker(&mut self) {
+        let events = self.update_worker.poll();
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                UpdateEvent::Check(Ok(UpdateCheckResult::UpToDate { latest_version })) => {
+                    self.available_update = None;
+                    self.last_update_check = Some(Instant::now());
+                    self.update_retry_at = None;
+                    info!(latest_version = %latest_version, "petxcursor is up to date");
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!("[info] update check: already on latest ({latest_version})"),
+                    );
+                }
+                UpdateEvent::Check(Ok(UpdateCheckResult::Available(update))) => {
+                    info!(
+                        version = %update.version,
+                        asset = %update.asset_name,
+                        "GitHub Release update available"
+                    );
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!("[info] update available: v{}", update.version),
+                    );
+                    self.available_update = Some(update);
+                    self.last_update_check = Some(Instant::now());
+                    self.update_retry_at = None;
+                }
+                UpdateEvent::Check(Ok(UpdateCheckResult::NoPlatformAsset {
+                    latest_version,
+                    html_url,
+                })) => {
+                    self.available_update = None;
+                    self.last_update_check = Some(Instant::now());
+                    self.update_retry_at = None;
+                    warn!(
+                        latest_version = %latest_version,
+                        html_url = %html_url,
+                        "newer release found but no archive matches this platform"
+                    );
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!(
+                            "[warn] update v{latest_version} has no archive for this platform"
+                        ),
+                    );
+                }
+                UpdateEvent::Check(Err(err)) => {
+                    self.last_update_check = Some(Instant::now());
+                    self.update_retry_at = Some(Instant::now() + UPDATE_RETRY_DELAY);
+                    warn!(error = %err, "failed to check GitHub Releases");
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!("[warn] update check failed: {err}"),
+                    );
+                }
+                UpdateEvent::Download(Ok(downloaded)) => {
+                    info!(
+                        version = %downloaded.version,
+                        path = %downloaded.path.display(),
+                        "downloaded and verified petxcursor update"
+                    );
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!(
+                            "[info] downloaded update v{} to {}",
+                            downloaded.version,
+                            downloaded.path.display()
+                        ),
+                    );
+                    reveal_in_file_manager(&downloaded.path);
+                    self.downloaded_update = Some(downloaded);
+                }
+                UpdateEvent::Download(Err(err)) => {
+                    warn!(error = %err, "failed to download petxcursor update");
+                    append_log_entry(
+                        &self.logs_dir,
+                        &format!("[warn] update download failed: {err}"),
+                    );
+                }
+            }
+        }
+        self.refresh_tray_menu();
+    }
+
+    fn maybe_auto_check_updates(&mut self, now: Instant) {
+        if !self.engine.config().auto_check_updates || self.update_worker.is_busy() {
+            return;
+        }
+        if now.saturating_duration_since(self.launched_at) < UPDATE_STARTUP_DELAY {
+            return;
+        }
+        if let Some(wake_at) = self.update_wake_check_at {
+            if now >= wake_at {
+                self.update_wake_check_at = None;
+                self.start_update_check(false);
+                return;
+            }
+        }
+        if let Some(retry_at) = self.update_retry_at {
+            if now >= retry_at {
+                self.update_retry_at = None;
+                self.start_update_check(false);
+                return;
+            }
+        }
+        let due = match self.last_update_check {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= UPDATE_POLL_INTERVAL,
+        };
+        if due {
+            self.start_update_check(false);
         }
     }
 
@@ -745,6 +951,9 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         sound_enabled: engine.config().sound_enabled,
         hotkey_label: hotkey.label(),
         language: engine.config().language,
+        update_available_version: None,
+        update_busy: false,
+        update_downloaded: false,
     };
     let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
     let initial_app_icon_pack_id = engine.config().effective_app_icon_pack_id().to_string();
@@ -798,6 +1007,13 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         last_tick: now,
         last_foreground_poll: now,
         last_tray_key: Some(initial_tray_key),
+        update_worker: UpdateWorker::new(),
+        available_update: None,
+        downloaded_update: None,
+        launched_at: now,
+        last_update_check: None,
+        update_retry_at: None,
+        update_wake_check_at: None,
     };
 
     run_event_loop(&app, 16, move || {
@@ -858,6 +1074,9 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         sound_enabled: engine.config().sound_enabled,
         hotkey_label: hotkey.label(),
         language: engine.config().language,
+        update_available_version: None,
+        update_busy: false,
+        update_downloaded: false,
     };
     let tray = TrayController::new(&initial_tray_state, packs_dir.as_deref())?;
     let initial_app_icon_pack_id = engine.config().effective_app_icon_pack_id().to_string();
@@ -910,6 +1129,13 @@ pub fn run_resident(opts: ResidentOptions) -> Result<(), String> {
         last_tick: now,
         last_foreground_poll: now,
         last_tray_key: Some(initial_tray_key),
+        update_worker: UpdateWorker::new(),
+        available_update: None,
+        downloaded_update: None,
+        launched_at: now,
+        last_update_check: None,
+        update_retry_at: None,
+        update_wake_check_at: None,
     };
 
     run_event_loop(16, move |events| state.step(events)).map_err(|e| e.to_string())

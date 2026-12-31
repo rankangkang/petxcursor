@@ -102,6 +102,7 @@ Ten 3D companions ship built in &mdash; six classic pets (four cats and two shib
 | &#x1F6E1;&#xFE0F; | **Focus &amp; Safety First** | Auto-hides and restores the native cursor in fullscreen apps or blacklisted apps. Replace mode restores instantly on hotkey, sleep/wake, session/Space switch, and via a minimal Windows `--watchdog` process on crash. |
 | &#x1F50A; | **5-Second Audio Release** | Coat-tuned synthesized cat &amp; dog cues (or custom pack audio). Drops the `rodio::OutputStream` and exits the worker thread completely after 5 seconds of silence or when muted. |
 | &#x1F310; | **Bilingual Out of the Box** | Tray menu, tooltips, status badges, validation errors, and settings UI all switch live between **English** and **简体中文**. |
+| &#x1F504; | **Automatic Update Checks** | After launch the app queries GitHub Releases. When a newer version exists, the tray menu or Settings page can download the matching platform archive and keep it only after the published SHA-256 digest matches. |
 
 ---
 
@@ -130,6 +131,8 @@ Grab the latest archive from [**GitHub Releases**](https://github.com/rankangkan
 - **Windows (x64 portable)**: `petxcursor-<version>-windows-x64.zip` &rarr; unzip and run `petxcursor.exe`
 
 > Verify checksums using the accompanying `.sha256` file alongside each archive.
+
+About 15 seconds after launch, petxcursor reads the GitHub `releases.atom` feed, then checks again about once an hour and after wake. A newer version is offered rather than installed automatically: choose **Download Update** from the menu bar / tray, or open **Settings → About**. Download rechecks the feed first, keeps the archive only after SHA-256 verification, then reveals it in Finder / File Explorer. Quit the running app before replacing `petxcursor.app` or `petxcursor.exe`. Automatic checks can be turned off in Settings.
 
 ### Default Hotkeys
 

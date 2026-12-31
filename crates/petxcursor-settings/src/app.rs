@@ -22,6 +22,10 @@ use petxcursor_core::config::{
 };
 use petxcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petxcursor_core::state_machine::PetAction;
+use petxcursor_core::update::{
+    open_releases_page, reveal_in_file_manager, AvailableUpdate, DownloadedUpdate,
+    UpdateCheckResult, UpdateEvent, UpdateWorker,
+};
 use petxcursor_pack::{
     builtin_pack_light, delete_pack_from_dir, export_pack_template, format_pack_error,
     import_pack_to_dir, is_builtin_v2_pack_id, list_all_pack_summaries, load_pack,
@@ -90,6 +94,22 @@ pub struct SettingsApp {
     blacklist_draft: String,
     last_title_lang: Option<Lang>,
     has_unpersisted_config: bool,
+    update_worker: UpdateWorker,
+    update_status: UpdateUiStatus,
+    available_update: Option<AvailableUpdate>,
+    downloaded_update: Option<DownloadedUpdate>,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateUiStatus {
+    Idle,
+    Checking,
+    UpToDate { latest_version: String },
+    Available { version: String },
+    NoPlatformAsset { latest_version: String },
+    Downloading { version: String },
+    Downloaded { version: String, path: PathBuf },
+    Failed { message: String },
 }
 
 impl SettingsApp {
@@ -147,6 +167,10 @@ impl SettingsApp {
             blacklist_draft: String::new(),
             last_title_lang: None,
             has_unpersisted_config: false,
+            update_worker: UpdateWorker::new(),
+            update_status: UpdateUiStatus::Idle,
+            available_update: None,
+            downloaded_update: None,
         }
     }
 
@@ -369,6 +393,85 @@ impl SettingsApp {
                 });
             }
         }
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_worker.start_check(env!("CARGO_PKG_VERSION")) {
+            self.update_status = UpdateUiStatus::Checking;
+        }
+    }
+
+    fn start_update_download(&mut self) {
+        let Some(update) = self.available_update.clone() else {
+            return;
+        };
+        let dest_dir = AppConfig::default_updates_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("petxcursor-updates"));
+        if self
+            .update_worker
+            .start_download(env!("CARGO_PKG_VERSION"), dest_dir)
+        {
+            self.update_status = UpdateUiStatus::Downloading {
+                version: update.version,
+            };
+        }
+    }
+
+    fn poll_update_worker(&mut self, ctx: &egui::Context) {
+        let events = self.update_worker.poll();
+        if events.is_empty() {
+            if self.update_worker.is_busy() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            return;
+        }
+        for event in events {
+            match event {
+                UpdateEvent::Check(Ok(UpdateCheckResult::UpToDate { latest_version })) => {
+                    self.available_update = None;
+                    self.update_status = UpdateUiStatus::UpToDate { latest_version };
+                }
+                UpdateEvent::Check(Ok(UpdateCheckResult::Available(update))) => {
+                    self.update_status = UpdateUiStatus::Available {
+                        version: update.version.clone(),
+                    };
+                    self.available_update = Some(update);
+                }
+                UpdateEvent::Check(Ok(UpdateCheckResult::NoPlatformAsset {
+                    latest_version,
+                    ..
+                })) => {
+                    self.available_update = None;
+                    self.update_status = UpdateUiStatus::NoPlatformAsset { latest_version };
+                }
+                UpdateEvent::Check(Err(err)) => {
+                    if let Some(downloaded) = &self.downloaded_update {
+                        self.update_status = UpdateUiStatus::Downloaded {
+                            version: downloaded.version.clone(),
+                            path: downloaded.path.clone(),
+                        };
+                    } else {
+                        self.update_status = UpdateUiStatus::Failed {
+                            message: err.to_string(),
+                        };
+                    }
+                }
+                UpdateEvent::Download(Ok(downloaded)) => {
+                    reveal_in_file_manager(&downloaded.path);
+                    self.update_status = UpdateUiStatus::Downloaded {
+                        version: downloaded.version.clone(),
+                        path: downloaded.path.clone(),
+                    };
+                    self.downloaded_update = Some(downloaded);
+                }
+                UpdateEvent::Download(Err(err)) => {
+                    self.update_status = UpdateUiStatus::Failed {
+                        message: err.to_string(),
+                    };
+                }
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn process_incoming_ipc(&mut self, ctx: &egui::Context) {
@@ -1644,6 +1747,68 @@ impl SettingsApp {
                                 );
                             });
 
+                            ui.add_space(8.0);
+                            if toggle_row(
+                                ui,
+                                lang.t("自动检查更新", "Automatically check for updates"),
+                                &mut self.config.auto_check_updates,
+                            ) {
+                                changed_immediate = true;
+                            }
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(update_status_label(&self.update_status, lang))
+                                    .size(13.0)
+                                    .color(palette::INK_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let busy = self.update_worker.is_busy();
+                                if compact_pill_button(
+                                    ui,
+                                    lang.t("检查更新", "Check for updates"),
+                                    false,
+                                )
+                                .clicked()
+                                    && !busy
+                                {
+                                    self.start_update_check();
+                                }
+                                if self.available_update.is_some()
+                                    && compact_pill_button(
+                                        ui,
+                                        lang.t("下载更新", "Download update"),
+                                        true,
+                                    )
+                                    .clicked()
+                                    && !busy
+                                {
+                                    self.start_update_download();
+                                }
+                                if let Some(downloaded) = &self.downloaded_update {
+                                    if compact_pill_button(
+                                        ui,
+                                        lang.t("打开下载文件", "Show downloaded file"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        reveal_in_file_manager(&downloaded.path);
+                                    }
+                                }
+                                if compact_pill_button(
+                                    ui,
+                                    lang.t("打开发布页", "Open releases"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    open_releases_page();
+                                }
+                            });
+
                             ui.add_space(24.0);
                         },
                     );
@@ -2265,6 +2430,10 @@ impl SettingsApp {
 impl eframe::App for SettingsApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_incoming_ipc(ctx);
+        self.poll_update_worker(ctx);
+        if matches!(self.update_status, UpdateUiStatus::Idle) && self.config.auto_check_updates {
+            self.start_update_check();
+        }
         self.sync_window_app_icon_if_changed(ctx);
 
         let current_lang = self.lang();
@@ -2343,6 +2512,64 @@ impl eframe::App for SettingsApp {
             }
         }
         info!("petxcursor --settings subprocess exiting cleanly");
+    }
+}
+
+fn update_status_label(status: &UpdateUiStatus, lang: Lang) -> String {
+    match status {
+        UpdateUiStatus::Idle => lang
+            .t(
+                "可检查 GitHub Releases，有新版本时下载对应平台安装包。",
+                "Check GitHub Releases and download the matching platform archive.",
+            )
+            .to_string(),
+        UpdateUiStatus::Checking => lang
+            .t("正在检查 GitHub Releases...", "Checking GitHub Releases...")
+            .to_string(),
+        UpdateUiStatus::UpToDate { latest_version } => {
+            if lang.is_zh() {
+                format!("已是最新版本（v{latest_version}）。")
+            } else {
+                format!("You're up to date (v{latest_version}).")
+            }
+        }
+        UpdateUiStatus::Available { version } => {
+            if lang.is_zh() {
+                format!("发现新版本 v{version}，可以下载对应平台的安装包。")
+            } else {
+                format!("Version v{version} is available to download.")
+            }
+        }
+        UpdateUiStatus::NoPlatformAsset { latest_version } => {
+            if lang.is_zh() {
+                format!("发现新版本 v{latest_version}，但当前平台没有对应安装包。")
+            } else {
+                format!(
+                    "Version v{latest_version} is available, but no archive matches this platform."
+                )
+            }
+        }
+        UpdateUiStatus::Downloading { version } => {
+            if lang.is_zh() {
+                format!("正在下载并校验 v{version}...")
+            } else {
+                format!("Downloading and verifying v{version}...")
+            }
+        }
+        UpdateUiStatus::Downloaded { version, path } => {
+            if lang.is_zh() {
+                format!("已下载 v{version}：{}", path.display())
+            } else {
+                format!("Downloaded v{version}: {}", path.display())
+            }
+        }
+        UpdateUiStatus::Failed { message } => {
+            if lang.is_zh() {
+                format!("更新失败：{message}")
+            } else {
+                format!("Update failed: {message}")
+            }
+        }
     }
 }
 

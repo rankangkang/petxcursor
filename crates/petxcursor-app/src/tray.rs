@@ -18,6 +18,9 @@ pub enum TrayCommand {
     SelectAppIcon(Option<String>),
     ExportTemplate,
     OpenLogsDir,
+    CheckUpdates,
+    DownloadUpdate,
+    OpenDownloadedUpdate,
     Quit,
 }
 
@@ -33,6 +36,9 @@ pub struct TrayStateSnapshot<'a> {
     pub sound_enabled: bool,
     pub hotkey_label: &'a str,
     pub language: Language,
+    pub update_available_version: Option<&'a str>,
+    pub update_busy: bool,
+    pub update_downloaded: bool,
 }
 
 /// Manages the native macOS menu bar / Windows system tray icon and its `muda` menu.
@@ -52,6 +58,9 @@ pub struct TrayController {
     app_icon_items: Vec<(String, CheckMenuItem)>,
     export_id: MenuId,
     open_logs_id: MenuId,
+    check_updates_id: MenuId,
+    download_update_id: Option<MenuId>,
+    open_downloaded_id: Option<MenuId>,
     quit_id: MenuId,
 }
 
@@ -70,6 +79,9 @@ struct BuiltTrayMenu {
     app_icon_items: Vec<(String, CheckMenuItem)>,
     export_id: MenuId,
     open_logs_id: MenuId,
+    check_updates_id: MenuId,
+    download_update_id: Option<MenuId>,
+    open_downloaded_id: Option<MenuId>,
     quit_id: MenuId,
 }
 
@@ -114,6 +126,9 @@ impl TrayController {
             app_icon_items: built.app_icon_items,
             export_id: built.export_id,
             open_logs_id: built.open_logs_id,
+            check_updates_id: built.check_updates_id,
+            download_update_id: built.download_update_id,
+            open_downloaded_id: built.open_downloaded_id,
             quit_id: built.quit_id,
         })
     }
@@ -140,6 +155,9 @@ impl TrayController {
         self.app_icon_items = built.app_icon_items;
         self.export_id = built.export_id;
         self.open_logs_id = built.open_logs_id;
+        self.check_updates_id = built.check_updates_id;
+        self.download_update_id = built.download_update_id;
+        self.open_downloaded_id = built.open_downloaded_id;
         self.quit_id = built.quit_id;
         let tip = format_tooltip(state, self.lang, &self.pack_items);
         let _ = self.tray_icon.set_tooltip(Some(tip));
@@ -181,6 +199,12 @@ impl TrayController {
                 commands.push(TrayCommand::ExportTemplate);
             } else if event.id == self.open_logs_id {
                 commands.push(TrayCommand::OpenLogsDir);
+            } else if event.id == self.check_updates_id {
+                commands.push(TrayCommand::CheckUpdates);
+            } else if self.download_update_id.as_ref() == Some(&event.id) {
+                commands.push(TrayCommand::DownloadUpdate);
+            } else if self.open_downloaded_id.as_ref() == Some(&event.id) {
+                commands.push(TrayCommand::OpenDownloadedUpdate);
             } else if event.id == self.quit_id {
                 commands.push(TrayCommand::Quit);
             } else if event.id == *self.app_icon_follow_item.id() {
@@ -319,11 +343,37 @@ fn build_tray_menu(
         None,
     );
     let open_logs_item = MenuItem::new(lang.t("打开日志目录", "Open Logs Folder"), true, None);
+    let check_updates_label = if state.update_busy {
+        lang.t("正在检查更新...", "Checking for Updates...")
+    } else {
+        lang.t("检查更新...", "Check for Updates...")
+    };
+    let check_updates_item = MenuItem::new(check_updates_label, !state.update_busy, None);
+    let download_update_item = state.update_available_version.map(|version| {
+        let label = if lang.is_zh() {
+            format!("下载更新 v{version}...")
+        } else {
+            format!("Download Update v{version}...")
+        };
+        MenuItem::new(label, !state.update_busy, None)
+    });
+    let open_downloaded_item = if state.update_downloaded {
+        Some(MenuItem::new(
+            lang.t("打开已下载的更新", "Open Downloaded Update"),
+            true,
+            None,
+        ))
+    } else {
+        None
+    };
     let quit_item = MenuItem::new(lang.t("退出 petxcursor", "Quit petxcursor"), true, None);
 
     let settings_id = settings_item.id().clone();
     let export_id = export_item.id().clone();
     let open_logs_id = open_logs_item.id().clone();
+    let check_updates_id = check_updates_item.id().clone();
+    let download_update_id = download_update_item.as_ref().map(|item| item.id().clone());
+    let open_downloaded_id = open_downloaded_item.as_ref().map(|item| item.id().clone());
     let quit_id = quit_item.id().clone();
 
     menu.append(&header_item).map_err(|e| e.to_string())?;
@@ -359,6 +409,16 @@ fn build_tray_menu(
     menu.append(&open_logs_item).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
+    menu.append(&check_updates_item)
+        .map_err(|e| e.to_string())?;
+    if let Some(item) = &download_update_item {
+        menu.append(item).map_err(|e| e.to_string())?;
+    }
+    if let Some(item) = &open_downloaded_item {
+        menu.append(item).map_err(|e| e.to_string())?;
+    }
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
     menu.append(&quit_item).map_err(|e| e.to_string())?;
 
     Ok(BuiltTrayMenu {
@@ -376,6 +436,9 @@ fn build_tray_menu(
         app_icon_items,
         export_id,
         open_logs_id,
+        check_updates_id,
+        download_update_id,
+        open_downloaded_id,
         quit_id,
     })
 }

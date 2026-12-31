@@ -32,6 +32,7 @@ rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] 
 rodio = { version = "0.20.1", default-features = false, features = ["symphonia-wav", "symphonia-vorbis", "symphonia-mp3"] }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.135"
+sha2 = "0.11.3"
 tempfile = "=3.15.0"
 thiserror = "2.0.18"
 tiny-skia = "=0.11.4"

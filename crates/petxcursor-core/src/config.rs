@@ -185,6 +185,10 @@ pub struct AppConfig {
     pub text_auto_shrink: bool,
     #[serde(default = "default_text_shrink_scale")]
     pub text_shrink_scale: f32,
+    /// When `true`, the resident process checks GitHub Releases shortly after launch
+    /// and periodically thereafter. Manual checks remain available when disabled.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 #[inline]
@@ -244,6 +248,7 @@ impl Default for AppConfig {
             occlusion_on_rest: false,
             text_auto_shrink: true,
             text_shrink_scale: 0.62,
+            auto_check_updates: true,
         }
     }
 }
@@ -406,6 +411,12 @@ impl AppConfig {
         ProjectDirs::from("io", "petxcursor", "petxcursor")
             .map(|dirs| dirs.data_local_dir().join("packs"))
     }
+
+    /// Returns the directory used to store downloaded GitHub Release archives.
+    pub fn default_updates_dir() -> Option<PathBuf> {
+        ProjectDirs::from("io", "petxcursor", "petxcursor")
+            .map(|dirs| dirs.data_local_dir().join("updates"))
+    }
 }
 
 #[inline]
@@ -487,6 +498,7 @@ mod tests {
         assert_eq!(loaded.pointer_style, PointerStyle::System);
         assert_eq!(loaded.pointer_scale, 1.0);
         assert!(loaded.pointer_semantic_morph);
+        assert!(loaded.auto_check_updates);
 
         let mut cfg = AppConfig {
             follow_distance: 99.0,

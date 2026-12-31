@@ -11,6 +11,7 @@ pub mod pointer_physics;
 pub mod pose;
 pub mod recovery;
 pub mod state_machine;
+pub mod update;
 
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_8, PI};
