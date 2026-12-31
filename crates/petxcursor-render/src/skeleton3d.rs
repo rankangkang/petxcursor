@@ -46,9 +46,9 @@ impl SpeciesRig {
     pub const fn skull_radii(self) -> [f64; 3] {
         match self {
             Self::Cat => SKULL_RADII,
-            // Soft round mochi puppy dome (slightly wider cheeks, cute plush proportions)
-            Self::Shiba => [25.2, 21.0, 21.2],
-            Self::Mameshiba => [25.6, 21.5, 21.6],
+            // Rounder puppy dome: taller crown so the forehead arcs between the ears.
+            Self::Shiba => [25.0, 23.4, 21.8],
+            Self::Mameshiba => [25.4, 23.6, 22.0],
         }
     }
 
@@ -65,8 +65,8 @@ impl SpeciesRig {
     pub const fn ear_height(self) -> f64 {
         match self {
             Self::Cat => EAR_HEIGHT,
-            Self::Shiba => 12.6,
-            Self::Mameshiba => 12.0,
+            Self::Shiba => 11.6,
+            Self::Mameshiba => 11.0,
         }
     }
 
@@ -97,8 +97,8 @@ impl SpeciesRig {
     pub const fn tail_len(self) -> f64 {
         match self {
             Self::Cat => TAIL_LEN,
-            Self::Shiba => 48.5,
-            Self::Mameshiba => 47.5,
+            Self::Shiba => 46.0,
+            Self::Mameshiba => 45.0,
         }
     }
 }
@@ -401,6 +401,63 @@ pub struct ProjectedPt {
     pub depth: f64,
 }
 
+/// Pitch the solved Shiba curl around its root so the 22° preview keeps the ring
+/// under the crown. Segment lengths stay intact; only the carry angle changes.
+fn tuck_shiba_tail_under_crown(
+    tail: &mut [Vec3; TAIL_SEGMENTS + 1],
+    profile: RigProfile,
+    crown: Vec3,
+) {
+    let crown_proj = project_22(crown);
+    if crown_proj.y >= -47.0 {
+        return;
+    }
+    let margin = 0.85;
+    let clearance = |pts: &[Vec3; TAIL_SEGMENTS + 1]| -> f64 {
+        let mut worst = f64::INFINITY;
+        for (i, pt) in pts.iter().enumerate().skip(2) {
+            let r = tail_radius_for_profile(profile, i as f64);
+            let surf = project_22(*pt).y - r * COS_ELEV;
+            worst = worst.min(surf - crown_proj.y);
+        }
+        worst
+    };
+    if clearance(tail) >= margin {
+        return;
+    }
+
+    let pitched = |angle: f64| -> [Vec3; TAIL_SEGMENTS + 1] {
+        let mut out = *tail;
+        let origin = out[0];
+        let c = angle.cos();
+        let s = angle.sin();
+        for pt in out.iter_mut().skip(1) {
+            let dy = pt.y - origin.y;
+            let dz = pt.z - origin.z;
+            pt.y = origin.y + dy * c - dz * s;
+            pt.z = origin.z + dy * s + dz * c;
+        }
+        out
+    };
+
+    // Positive pitch drops the upright curl backward/down in the sagittal plane.
+    let mut lo = 0.0;
+    let mut hi = 0.72;
+    if clearance(&pitched(hi)) < margin {
+        *tail = pitched(hi);
+        return;
+    }
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        if clearance(&pitched(mid)) >= margin {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    *tail = pitched(hi);
+}
+
 #[inline]
 pub fn project_22(p: Vec3) -> ProjectedPt {
     ProjectedPt {
@@ -546,18 +603,18 @@ pub fn eval_ear_slice_for_profile(
             // skull so the forehead dome shows in profile (distinct from tall sharp cat ears!).
             let h = profile.ear_height;
             let u = (d / (h + 4.5)).min(1.0);
-            let o = 2.0 + ear_taper(d * 1.18, 9.2, 1.75);
-            let i = 2.0 + ear_taper(d * 1.18, 10.6, 1.55);
-            let th = 1.4 + ear_taper(d * 1.18, 6.4, 1.5);
+            let o = 2.3 + ear_taper(d * 1.14, 8.8, 1.58);
+            let i = 2.2 + ear_taper(d * 1.14, 10.2, 1.42);
+            let th = 1.7 + ear_taper(d * 1.14, 6.6, 1.38);
             let k = smoothstep_f64(-24.0, -6.0, -d);
-            let out_splay = (1.0 - u) * 1.8;
+            let out_splay = (1.0 - u) * 2.1;
             (
                 o,
                 i,
                 th,
-                16.2 + out_splay + (o - i) * 0.40,
-                31.2 - d,
-                -1.4 - 0.03 * d,
+                16.6 + out_splay + (o - i) * 0.38,
+                30.4 - d,
+                -1.3 - 0.025 * d,
                 14.0,
                 13.5,
                 0.6,
@@ -1129,7 +1186,7 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
         // Spirited forward-swept Shiba curl when walking/standing so the tail sweeps
         // smoothly out of the rump curve with zero flat shelf; lifts slightly clear & to the side
         // when sitting so the curled ring rests neatly on the back in Rear, Side & 3/4 views!
-        let awake_lift = mix_f64(1.38, 1.12, up) + (tail_pose.lift - 0.5) * 0.14;
+        let awake_lift = mix_f64(1.36, 1.12, up) + (tail_pose.lift - 0.5) * 0.12;
         mix_f64(awake_lift, 0.02, sleep_relax)
     } else if is_pom {
         let gentle = mix_f64(1.15, 0.82, up);
@@ -1171,7 +1228,7 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
         // curled ring reads cleanly instead of flattening into the butt!
         pelvis_l
             .add_scaled(spine_dir, mix_f64(-8.4, -3.6, up))
-            .add_scaled(fwd_flat, mix_f64(-3.6, -15.6, up))
+            .add_scaled(fwd_flat, mix_f64(-0.6, -13.4, up))
             .add_scaled(back_l, mix_f64(4.4, 5.2, up))
     } else if is_pom && profile.archetype == RigArchetype::Critter {
         let rump_r = mix_f64(15.0, 18.5, up)
@@ -1212,7 +1269,7 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
     let curl_up_total = if is_shiba {
         // Compact plush Shiba "makio" (巻尾) arching straight up and curling forward, then
         // gradually sweeping onto the dog's right flank so its rounded tip rests ON the back.
-        mix_f64(3.15, 0.06, sleep_relax)
+        mix_f64(3.12, 0.06, sleep_relax)
     } else if is_pom {
         (tail_pose.curl_up * 0.08).clamp(-0.18, 0.18)
     } else {
@@ -1312,6 +1369,13 @@ pub fn solve_skeleton_for_profile(pose: &CatPose, profile: RigProfile) -> Solved
         hx_dir = nx / nlen;
         hz_dir = nz / nlen;
         tail[idx] = cur_pt;
+    }
+    if is_shiba && sleep_relax < 0.40 {
+        tuck_shiba_tail_under_crown(
+            &mut tail,
+            profile,
+            head_pt(0.0, profile.skull_radii[1], 0.0),
+        );
     }
     if profile.tail_shape == TailShape::None {
         tail.fill(xf.pt(pelvis_l));
@@ -1660,5 +1724,42 @@ mod tests {
         let solved = solve_skeleton_for_profile(&pose, critter);
         assert!(solved.tail[0].z < solved.pelvis.z - 15.0);
         assert!(solved.tail[TAIL_SEGMENTS].z < solved.pelvis.z - 25.0);
+    }
+
+    #[test]
+    fn shiba_idle_tail_keeps_segment_lengths_and_stays_under_the_crown() {
+        let profile = RigProfile::from_species(SpeciesRig::Shiba);
+        let pose = CatPose::default();
+        let solved = solve_skeleton_for_profile(&pose, profile);
+        let rest = profile.tail_len / TAIL_SEGMENTS as f64;
+        for i in 1..=TAIL_SEGMENTS {
+            let delta = solved.tail[i].sub(solved.tail[i - 1]);
+            assert!(
+                (delta.len() - rest).abs() < 1e-6,
+                "segment {i} length {} != {rest}",
+                delta.len()
+            );
+        }
+        let crown = project_22(solved.head_pt(0.0, profile.skull_radii[1], 0.0));
+        let mut highest_surf = f64::INFINITY;
+        for (i, pt) in solved.tail.iter().enumerate().skip(2) {
+            let r = tail_radius_for_profile(profile, i as f64);
+            highest_surf = highest_surf.min(project_22(*pt).y - r * COS_ELEV);
+        }
+        assert!(
+            highest_surf - crown.y >= 0.8,
+            "projected tail rim {highest_surf} clears crown {}",
+            crown.y
+        );
+        let max_tail_y = solved
+            .tail
+            .iter()
+            .map(|pt| pt.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let crown_y = solved.head_pt(0.0, profile.skull_radii[1], 0.0).y;
+        assert!(
+            max_tail_y < crown_y,
+            "3D tail {max_tail_y} vs crown {crown_y}"
+        );
     }
 }
