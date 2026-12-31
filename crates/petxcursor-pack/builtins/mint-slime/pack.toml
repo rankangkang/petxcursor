@@ -1,0 +1,68 @@
+# Built-in PetPack v2: bouncy legless mint slime with glossy highlight and animated leaf sprout.
+schema_version = 2
+
+[meta]
+id = "builtin-mint-slime"
+name = "Mint Slime"
+name_zh = "薄荷史莱姆"
+author = "petxcursor"
+version = "1.0.0"
+license = "MIT"
+
+[rig]
+preset = "hamster"
+voice = "squeak"
+archetype = "floater"
+walk_stance = "bounce"
+pattern = "solid"
+fur = "#78E6CF"
+rim = "#2C9E8A"
+eye = "#173E3A"
+lid = "#173E3A"
+pupil = "#FFFFFF"
+nose = "#2C9E8A"
+mouth = "#1D655C"
+secondary = "#B8F6E8"
+tertiary = "#4BC6AE"
+cheek_blush = "#F5A0AA"
+has_muzzle = false
+torso_pear = 0.72
+body_chub = 1.10
+skull_radii = [24.0, 20.0, 21.5]
+head_scale = 0.96
+
+[rig.face]
+eye_az = 0.44
+eye_el = 0.10
+nose_style = "none"
+mouth_el = -0.25
+whiskers = false
+
+[[rig.parts]]
+bone = "head"
+mode = "solid"
+shape = "capsule_chain"
+pos = [1.6, 18.5, 0.0]
+radii = [3.4, 5.4, 3.0]
+end = [10.0, 32.0, 1.0]
+end_scale = 0.25
+segments = 4
+color = "#43C86E"
+rim = "#247E47"
+mirror_x = true
+
+[rig.parts.motion]
+freq = 1.8
+phase_offset = 0.3
+sway = [0.6, 1.0, 0.4]
+flap = [0.8, 1.8, 0.5]
+speed_gain = 1.2
+anti_phase = false
+
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+color = "#F4FFFBCF"
+pos = [-0.36, 0.42, 0.78]
+radii = [0.24, 0.16, 0.18]
+softness = 0.10

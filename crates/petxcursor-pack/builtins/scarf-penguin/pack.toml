@@ -1,0 +1,157 @@
+# Built-in PetPack v2: upright egg-shaped penguin with a red scarf, vertical oval eyes, and yellow feet.
+schema_version = 2
+
+[meta]
+id = "builtin-scarf-penguin"
+name = "Scarf Penguin"
+name_zh = "围巾企鹅"
+author = "petxcursor"
+version = "1.0.0"
+license = "MIT"
+
+[rig]
+preset = "hamster"
+voice = "squeak"
+archetype = "critter"
+walk_stance = "biped"
+torso_shape = "egg"
+pattern = "solid"
+ear_shape = "none"
+tail_shape = "none"
+fur = "#0D0E12"
+rim = "#33363F"
+eye = "#FFFFFF"
+lid = "#FFFFFF"
+pupil = "#0A0A0D"
+nose = "#F9AE08"
+mouth = "#8A1D24"
+cheek_blush = "#F2A6A000"
+skull_radii = [19.4, 21.0, 19.6]
+head_scale = 0.94
+body_chub = 1.18
+cheek_puff = 0.0
+torso_pear = 0.28
+leg_scale = 0.44
+hide_front_limbs = true
+eye_r = 4.2
+eye_w = 2.0
+
+[rig.face]
+eye_az = 0.25
+eye_el = 0.34
+eye_style = "cartoon"
+eye_aspect = 1.48
+nose_style = "none"
+nose_scale = 1.0
+mouth_el = -0.25
+whiskers = false
+
+# Wide smooth golden-yellow beak centered cleanly below the vertical oval eyes.
+[[rig.parts]]
+bone = "head"
+mode = "solid"
+shape = "ellipsoid"
+pos = [0.0, -0.4, 19.2]
+radii = [10.6, 2.7, 5.8]
+color = "#F9AE08"
+rim = "#C27C04"
+
+# Horizontal red scarf band wrapping 360 degrees below the beak.
+[[rig.parts]]
+bone = "chest"
+mode = "solid"
+shape = "ellipsoid"
+pos = [0.0, 1.2, 0.0]
+radii = [22.4, 7.5, 22.2]
+color = "#EA1C26"
+rim = "#991018"
+
+# Short red scarf tab hanging on the viewer's left against the upper white belly.
+[[rig.parts]]
+bone = "chest"
+mode = "solid"
+shape = "capsule_chain"
+pos = [-8.6, -1.6, 20.4]
+end = [-8.6, -9.8, 20.8]
+radii = [4.6, 2.6, 1.9]
+end_scale = 0.98
+segments = 3
+color = "#EA1C26"
+rim = "#991018"
+
+[rig.parts.motion]
+freq = 1.4
+phase_offset = 0.4
+sway = [0.18, 0.08, 0.08]
+flap = [0.4, 0.1, 0.2]
+speed_gain = 0.9
+anti_phase = false
+
+# Tapered black flippers below the red scarf with cheerful waddle motion.
+[[rig.parts]]
+bone = "chest"
+mode = "solid"
+shape = "capsule_chain"
+pos = [19.2, -3.4, 0.6]
+end = [26.8, -14.2, 0.2]
+radii = [3.1, 4.8, 3.6]
+end_scale = 0.30
+segments = 5
+color = "#0D0E12"
+rim = "#33363F"
+mirror_x = true
+
+[rig.parts.motion]
+freq = 1.6
+phase_offset = 0.0
+sway = [0.0, 0.28, 0.18]
+flap = [1.4, 1.5, 0.4]
+speed_gain = 1.15
+anti_phase = false
+
+# Subtle penguin tail flick at the lower back.
+[[rig.parts]]
+bone = "pelvis"
+mode = "fused"
+shape = "ellipsoid"
+pos = [0.0, -7.0, -15.5]
+radii = [6.8, 4.4, 7.0]
+melt = 4.2
+
+# Flat golden-yellow webbed feet under the bottom edge.
+[[rig.parts]]
+bone = "leg_bl"
+mode = "solid"
+shape = "ellipsoid"
+pos = [2.6, 2.0, 13.0]
+radii = [7.0, 9.2, 2.7]
+color = "#F9AE08"
+rim = "#C27C04"
+
+[[rig.parts]]
+bone = "leg_br"
+mode = "solid"
+shape = "ellipsoid"
+pos = [-2.6, 2.0, 13.0]
+radii = [7.0, 9.2, 2.7]
+color = "#F9AE08"
+rim = "#C27C04"
+
+# Smooth C1-continuous pure-white egg belly (pos.z = 0.0 avoids any seam at the pelvis boundary).
+[[rig.markings]]
+target = "body"
+shape = "ellipsoid"
+color = "#FFFFFF"
+pos = [0.0, -1.12, 0.0]
+radii = [0.82, 0.88, 0.92]
+softness = 0.035
+
+# Match hind leg stubs to golden yellow so feet blend seamlessly during waddling.
+[[rig.markings]]
+target = "legs"
+shape = "band"
+color = "#F9AE08"
+axis = "y"
+min = 0.0
+max = 1.5
+softness = 0.05

@@ -1,7 +1,7 @@
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use petxcursor_core::blacklist::AutoPauseReason;
 use petxcursor_core::config::{CursorMode, Language, PointerStyle, ResolvedLanguage};
-use petxcursor_pack::{list_all_pack_summaries, PackSummary};
+use petxcursor_pack::{is_builtin_v2_pack_id, list_all_pack_summaries, PackSummary};
 use petxcursor_platform::detect_system_language_is_zh;
 use petxcursor_render::{pixmap_to_straight_rgba, render_paw_mark_pixmap};
 use std::path::Path;
@@ -336,7 +336,20 @@ fn build_tray_menu(
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
     menu.append(&pets_header).map_err(|e| e.to_string())?;
-    for (_, _, item) in &pack_items {
+    let mut prev_group = 0u8;
+    for (id, _, item) in &pack_items {
+        let group = if is_builtin_v2_pack_id(id) {
+            1
+        } else if packs.iter().any(|p| p.meta.id == *id && p.builtin) {
+            0
+        } else {
+            2
+        };
+        if !pack_items.is_empty() && group != prev_group {
+            menu.append(&PredefinedMenuItem::separator())
+                .map_err(|e| e.to_string())?;
+        }
+        prev_group = group;
         menu.append(item).map_err(|e| e.to_string())?;
     }
     menu.append(&PredefinedMenuItem::separator())

@@ -1,0 +1,47 @@
+# Built-in PetPack v2: plump golden hamster with upright idle and scurrying walk stances.
+schema_version = 2
+
+[meta]
+id = "builtin-golden-hamster"
+name = "Golden Hamster"
+name_zh = "金丝熊"
+author = "petxcursor"
+version = "1.0.0"
+license = "MIT"
+
+[rig]
+preset = "hamster"
+voice = "squeak"
+archetype = "critter"
+walk_stance = "scurry"
+pattern = "urajiro"
+
+skull_radii = [26.5, 21.5, 22.0]
+head_scale = 0.88
+body_chub = 1.18
+leg_plump = 1.1
+ear_shape = "round"
+ear_height = 8.8
+tail_shape = "pom"
+tail_len = 9.5
+tail_r0 = 4.2
+tail_r1 = 4.6
+cheek_puff = 0.9
+torso_pear = 0.55
+leg_scale = 0.58
+
+fur = "#D99242"
+rim = "#9A5B22"
+secondary = "#FAF1E2"
+inner_ear = "#F0C4BE"
+nose = "#E9969D"
+mouth = "#9B3D49"
+cheek_blush = "#F2A6A0"
+
+[rig.face]
+eye_az = 0.485
+eye_el = 0.12
+nose_style = "default"
+nose_scale = 1.0
+mouth_el = -0.34
+whiskers = false

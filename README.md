@@ -5,7 +5,7 @@
 
   <p>
     <strong>A tiny, zero-GPU desktop pet &amp; cursor companion for macOS and Windows.</strong><br />
-    An independent <strong>Rust + <code>egui</code></strong> edition inspired by <a href="https://play.catcursor.space/">Cat Cursor</a>, with native transparent overlays, on-demand settings memory, and 6 adorable 3D companions.
+    An independent <strong>Rust + <code>egui</code></strong> edition inspired by <a href="https://play.catcursor.space/">Cat Cursor</a>, with native transparent overlays, on-demand settings memory, and 10 adorable 3D companions.
   </p>
 
   <p>
@@ -29,7 +29,7 @@
     <a href="#highlights">Highlights</a> &middot;
     <a href="#pointer-styles">Pointers</a> &middot;
     <a href="#quick-start">Quick Start</a> &middot;
-    <a href="#custom-petpacks">PetPack v1</a> &middot;
+    <a href="#custom-petpacks">PetPack v1/v2</a> &middot;
     <a href="#architecture">Architecture</a> &middot;
     <a href="#acknowledgements">Acknowledgements</a>
   </p>
@@ -48,7 +48,7 @@
 
 ## Meet the Pets
 
-Six zero-copyright companions ship built in &mdash; four cats and two shiba inu &mdash; each with coat-tuned synthesized vocal cues. You can also pick **any** pet as your Dock / Finder / window app icon independently from the one following your cursor.
+Ten 3D companions ship built in &mdash; six classic pets (four cats and two shiba inu) plus four PetPack v2 critters &amp; floaters (**Golden Hamster** `builtin-golden-hamster`, **Scarf Penguin** `builtin-scarf-penguin`, **Snow Ghost** `builtin-snow-ghost`, and **Mint Slime** `builtin-mint-slime`) &mdash; each with species-tuned synthesized vocal cues. You can also pick **any** pet as your Dock / Finder / window app icon independently from the one following your cursor.
 
 <div align="center">
   <table>
@@ -87,7 +87,7 @@ Six zero-copyright companions ship built in &mdash; four cats and two shiba inu 
   </table>
 </div>
 
-> Want your own character? Drop a custom `PetPack v1` folder or `.petpack` / `.zip` archive straight into **Settings &rarr; Packs**.
+> Want your own character? Drop a custom `PetPack v1`/`v2` folder or `.petpack` / `.zip` archive straight into **Settings &rarr; Packs**.
 
 ---
 
@@ -156,11 +156,19 @@ petxcursor --export-icon ./icon.png --pack builtin-calico-cat --size 512
 
 ## Custom PetPacks
 
-Export a ready-to-edit **PetPack v1** template from any built-in pack and customize the sprites or sounds:
+Export a ready-to-edit **PetPack v1/v2** template from any built-in pack (v2 built-ins export a clean `pack.toml`; classic pets also include sprites and an icon):
 
 ```bash
 cargo run -p petxcursor-app -- --export-template ./my-cat-pack --pack builtin-orange-cat
 ```
+
+**PetPack v1 &amp; v2** also support zero-art 3D procedural packs directly in `pack.toml`: `quadruped`, `critter`, and `floater` archetypes with composable parts, 3D markings, custom faces, and secondary motion. Before packaging, render and inspect all four offline verification sheets:
+
+```bash
+cargo run -p petxcursor-app -- --preview-rig .agents/skills/create-petpack/examples/scarf-penguin-v2 --out ./rig-preview
+```
+
+`--preview-rig` writes `turntable-idle.png`, `turntable-walk.png`, `poses-sheet.png`, and `silhouette-compare.png`.
 
 > **Build with AI:** This repo includes the [`create-petpack`](.agents/skills/create-petpack/SKILL.md) agent skill (compatible with Antigravity, Codex, Claude Code, and other `SKILL.md`-based tools) plus a zero-dependency validator &amp; `.petpack` packager (`validate_and_package.py`).
 
@@ -181,7 +189,7 @@ Drag the resulting `.petpack` into **Settings &rarr; Packs**.
 
 ```text
 my-cat-pack/
-├── pack.toml            # Required manifest (schema_version = 1)
+├── pack.toml            # Required manifest (schema_version = 1 or 2)
 ├── icon.png             # Optional card / app-icon thumbnail
 ├── sprites/
 │   └── sheet.png        # PNG or WebP sprite sheet(s)
@@ -195,6 +203,7 @@ my-cat-pack/
 <summary><strong>Manifest rules, fallback chain &amp; import security limits</strong></summary>
 
 - **Minimal required animations**: Only `animations.idle` and `animations.walk` are mandatory. Any omitted action (`run`, `sit`, `stretch`, `lie_down`, `sleep`, `wake`, `paw_left`, `paw_right`, `paw_both`, `drag`, `roll`, `purr`, `fall`, `meow`) automatically degrades along the canonical fallback chain while preserving procedural effects.
+- **3D rig schema**: `schema_version = 1` remains the original quadruped rig; `schema_version = 2` adds `quadruped`/`critter`/`floater` archetypes, `[[rig.parts]]`, `[[rig.markings]]`, `[rig.face]`, and secondary motion. Both LODs are capped at `224` ellipsoids and `48` spans.
 - **Directional layouts**: `"1_flip"` (1 row with auto horizontal flip), `"2_lr"`, `"4_dir"`, `"8_dir"`.
 - **Security guards**: Import validation blocks path traversal, symlink escapes, zip bombs (`16 MiB` per entry / `64 MiB` per archive), oversized sheets (`4096 × 4096` max), and excessive memory budgets (`32M px` total), with bilingual error diagnostics.
 
@@ -221,7 +230,7 @@ flowchart LR
 | Crate | Responsibility |
 | :--- | :--- |
 | `petxcursor-core` | Following physics, 16-action state machine, cursor morph &amp; recovery guard, blacklist/fullscreen policy, atomic TOML config, IPC protocol. |
-| `petxcursor-pack` | `PetPack v1` manifest/archive loader with security guards, atlas cache, 6 built-in SDF-baked pets, icon renderer, template exporter. |
+| `petxcursor-pack` | `PetPack v1/v2` manifest/archive loader with security guards, atlas cache, 10 built-in pets (6 SDF-baked + 4 embedded v2 rigs), icon renderer, template exporter. |
 | `petxcursor-render` | Pure-CPU `tiny-skia` local compositor, procedural 3D rig &amp; coat renderer, studio squircle app-icon generator, anti-aliased cursor &amp; VFX. |
 | `petxcursor-platform` | Cross-platform traits (`PlatformOverlay`, `CursorController`, `InputSampler`, `ForegroundMonitor`, `Autostart`) with native macOS (`objc2`), Windows (`windows`), and `stub` backends. |
 | `petxcursor-settings` | On-demand `eframe + egui` studio UI (**Stage**, **Settings**, **Packs**) with live preview and drag-and-drop import. |
@@ -282,6 +291,8 @@ Pre-release tags (e.g. `v0.2.0-beta.1`, matching `Cargo.toml`) are automatically
 This project is an independent **Rust + `egui`** implementation inspired by [**Cat Cursor**](https://play.catcursor.space/) by **Bitan Paul** ([`@bitan_builds`](https://x.com/bitan_builds)).
 
 All respect and credit for the original concept, charm, and inspiration go to the original creator. If you enjoy the idea, please check out and support the official [Cat Cursor](https://play.catcursor.space/) project!
+
+The built-in **Scarf Penguin** (`builtin-scarf-penguin`) is an independent, non-official homage inspired by classic penguin mascot design conventions (including Tencent's [QQ Design Image Specification](https://qq.design/brand/BrandDesign/ImageSpecification/)). All rights to original brand characters belong to their respective owners.
 
 ---
 

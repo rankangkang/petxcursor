@@ -5,7 +5,8 @@ use petxcursor_core::config::{
     AppConfig, CursorMode, OcclusionFadeStyle, OcclusionMode, PointerStyle,
 };
 use petxcursor_core::controller::{
-    CatController, ClickRipple, ControllerTiming, OcclusionInput, PawSide, COS_ELEV,
+    ArchetypeMetrics, CatController, ClickRipple, ControllerTiming, OcclusionInput, PawSide,
+    COS_ELEV,
 };
 use petxcursor_core::cursor_morph::{CursorKind, CursorMorph};
 use petxcursor_core::motion::{MotionConfig, MotionStep, MotionTracker};
@@ -114,6 +115,8 @@ struct PresentedFrameKey {
 struct ProceduralFrameKey {
     style_hash: u64,
     pose_hash: u64,
+    anim_phase_millirad: i64,
+    speed_norm_bucket: u16,
     origin_x: i32,
     origin_y: i32,
     pet_local_x2: i32,
@@ -299,6 +302,17 @@ impl CompanionEngine {
 
         let target_initial = apply_offset(initial_cursor, config.offset);
         let mut cat_controller = CatController::new(target_initial, pet_scale);
+        let metrics = procedural_style.as_ref().map_or_else(
+            || ArchetypeMetrics::for_archetype(Default::default(), Default::default()),
+            |style| {
+                cat_controller.set_rig_shape(
+                    style.profile.archetype,
+                    style.profile.walk_stance,
+                    style.profile.torso_shape,
+                );
+                ArchetypeMetrics::for_archetype(style.profile.archetype, style.profile.walk_stance)
+            },
+        );
         cat_controller.set_timing(ctrl_timing);
         cat_controller.set_follow_tuning(config.follow_distance as f64, config.follow_speed as f64);
         cat_controller.set_follow_responsiveness(config.follow_responsiveness as f64);
@@ -308,8 +322,10 @@ impl CompanionEngine {
         if let Some(active) = pack_cache.active() {
             state_machine.set_one_shot_overrides(one_shot_overrides_from(active));
         }
-        let initial_body_center =
-            Vec2::new(target_initial.x, target_initial.y - 24.0 * pet_scale as f32);
+        let initial_body_center = Vec2::new(
+            target_initial.x,
+            target_initial.y - metrics.body_y_offset as f32 * pet_scale as f32,
+        );
         let mut pointer_physics = PointerPhysics::new();
         pointer_physics.reset(initial_cursor);
 
@@ -342,7 +358,7 @@ impl CompanionEngine {
             current_opacity: 1.0,
             current_shrink_mult: 1.0,
             last_body_center: initial_body_center,
-            last_body_radius: 32.0 * pet_scale as f32,
+            last_body_radius: metrics.body_radius as f32 * pet_scale as f32,
             last_petting_or_spinning: false,
             last_cursor_key: None,
             left_down_prev: false,
@@ -812,6 +828,13 @@ impl CompanionEngine {
         self.config.active_pack_id = actual_id.clone();
 
         self.procedural_style = ProceduralStyle::from_pack(&pack);
+        if let Some(style) = self.procedural_style.as_ref() {
+            self.cat_controller.set_rig_shape(
+                style.profile.archetype,
+                style.profile.walk_stance,
+                style.profile.torso_shape,
+            );
+        }
         let pet_scale = (pack.manifest.display.scale * self.config.scale).clamp(0.3, 4.0) as f64;
         self.cat_controller.set_scale(pet_scale);
         self.cat_controller
@@ -1091,7 +1114,7 @@ impl CompanionEngine {
             self.last_cursor_key = None;
         }
 
-        if let Some(style) = self.procedural_style {
+        if let Some(style) = self.procedural_style.clone() {
             return self.tick_procedural(
                 style,
                 input,
@@ -1474,9 +1497,20 @@ impl CompanionEngine {
             })
             .collect();
 
+        let animated_parts = style.has_part_motion();
         let key = ProceduralFrameKey {
             style_hash: style.cache_hash(),
             pose_hash: hash_procedural_pose(&tick_out.pose),
+            anim_phase_millirad: if animated_parts {
+                (tick_out.anim_phase * 1000.0).round() as i64
+            } else {
+                0
+            },
+            speed_norm_bucket: if animated_parts {
+                (tick_out.speed_norm * 10_000.0).round() as u16
+            } else {
+                0
+            },
             origin_x: screen_origin.x as i32,
             origin_y: screen_origin.y as i32,
             pet_local_x2: (pet_local.x * 2.0).round() as i32,
@@ -1568,6 +1602,8 @@ impl CompanionEngine {
                     && distant_alpha > 0.02)
                     .then_some((cursor_local, distant_alpha)),
                 click_ripples: local_ripples,
+                anim_phase: tick_out.anim_phase,
+                speed_norm: tick_out.speed_norm,
             };
 
             let pixmap = self
@@ -2734,6 +2770,72 @@ voice = "squeak"
             ),
         )
         .expect("write rig pack manifest");
+    }
+
+    #[test]
+    fn companion_engine_syncs_v2_archetype_on_load_and_pack_switch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let packs_dir = tmp.path();
+        let critter_dir = packs_dir.join("custom-v2-critter");
+        std::fs::create_dir_all(&critter_dir).expect("mkdir critter pack");
+        std::fs::write(
+            critter_dir.join("pack.toml"),
+            r#"schema_version = 2
+
+[meta]
+id = "custom-v2-critter"
+name = "Custom Critter"
+
+[rig]
+preset = "hamster"
+archetype = "critter"
+walk_stance = "biped"
+cheek_puff = 0.8
+torso_pear = 0.5
+leg_scale = 0.8
+"#,
+        )
+        .expect("write v2 critter manifest");
+
+        let cfg = AppConfig {
+            active_pack_id: "custom-v2-critter".to_string(),
+            ..Default::default()
+        };
+        let mut engine = CompanionEngine::new(cfg, Some(packs_dir), Vec2::new(400.0, 400.0));
+        assert_eq!(
+            engine.cat_controller.archetype(),
+            petxcursor_core::RigArchetype::Critter
+        );
+        assert_eq!(
+            engine.cat_controller.walk_stance(),
+            petxcursor_core::WalkStance::Biped
+        );
+
+        assert_eq!(
+            engine.select_pack(BUILTIN_BLACK_CAT_ID, Some(packs_dir)),
+            BUILTIN_BLACK_CAT_ID
+        );
+        assert_eq!(
+            engine.cat_controller.archetype(),
+            petxcursor_core::RigArchetype::Quadruped
+        );
+        assert_eq!(
+            engine.cat_controller.walk_stance(),
+            petxcursor_core::WalkStance::Scurry
+        );
+
+        assert_eq!(
+            engine.select_pack("custom-v2-critter", Some(packs_dir)),
+            "custom-v2-critter"
+        );
+        assert_eq!(
+            engine.cat_controller.archetype(),
+            petxcursor_core::RigArchetype::Critter
+        );
+        assert_eq!(
+            engine.cat_controller.walk_stance(),
+            petxcursor_core::WalkStance::Biped
+        );
     }
 
     #[test]

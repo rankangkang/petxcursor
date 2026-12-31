@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and optionally package a petxcursor PetPack v1 directory.
+"""Validate and optionally package a petxcursor PetPack v1/v2 directory.
 
 Uses Python 3.11+ standard library only (tomllib, zipfile, struct).
 """
@@ -21,11 +21,20 @@ if sys.version_info < (3, 11):
 
 import tomllib  # noqa: E402
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSIONS = {1, 2}
 MAX_SHEET_DIMENSION = 4096
 MAX_PACK_PIXELS = 32_000_000
 MAX_ENTRY_BYTES = 16 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ELLIPSOIDS = 224
+MAX_SPANS = 48
+MAX_PARTS = 16
+MAX_EXPANDED_PARTS = 24
+MAX_EXPANDED_PART_ELLIPSOIDS = 64
+MAX_MARKINGS = 16
+MAX_EXPANDED_MARKINGS = 24
+PART_MOTION_PHASE_LIMIT = 6.2832
+TAIL_SEGMENTS = 12
 
 BUILTIN_IDS = {
     "builtin-black-cat",
@@ -34,6 +43,10 @@ BUILTIN_IDS = {
     "builtin-calico-cat",
     "builtin-shiba-yellow",
     "builtin-shiba-black",
+    "builtin-golden-hamster",
+    "builtin-scarf-penguin",
+    "builtin-snow-ghost",
+    "builtin-mint-slime",
 }
 
 VALID_ACTIONS = {
@@ -58,9 +71,29 @@ VALID_ACTIONS = {
 
 VALID_RIG_PRESETS = {"cat", "shiba", "mameshiba", "hamster"}
 VALID_RIG_VOICES = {"cat", "dog", "squeak"}
-VALID_EAR_SHAPES = {"pointed", "shiba", "round", "long"}
+VALID_RIG_ARCHETYPES = {"quadruped", "critter", "floater"}
+VALID_WALK_STANCES = {"scurry", "biped", "float", "bounce"}
+VALID_TORSO_SHAPES = {"default", "egg"}
+VALID_EAR_SHAPES = {"pointed", "shiba", "round", "long", "none"}
 VALID_TAIL_SHAPES = {"cat", "shiba", "pom", "none"}
 VALID_COAT_PATTERNS = {"solid", "tabby", "tuxedo", "calico", "urajiro", "shiba_black"}
+VALID_NOSE_STYLES = {"default", "none", "button", "beak"}
+VALID_EYE_STYLES = {"default", "cartoon"}
+VALID_RIG_BONES = {
+    "head",
+    "chest",
+    "pelvis",
+    "tail",
+    "leg_fl",
+    "leg_fr",
+    "leg_bl",
+    "leg_br",
+}
+VALID_PART_MODES = {"fused", "solid"}
+VALID_PART_SHAPES = {"ellipsoid", "capsule_chain"}
+VALID_MARKING_TARGETS = {"head", "body", "tail", "legs"}
+VALID_MARKING_SHAPES = {"ellipsoid", "band"}
+VALID_MARKING_AXES = {"x", "y", "z"}
 
 RIG_NUMERIC_BOUNDS = {
     "head_scale": (0.55, 1.25),
@@ -87,7 +120,12 @@ RIG_COLOR_FIELDS = (
     "mouth",
     "cheek_blush",
 )
-RIG_BOOL_FIELDS = ("has_muzzle", "maro_dots")
+RIG_BOOL_FIELDS = ("has_muzzle", "maro_dots", "hide_front_limbs")
+RIG_V2_NUMERIC_BOUNDS = {
+    "cheek_puff": (0.0, 1.5),
+    "torso_pear": (0.0, 1.5),
+    "leg_scale": (0.35, 1.4),
+}
 RIG_KNOWN_FIELDS = {
     "preset",
     "voice",
@@ -98,6 +136,58 @@ RIG_KNOWN_FIELDS = {
     *RIG_NUMERIC_BOUNDS,
     *RIG_COLOR_FIELDS,
     *RIG_BOOL_FIELDS,
+    "archetype",
+    "walk_stance",
+    "torso_shape",
+    *RIG_V2_NUMERIC_BOUNDS,
+    "face",
+    "parts",
+    "markings",
+}
+FACE_KNOWN_FIELDS = {
+    "eye_az",
+    "eye_el",
+    "eye_style",
+    "eye_aspect",
+    "nose_style",
+    "nose_scale",
+    "mouth_el",
+    "whiskers",
+}
+PART_KNOWN_FIELDS = {
+    "bone",
+    "mode",
+    "shape",
+    "pos",
+    "radii",
+    "end",
+    "end_scale",
+    "segments",
+    "melt",
+    "color",
+    "rim",
+    "motion",
+    "mirror_x",
+}
+PART_MOTION_KNOWN_FIELDS = {
+    "freq",
+    "phase_offset",
+    "sway",
+    "flap",
+    "speed_gain",
+    "anti_phase",
+}
+MARKING_KNOWN_FIELDS = {
+    "target",
+    "shape",
+    "color",
+    "pos",
+    "radii",
+    "axis",
+    "min",
+    "max",
+    "softness",
+    "mirror_x",
 }
 RIG_DEFAULT_PATTERNS = {
     "cat": "solid",
@@ -110,6 +200,24 @@ RIG_DEFAULT_VOICES = {
     "shiba": "dog",
     "mameshiba": "dog",
     "hamster": "squeak",
+}
+RIG_DEFAULT_EAR_SHAPES = {
+    "cat": "pointed",
+    "shiba": "shiba",
+    "mameshiba": "shiba",
+    "hamster": "round",
+}
+RIG_DEFAULT_TAIL_SHAPES = {
+    "cat": "cat",
+    "shiba": "shiba",
+    "mameshiba": "shiba",
+    "hamster": "pom",
+}
+RIG_DEFAULT_MUZZLE = {
+    "cat": False,
+    "shiba": True,
+    "mameshiba": True,
+    "hamster": False,
 }
 
 DIRECTION_ROWS = {
@@ -126,18 +234,581 @@ IGNORED_DIRS = {"__MACOSX"}
 
 
 def is_finite(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _warn_unknown_keys(
+    table: dict,
+    known: set[str],
+    prefix: str,
+    label: str,
+    warnings: list[str],
+) -> None:
+    for key in sorted(set(table) - known):
+        warnings.append(f"[{prefix}.{key}] unknown key in {label}; check for a typo")
+
+
+def _validate_number(
+    value: object,
+    field: str,
+    lo: float,
+    hi: float,
+    errors: list[str],
+    *,
+    check_range: bool = True,
+) -> bool:
+    if not is_finite(value):
+        errors.append(f"[{field}] must be a finite number")
+        return False
+    if check_range and not (lo <= float(value) <= hi):
+        errors.append(f"[{field}] must be finite and within [{lo}, {hi}]")
+        return False
+    return True
+
+
+def _validate_vec3(
+    value: object,
+    field: str,
+    lo: float,
+    hi: float,
+    errors: list[str],
+    *,
+    check_range: bool = True,
+) -> bool:
+    if not isinstance(value, list) or len(value) != 3:
+        errors.append(f"[{field}] must be a list of 3 finite numbers")
+        return False
+    valid = True
+    for idx, item in enumerate(value):
+        if not _validate_number(
+            item,
+            f"{field}[{idx}]",
+            lo,
+            hi,
+            errors,
+            check_range=check_range,
+        ):
+            valid = False
+    return valid
+
+
+def _validate_color(value: object, field: str, errors: list[str]) -> bool:
+    if not isinstance(value, str) or HEX_COLOR_RE.fullmatch(value) is None:
+        errors.append(f"[{field}] must be a #RRGGBB or #RRGGBBAA hex color")
+        return False
+    return True
+
+
+def _require_v2(field: str, schema_version: object, errors: list[str]) -> None:
+    if schema_version == 1:
+        errors.append(
+            f"[{field}] requires schema_version = 2; upgrade the pack to schema_version = 2"
+        )
+
+
+def estimate_rig_budget(rig: dict, preset: str) -> dict[str, object]:
+    """Mirror RigProfile::from_rig_spec and rig3d::lod_assembly_counts."""
+    archetype_value = rig.get("archetype")
+    if not isinstance(archetype_value, str) or archetype_value not in VALID_RIG_ARCHETYPES:
+        archetype_value = None
+    stance_value = rig.get("walk_stance")
+    if not isinstance(stance_value, str) or stance_value not in VALID_WALK_STANCES:
+        stance_value = None
+    ear_value = rig.get("ear_shape")
+    if not isinstance(ear_value, str) or ear_value not in VALID_EAR_SHAPES:
+        ear_value = None
+    tail_value = rig.get("tail_shape")
+    if not isinstance(tail_value, str) or tail_value not in VALID_TAIL_SHAPES:
+        tail_value = None
+
+    archetype = "quadruped"
+    walk_stance = "scurry"
+    ear_shape = RIG_DEFAULT_EAR_SHAPES[preset]
+    tail_shape = RIG_DEFAULT_TAIL_SHAPES[preset]
+    has_muzzle = RIG_DEFAULT_MUZZLE[preset]
+    cheek_puff = 0.0
+    hide_front_limbs = False
+
+    if archetype_value == "critter":
+        archetype = "critter"
+        walk_stance = "scurry"
+        cheek_puff = 0.9
+        ear_shape = "round"
+        tail_shape = "pom"
+        has_muzzle = False
+    elif archetype_value == "floater":
+        archetype = "floater"
+        walk_stance = stance_value or "float"
+        ear_shape = ear_value or "none"
+        tail_shape = tail_value or "none"
+        has_muzzle = rig.get("has_muzzle") if isinstance(rig.get("has_muzzle"), bool) else False
+        raw_cheek = rig.get("cheek_puff")
+        cheek_puff = float(raw_cheek) if is_finite(raw_cheek) else 0.0
+
+    # Explicit fields are applied once more after archetype defaults, matching from_rig_spec.
+    if ear_value is not None:
+        ear_shape = ear_value
+    if tail_value is not None:
+        tail_shape = tail_value
+    if isinstance(rig.get("has_muzzle"), bool):
+        has_muzzle = rig["has_muzzle"]
+    if archetype_value is not None:
+        archetype = archetype_value
+    if stance_value is not None:
+        walk_stance = stance_value
+    if is_finite(rig.get("cheek_puff")):
+        cheek_puff = float(rig["cheek_puff"])
+    if isinstance(rig.get("hide_front_limbs"), bool):
+        hide_front_limbs = rig["hide_front_limbs"]
+
+    extra_ellipsoids = 0
+    extra_spans = 0
+    parts = rig.get("parts", [])
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            copies = 2 if part.get("mirror_x") is True else 1
+            shape = part.get("shape", "ellipsoid")
+            if shape == "capsule_chain":
+                segments = part.get("segments", 4)
+                if not isinstance(segments, int) or isinstance(segments, bool):
+                    segments = 4
+                segments = min(6, max(2, segments))
+                extra_ellipsoids += copies * segments
+            else:
+                extra_ellipsoids += copies
+            extra_spans += copies
+
+    has_ears = ear_shape != "none"
+    has_tail = tail_shape != "none"
+    has_cheeks = cheek_puff > 0.01
+    if archetype == "floater":
+        leg_chains = 0
+    elif hide_front_limbs:
+        leg_chains = 2
+    else:
+        leg_chains = 4
+
+    def lod_counts(hi_detail: bool) -> tuple[int, int]:
+        spine_steps = 10 if hi_detail else 5
+        neck_steps = 8 if hi_detail else 3
+        leg_steps = 8 if hi_detail else 4
+        ear_steps = 12 if hi_detail else 6
+        tail_ellipsoids = (
+            0
+            if not has_tail
+            else TAIL_SEGMENTS + 1 + (TAIL_SEGMENTS if hi_detail else 0)
+        )
+        muzzle_ellipsoids = (6 if hi_detail else 4) if has_muzzle else 0
+        cheek_ellipsoids = 2 if has_cheeks else 0
+        ellipsoids = (
+            spine_steps
+            + 1
+            + neck_steps
+            + leg_chains * (leg_steps + 2)
+            + tail_ellipsoids
+            + 1
+            + muzzle_ellipsoids
+            + cheek_ellipsoids
+            + (2 * (ear_steps + 1) if has_ears else 0)
+            + extra_ellipsoids
+        )
+        spans = (
+            2
+            + leg_chains
+            + (4 if has_ears else 0)
+            + (1 if has_tail else 0)
+            + (1 if has_muzzle else 0)
+            + (1 if has_cheeks else 0)
+            + extra_spans
+        )
+        return ellipsoids, spans
+
+    normal_ellipsoids, normal_spans = lod_counts(False)
+    hi_detail_ellipsoids, hi_detail_spans = lod_counts(True)
+    return {
+        "archetype": archetype,
+        "walk_stance": walk_stance,
+        "normal_ellipsoids": normal_ellipsoids,
+        "hi_detail_ellipsoids": hi_detail_ellipsoids,
+        "normal_spans": normal_spans,
+        "hi_detail_spans": hi_detail_spans,
+    }
+
+
+def _validate_rig_face(
+    face: object,
+    schema_version: object,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    if not isinstance(face, dict):
+        errors.append("[rig.face] must be a table")
+        return
+    _warn_unknown_keys(face, FACE_KNOWN_FIELDS, "rig.face", "[rig.face]", warnings)
+    if "eye_style" in face:
+        value = face["eye_style"]
+        if not isinstance(value, str) or value not in VALID_EYE_STYLES:
+            errors.append(
+                f"[rig.face.eye_style] invalid value {value!r} "
+                f"(expected one of {sorted(VALID_EYE_STYLES)})"
+            )
+    if "nose_style" in face:
+        value = face["nose_style"]
+        if not isinstance(value, str) or value not in VALID_NOSE_STYLES:
+            errors.append(
+                f"[rig.face.nose_style] invalid value {value!r} "
+                f"(expected one of {sorted(VALID_NOSE_STYLES)})"
+            )
+    if "whiskers" in face and not isinstance(face["whiskers"], bool):
+        errors.append("[rig.face.whiskers] must be a boolean")
+    for field, (lo, hi) in {
+        "eye_az": (0.15, 0.90),
+        "eye_el": (-0.35, 0.55),
+        "eye_aspect": (0.5, 2.0),
+        "nose_scale": (0.4, 2.2),
+        "mouth_el": (-0.55, 0.15),
+    }.items():
+        if field in face:
+            _validate_number(
+                face[field],
+                f"rig.face.{field}",
+                lo,
+                hi,
+                errors,
+                check_range=schema_version == 2,
+            )
+
+
+def _validate_rig_parts(
+    parts: object,
+    schema_version: object,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    if not isinstance(parts, list):
+        errors.append("[rig.parts] must be an array of tables")
+        return
+
+    expanded_parts = 0
+    expanded_ellipsoids = 0
+    if schema_version == 2 and len(parts) > MAX_PARTS:
+        errors.append(
+            f"[rig.parts] supports at most {MAX_PARTS} entries (got {len(parts)})"
+        )
+
+    for idx, part in enumerate(parts):
+        prefix = f"rig.parts[{idx}]"
+        if not isinstance(part, dict):
+            errors.append(f"[{prefix}] must be a table")
+            continue
+        _warn_unknown_keys(part, PART_KNOWN_FIELDS, prefix, "[[rig.parts]]", warnings)
+
+        bone = part.get("bone")
+        if not isinstance(bone, str) or bone not in VALID_RIG_BONES:
+            errors.append(
+                f"[{prefix}.bone] invalid value {bone!r} "
+                f"(expected one of {sorted(VALID_RIG_BONES)})"
+            )
+        mode = part.get("mode", "fused")
+        if not isinstance(mode, str) or mode not in VALID_PART_MODES:
+            errors.append(
+                f"[{prefix}.mode] invalid value {mode!r} "
+                f"(expected one of {sorted(VALID_PART_MODES)})"
+            )
+            mode = "fused"
+        shape = part.get("shape", "ellipsoid")
+        if not isinstance(shape, str) or shape not in VALID_PART_SHAPES:
+            errors.append(
+                f"[{prefix}.shape] invalid value {shape!r} "
+                f"(expected one of {sorted(VALID_PART_SHAPES)})"
+            )
+            shape = "ellipsoid"
+        if "mirror_x" in part and not isinstance(part["mirror_x"], bool):
+            errors.append(f"[{prefix}.mirror_x] must be a boolean")
+
+        if "pos" not in part:
+            errors.append(f"[{prefix}.pos] required list of 3 finite numbers")
+        else:
+            _validate_vec3(
+                part["pos"],
+                f"{prefix}.pos",
+                -45.0,
+                45.0,
+                errors,
+                check_range=schema_version == 2,
+            )
+        if "radii" not in part:
+            errors.append(f"[{prefix}.radii] required list of 3 finite numbers")
+        else:
+            _validate_vec3(
+                part["radii"],
+                f"{prefix}.radii",
+                0.5,
+                28.0,
+                errors,
+                check_range=schema_version == 2,
+            )
+        if "end" in part:
+            _validate_vec3(
+                part["end"],
+                f"{prefix}.end",
+                -45.0,
+                45.0,
+                errors,
+                check_range=schema_version == 2,
+            )
+        elif shape == "capsule_chain" and schema_version == 2:
+            errors.append(f"[{prefix}.end] CapsuleChain parts require end coordinates")
+
+        if "segments" in part:
+            segments = part["segments"]
+            if (
+                not isinstance(segments, int)
+                or isinstance(segments, bool)
+                or not (2 <= segments <= 6)
+            ):
+                errors.append(f"[{prefix}.segments] must be an integer within [2, 6]")
+        if "end_scale" in part:
+            _validate_number(
+                part["end_scale"],
+                f"{prefix}.end_scale",
+                0.15,
+                2.0,
+                errors,
+                check_range=schema_version == 2,
+            )
+        if "melt" in part:
+            _validate_number(
+                part["melt"],
+                f"{prefix}.melt",
+                0.0,
+                10.0,
+                errors,
+                check_range=schema_version == 2,
+            )
+
+        color = part.get("color")
+        if mode == "solid" and color is None and schema_version == 2:
+            errors.append(
+                f"[{prefix}.color] Solid parts require a #RRGGBB or #RRGGBBAA color"
+            )
+        elif color is not None:
+            _validate_color(color, f"{prefix}.color", errors)
+        if part.get("rim") is not None:
+            _validate_color(part["rim"], f"{prefix}.rim", errors)
+
+        motion = part.get("motion")
+        if motion is not None:
+            _require_v2(f"{prefix}.motion", schema_version, errors)
+            if not isinstance(motion, dict):
+                errors.append(f"[{prefix}.motion] must be a table")
+            else:
+                motion_prefix = f"{prefix}.motion"
+                _warn_unknown_keys(
+                    motion,
+                    PART_MOTION_KNOWN_FIELDS,
+                    motion_prefix,
+                    "[[rig.parts.motion]]",
+                    warnings,
+                )
+                for field, (lo, hi) in {
+                    "freq": (0.25, 6.0),
+                    "phase_offset": (-PART_MOTION_PHASE_LIMIT, PART_MOTION_PHASE_LIMIT),
+                    "speed_gain": (0.0, 3.0),
+                }.items():
+                    if field in motion:
+                        _validate_number(
+                            motion[field],
+                            f"{motion_prefix}.{field}",
+                            lo,
+                            hi,
+                            errors,
+                            check_range=schema_version == 2,
+                        )
+                if "sway" in motion:
+                    _validate_vec3(
+                        motion["sway"],
+                        f"{motion_prefix}.sway",
+                        -8.0,
+                        8.0,
+                        errors,
+                        check_range=schema_version == 2,
+                    )
+                if "flap" in motion:
+                    _validate_vec3(
+                        motion["flap"],
+                        f"{motion_prefix}.flap",
+                        -12.0,
+                        12.0,
+                        errors,
+                        check_range=schema_version == 2,
+                    )
+                if "anti_phase" in motion and not isinstance(motion["anti_phase"], bool):
+                    errors.append(f"[{motion_prefix}.anti_phase] must be a boolean")
+
+        copies = 2 if part.get("mirror_x") is True else 1
+        expanded_parts += copies
+        if shape == "capsule_chain":
+            segments = part.get("segments", 4)
+            if not isinstance(segments, int) or isinstance(segments, bool):
+                segments = 4
+            expanded_ellipsoids += copies * max(0, segments)
+        else:
+            expanded_ellipsoids += copies
+
+    if schema_version == 2:
+        if expanded_parts > MAX_EXPANDED_PARTS:
+            errors.append(
+                f"[rig.parts] expanded part count {expanded_parts} "
+                f"exceeds limit {MAX_EXPANDED_PARTS}"
+            )
+        if expanded_ellipsoids > MAX_EXPANDED_PART_ELLIPSOIDS:
+            errors.append(
+                f"[rig.parts] expanded extra ellipsoid count {expanded_ellipsoids} "
+                f"exceeds limit {MAX_EXPANDED_PART_ELLIPSOIDS}"
+            )
+
+
+def _validate_rig_markings(
+    markings: object,
+    schema_version: object,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    if not isinstance(markings, list):
+        errors.append("[rig.markings] must be an array of tables")
+        return
+
+    if schema_version == 2 and len(markings) > MAX_MARKINGS:
+        errors.append(
+            f"[rig.markings] supports at most {MAX_MARKINGS} entries (got {len(markings)})"
+        )
+    expanded = sum(
+        2 if isinstance(marking, dict) and marking.get("mirror_x") is True else 1
+        for marking in markings
+    )
+    if schema_version == 2 and expanded > MAX_EXPANDED_MARKINGS:
+        errors.append(
+            f"[rig.markings] expanded marking count {expanded} "
+            f"exceeds limit {MAX_EXPANDED_MARKINGS}"
+        )
+
+    for idx, marking in enumerate(markings):
+        prefix = f"rig.markings[{idx}]"
+        if not isinstance(marking, dict):
+            errors.append(f"[{prefix}] must be a table")
+            continue
+        _warn_unknown_keys(marking, MARKING_KNOWN_FIELDS, prefix, "[[rig.markings]]", warnings)
+
+        target = marking.get("target")
+        if not isinstance(target, str) or target not in VALID_MARKING_TARGETS:
+            errors.append(
+                f"[{prefix}.target] invalid value {target!r} "
+                f"(expected one of {sorted(VALID_MARKING_TARGETS)})"
+            )
+        shape = marking.get("shape", "ellipsoid")
+        if not isinstance(shape, str) or shape not in VALID_MARKING_SHAPES:
+            errors.append(
+                f"[{prefix}.shape] invalid value {shape!r} "
+                f"(expected one of {sorted(VALID_MARKING_SHAPES)})"
+            )
+            shape = "ellipsoid"
+        if "color" not in marking:
+            errors.append(f"[{prefix}.color] required #RRGGBB or #RRGGBBAA color")
+        else:
+            _validate_color(marking["color"], f"{prefix}.color", errors)
+        if "axis" in marking:
+            axis = marking["axis"]
+            if not isinstance(axis, str) or axis not in VALID_MARKING_AXES:
+                errors.append(
+                    f"[{prefix}.axis] invalid value {axis!r} "
+                    f"(expected one of {sorted(VALID_MARKING_AXES)})"
+                )
+        if "mirror_x" in marking and not isinstance(marking["mirror_x"], bool):
+            errors.append(f"[{prefix}.mirror_x] must be a boolean")
+        if "softness" in marking:
+            _validate_number(
+                marking["softness"],
+                f"{prefix}.softness",
+                0.02,
+                0.6,
+                errors,
+                check_range=schema_version == 2,
+            )
+
+        if shape == "ellipsoid":
+            pos = marking.get("pos", [0.0, 0.0, 0.0])
+            radii = marking.get("radii", [0.0, 0.0, 0.0])
+            if schema_version == 2 or "pos" in marking:
+                _validate_vec3(
+                    pos,
+                    f"{prefix}.pos",
+                    -2.5,
+                    2.5,
+                    errors,
+                    check_range=schema_version == 2,
+                )
+            if schema_version == 2 or "radii" in marking:
+                _validate_vec3(
+                    radii,
+                    f"{prefix}.radii",
+                    0.05,
+                    3.0,
+                    errors,
+                    check_range=schema_version == 2,
+                )
+        else:
+            for field in ("pos", "radii"):
+                if field in marking:
+                    _validate_vec3(
+                        marking[field],
+                        f"{prefix}.{field}",
+                        -2.5,
+                        2.5,
+                        errors,
+                        check_range=False,
+                    )
+            if schema_version == 2:
+                if "min" not in marking:
+                    errors.append(f"[{prefix}.min] Band markings require min")
+                if "max" not in marking:
+                    errors.append(f"[{prefix}.max] Band markings require max")
+            for field in ("min", "max"):
+                if field in marking:
+                    _validate_number(
+                        marking[field],
+                        f"{prefix}.{field}",
+                        -2.0,
+                        2.0,
+                        errors,
+                        check_range=schema_version == 2,
+                    )
+            if (
+                schema_version == 2
+                and "min" in marking
+                and "max" in marking
+                and is_finite(marking["min"])
+                and is_finite(marking["max"])
+                and float(marking["min"]) >= float(marking["max"])
+            ):
+                errors.append(f"[{prefix}.min] Band markings require min < max")
 
 
 def validate_rig_spec(
-    rig: object, errors: list[str], warnings: list[str]
-) -> dict[str, str] | None:
+    rig: object, schema_version: object, errors: list[str], warnings: list[str]
+) -> dict[str, object] | None:
     if not isinstance(rig, dict):
         errors.append("[rig] must be a table")
         return None
 
-    for key in sorted(set(rig) - RIG_KNOWN_FIELDS):
-        warnings.append(f"[rig.{key}] unknown key in [rig]; check for a typo")
+    _warn_unknown_keys(rig, RIG_KNOWN_FIELDS, "rig", "[rig]", warnings)
 
     preset = rig.get("preset", "cat")
     if not isinstance(preset, str) or preset not in VALID_RIG_PRESETS:
@@ -163,6 +834,9 @@ def validate_rig_spec(
         ("ear_shape", VALID_EAR_SHAPES),
         ("tail_shape", VALID_TAIL_SHAPES),
         ("pattern", VALID_COAT_PATTERNS),
+        ("archetype", VALID_RIG_ARCHETYPES),
+        ("walk_stance", VALID_WALK_STANCES),
+        ("torso_shape", VALID_TORSO_SHAPES),
     ):
         if field in rig:
             value = rig[field]
@@ -171,11 +845,31 @@ def validate_rig_spec(
                     f"[rig.{field}] invalid value {value!r} (expected one of {sorted(allowed)})"
                 )
 
+    if schema_version == 1:
+        for field in (
+            "archetype",
+            "walk_stance",
+            "cheek_puff",
+            "torso_pear",
+            "torso_shape",
+            "leg_scale",
+            "hide_front_limbs",
+            "face",
+        ):
+            if field in rig:
+                _require_v2(f"rig.{field}", schema_version, errors)
+        if rig.get("ear_shape") == "none":
+            _require_v2("rig.ear_shape", schema_version, errors)
+        for field in ("parts", "markings"):
+            value = rig.get(field)
+            if isinstance(value, list) and value:
+                _require_v2(f"rig.{field}", schema_version, errors)
+
     pattern = rig.get("pattern")
     pattern_value = (
         RIG_DEFAULT_PATTERNS[preset_key]
-        if pattern is None
-        else str(pattern)
+        if not isinstance(pattern, str) or pattern not in VALID_COAT_PATTERNS
+        else pattern
     )
 
     if "skull_radii" in rig:
@@ -184,17 +878,29 @@ def validate_rig_spec(
             errors.append("[rig.skull_radii] must be a list of 3 finite numbers")
         else:
             for idx, value in enumerate(radii):
-                if not is_finite(value) or not (14.0 <= float(value) <= 36.0):
-                    errors.append(
-                        f"[rig.skull_radii[{idx}]] must be finite and within [14.0, 36.0]"
-                    )
+                _validate_number(
+                    value,
+                    f"rig.skull_radii[{idx}]",
+                    14.0,
+                    36.0,
+                    errors,
+                )
 
     for field, (lo, hi) in RIG_NUMERIC_BOUNDS.items():
         if field not in rig:
             continue
-        value = rig[field]
-        if not is_finite(value) or not (lo <= float(value) <= hi):
-            errors.append(f"[rig.{field}] must be finite and within [{lo}, {hi}]")
+        _validate_number(rig[field], f"rig.{field}", lo, hi, errors)
+
+    for field, (lo, hi) in RIG_V2_NUMERIC_BOUNDS.items():
+        if field in rig:
+            _validate_number(
+                rig[field],
+                f"rig.{field}",
+                lo,
+                hi,
+                errors,
+                check_range=schema_version == 2,
+            )
 
     for field in RIG_BOOL_FIELDS:
         if field in rig and not isinstance(rig[field], bool):
@@ -203,14 +909,36 @@ def validate_rig_spec(
     for field in RIG_COLOR_FIELDS:
         if field not in rig:
             continue
-        value = rig[field]
-        if not isinstance(value, str) or HEX_COLOR_RE.fullmatch(value) is None:
-            errors.append(f"[rig.{field}] must be a #RRGGBB or #RRGGBBAA hex color")
+        _validate_color(rig[field], f"rig.{field}", errors)
+
+    if "face" in rig:
+        _validate_rig_face(rig["face"], schema_version, errors, warnings)
+    if "parts" in rig:
+        _validate_rig_parts(rig["parts"], schema_version, errors, warnings)
+    if "markings" in rig:
+        _validate_rig_markings(rig["markings"], schema_version, errors, warnings)
+
+    budget = estimate_rig_budget(rig, preset_key)
+    for lod, ellipsoids, spans in (
+        ("normal", budget["normal_ellipsoids"], budget["normal_spans"]),
+        ("hi-detail", budget["hi_detail_ellipsoids"], budget["hi_detail_spans"]),
+    ):
+        if ellipsoids > MAX_ELLIPSOIDS:
+            errors.append(
+                f"[rig.budget] {lod} LOD uses {ellipsoids} ellipsoids (max {MAX_ELLIPSOIDS})"
+            )
+        if spans > MAX_SPANS:
+            errors.append(
+                f"[rig.budget] {lod} LOD uses {spans} spans (max {MAX_SPANS})"
+            )
 
     return {
         "preset": preset_key,
         "pattern": pattern_value,
         "voice": voice_value,
+        "archetype": budget["archetype"],
+        "walk_stance": budget["walk_stance"],
+        "budget": budget,
     }
 
 
@@ -608,9 +1336,17 @@ def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str]
     except Exception as exc:
         return [f"[pack.toml] failed to parse TOML: {exc}"], warnings, summary
 
-    if manifest.get("schema_version") != SCHEMA_VERSION:
+    schema_version = manifest.get("schema_version")
+    valid_schema_version = (
+        schema_version
+        if isinstance(schema_version, int)
+        and not isinstance(schema_version, bool)
+        and schema_version in SCHEMA_VERSIONS
+        else None
+    )
+    if valid_schema_version is None:
         errors.append(
-            f"[schema_version] expected {SCHEMA_VERSION}, got {manifest.get('schema_version')!r}"
+            f"[schema_version] unsupported value {schema_version!r} (expected 1 or 2)"
         )
 
     meta = manifest.get("meta")
@@ -705,7 +1441,9 @@ def validate_pack_dir(pack_dir: Path, allow_builtin_id: bool) -> tuple[list[str]
     # 3D procedural rig
     rig_declared = "rig" in manifest
     rig_summary = (
-        validate_rig_spec(manifest["rig"], errors, warnings) if rig_declared else None
+        validate_rig_spec(manifest["rig"], valid_schema_version, errors, warnings)
+        if rig_declared
+        else None
     )
 
     # Sheets
@@ -912,7 +1650,7 @@ def package_pack(pack_dir: Path, output_path: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Validate and optionally package a petxcursor PetPack v1 directory."
+        description="Validate and optionally package a petxcursor PetPack v1/v2 directory."
     )
     parser.add_argument("pack_dir", type=Path, help="Path to the unpacked PetPack directory")
     parser.add_argument(
@@ -949,7 +1687,19 @@ def main() -> int:
         rig = summary["rig"]
         print(
             f"  rig:        {rig['preset']} "
-            f"(pattern={rig['pattern']}, voice={rig['voice']})"
+            f"(archetype={rig['archetype']}, stance={rig['walk_stance']}, "
+            f"pattern={rig['pattern']}, voice={rig['voice']})"
+        )
+        budget = rig["budget"]
+        print(
+            f"  normal LOD:    {budget['normal_ellipsoids']} ellipsoids / "
+            f"{budget['normal_spans']} spans "
+            f"(limits {MAX_ELLIPSOIDS} / {MAX_SPANS})"
+        )
+        print(
+            f"  hi-detail LOD: {budget['hi_detail_ellipsoids']} ellipsoids / "
+            f"{budget['hi_detail_spans']} spans "
+            f"(limits {MAX_ELLIPSOIDS} / {MAX_SPANS})"
         )
     if summary["sheets"] or not summary.get("rig"):
         print(f"  sheets:     {summary['sheets']} ({summary['total_pixels']:,} px)")

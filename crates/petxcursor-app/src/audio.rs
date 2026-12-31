@@ -3,7 +3,9 @@
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
     LoadedPetPack, RigPreset, RigVoice, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID,
-    BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+    BUILTIN_GOLDEN_HAMSTER_ID, BUILTIN_MINT_SLIME_ID, BUILTIN_ORANGE_CAT_ID,
+    BUILTIN_SCARF_PENGUIN_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID,
+    BUILTIN_SNOW_GHOST_ID, BUILTIN_TUXEDO_CAT_ID,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use rodio::buffer::SamplesBuffer;
@@ -123,6 +125,10 @@ pub enum VoiceSpecies {
 pub fn voice_species_for_pack_id(pack_id: &str) -> VoiceSpecies {
     match pack_id {
         BUILTIN_SHIBA_YELLOW_ID | BUILTIN_SHIBA_BLACK_ID => VoiceSpecies::Dog,
+        BUILTIN_GOLDEN_HAMSTER_ID
+        | BUILTIN_SCARF_PENGUIN_ID
+        | BUILTIN_SNOW_GHOST_ID
+        | BUILTIN_MINT_SLIME_ID => VoiceSpecies::Squeak,
         _ => VoiceSpecies::Cat,
     }
 }
@@ -2027,6 +2033,14 @@ mod tests {
             voice_species_for_pack_id(BUILTIN_SHIBA_BLACK_ID),
             VoiceSpecies::Dog
         );
+        for id in [
+            BUILTIN_GOLDEN_HAMSTER_ID,
+            BUILTIN_SCARF_PENGUIN_ID,
+            BUILTIN_SNOW_GHOST_ID,
+            BUILTIN_MINT_SLIME_ID,
+        ] {
+            assert_eq!(voice_species_for_pack_id(id), VoiceSpecies::Squeak);
+        }
 
         for cue in [
             SoundCue::Meow,

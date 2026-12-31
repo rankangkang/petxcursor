@@ -259,20 +259,43 @@ pub fn load_pack_from_archive(path: &Path) -> Result<LoadedPetPack, PackError> {
 pub fn export_pack_template(pack_id: &str, dest_dir: &Path) -> Result<ExportedTemplate, PackError> {
     let manifest =
         builtin_manifest(pack_id).ok_or_else(|| PackError::UnknownBuiltin(pack_id.to_string()))?;
+    let manifest_path = dest_dir.join("pack.toml");
+    let sprites_dir = dest_dir.join("sprites");
+    let sheet_path = sprites_dir.join("sheet.png");
+    let icon_path = dest_dir.join("icon.png");
+
+    if manifest.rig.is_some() && manifest.animations.is_empty() {
+        fs::create_dir_all(dest_dir).map_err(|source| PackError::Io {
+            path: dest_dir.to_path_buf(),
+            source,
+        })?;
+        let manifest_toml = match crate::builtin::builtin_v2_manifest_raw(pack_id) {
+            Some(raw) => raw.to_string(),
+            None => {
+                toml::to_string_pretty(&manifest).map_err(|e| PackError::Archive(e.to_string()))?
+            }
+        };
+        fs::write(&manifest_path, manifest_toml).map_err(|source| PackError::Io {
+            path: manifest_path.clone(),
+            source,
+        })?;
+        return Ok(ExportedTemplate {
+            root_dir: dest_dir.to_path_buf(),
+            manifest_path,
+            sheet_path,
+            icon_path,
+        });
+    }
+
     let sheet_png =
         builtin_sheet_png(pack_id).ok_or_else(|| PackError::UnknownBuiltin(pack_id.to_string()))?;
     let icon_png =
         builtin_icon_png(pack_id).ok_or_else(|| PackError::UnknownBuiltin(pack_id.to_string()))?;
 
-    let sprites_dir = dest_dir.join("sprites");
     fs::create_dir_all(&sprites_dir).map_err(|source| PackError::Io {
         path: sprites_dir.clone(),
         source,
     })?;
-
-    let manifest_path = dest_dir.join("pack.toml");
-    let sheet_path = sprites_dir.join("sheet.png");
-    let icon_path = dest_dir.join("icon.png");
 
     let manifest_toml =
         toml::to_string_pretty(&manifest).map_err(|e| PackError::Archive(e.to_string()))?;
@@ -1047,6 +1070,16 @@ squeak = "sounds/squeak.wav"
             cache.set_active(reloaded);
             assert_eq!(cache.active_id(), Some(id));
         }
+
+        let v2_dir = tempdir().expect("tempdir");
+        let v2_exported =
+            export_pack_template(crate::builtin::BUILTIN_SCARF_PENGUIN_ID, v2_dir.path())
+                .expect("export v2 builtin");
+        assert!(v2_exported.manifest_path.is_file());
+        assert!(!v2_exported.sheet_path.exists());
+        let v2_reloaded = load_pack_from_dir(v2_dir.path()).expect("reload exported v2 builtin");
+        assert_eq!(v2_reloaded.id(), crate::builtin::BUILTIN_SCARF_PENGUIN_ID);
+        assert!(v2_reloaded.is_procedural());
     }
 
     #[test]
@@ -1348,7 +1381,7 @@ fps = 6.0
         assert!(!imported.builtin);
 
         let all = list_all_pack_summaries(Some(&packs_dir));
-        assert_eq!(all.len(), 7, "6 built-in pets + 1 custom imported pack");
+        assert_eq!(all.len(), 11, "10 built-in pets + 1 custom imported pack");
         assert!(all.iter().any(|s| s.meta.id == "custom-mochi-cat"));
 
         // Also package into .petpack zip and re-import over existing custom pack cleanly.

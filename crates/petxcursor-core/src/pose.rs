@@ -3,8 +3,47 @@
 
 use std::f64::consts::PI;
 
+use serde::{Deserialize, Serialize};
+
 pub const DEG: f64 = PI / 180.0;
 pub const TAU: f64 = PI * 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RigArchetype {
+    #[default]
+    Quadruped,
+    /// Plump critter (e.g. hamster, bear, penguin) that can sit/stand upright with front paws at chest
+    /// and either crawl/scurry on all fours (`WalkStance::Scurry`) or waddle upright (`WalkStance::Biped`).
+    Critter,
+    /// Legless hovering or squishy pet (ghost, slime, jellyfish, cloud) using `Float` or `Bounce`.
+    Floater,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalkStance {
+    /// Drops onto all four short paws to scurry/scamper when moving, then rears upright when idle/sitting/pawing.
+    #[default]
+    Scurry,
+    /// Stays upright on hind legs while waddling/hopping (e.g. penguin, chibi).
+    Biped,
+    /// Hovers above the ground with a gentle wave (ghost, jellyfish, cloud).
+    Float,
+    /// Rests on the ground and hops with squishy squash/stretch arcs (slime, bouncy blob).
+    Bounce,
+}
+
+/// Optional torso silhouette override for upright `Critter + Biped` rigs (PetPack v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorsoShape {
+    /// Default archetype torso proportions and stance.
+    #[default]
+    Default,
+    /// Sleek monotonic vertical egg torso with zero spine arch and centered planted feet.
+    Egg,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RootPose {

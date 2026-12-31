@@ -24,9 +24,10 @@ use petxcursor_core::ipc::{MainToSettings, SettingsToMain};
 use petxcursor_core::state_machine::PetAction;
 use petxcursor_pack::{
     builtin_pack_light, delete_pack_from_dir, export_pack_template, format_pack_error,
-    import_pack_to_dir, list_all_pack_summaries, load_pack, load_with_fallback, LoadedPetPack,
-    PackSummary, RigVoice, BUILTIN_BLACK_CAT_ID, BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID,
-    BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID, BUILTIN_TUXEDO_CAT_ID,
+    import_pack_to_dir, is_builtin_v2_pack_id, list_all_pack_summaries, load_pack,
+    load_with_fallback, LoadedPetPack, PackSummary, RigVoice, BUILTIN_BLACK_CAT_ID,
+    BUILTIN_CALICO_CAT_ID, BUILTIN_ORANGE_CAT_ID, BUILTIN_SHIBA_BLACK_ID, BUILTIN_SHIBA_YELLOW_ID,
+    BUILTIN_TUXEDO_CAT_ID,
 };
 use petxcursor_platform::{apply_app_icon_png, Autostart, PlatformAutostart};
 use petxcursor_render::{
@@ -39,6 +40,10 @@ use tracing::{info, warn};
 
 const GITHUB_REPO_URL: &str = "https://github.com/rankangkang/petxcursor";
 const CREATE_PET_GUIDE_URL: &str = "https://github.com/rankangkang/petxcursor#custom-petpacks";
+
+fn avatar_cache_key(style: Option<&ProceduralStyle>) -> u64 {
+    style.map_or(0, |style| style.cache_hash())
+}
 
 /// Compatibility alias kept for callers expecting the previous theme helper name.
 pub fn apply_modern_theme(ctx: &egui::Context) {
@@ -65,7 +70,7 @@ pub struct SettingsApp {
     packs_dir: Option<PathBuf>,
     packs: Vec<PackSummary>,
     active_pack: LoadedPetPack,
-    icon_textures: HashMap<String, TextureHandle>,
+    icon_textures: HashMap<String, (u64, TextureHandle)>,
     app_icon_textures: HashMap<String, TextureHandle>,
     last_applied_app_icon_pack_id: Option<String>,
     active_view: StudioView,
@@ -421,22 +426,31 @@ impl SettingsApp {
         pack_id: &str,
         source_path: Option<&Path>,
     ) -> Option<egui::TextureId> {
-        if let Some(tex) = self.icon_textures.get(pack_id) {
-            return Some(tex.id());
-        }
-
         let summary_style = self
             .packs
             .iter()
             .find(|summary| summary.meta.id == pack_id)
             .and_then(ProceduralStyle::from_summary)
             .or_else(|| ProceduralCoat::from_pack_id(pack_id).map(ProceduralStyle::from_coat));
+        let summary_hash = avatar_cache_key(summary_style.as_ref());
+        if let Some((cached_hash, tex)) = self.icon_textures.get(pack_id) {
+            if *cached_hash == summary_hash {
+                return Some(tex.id());
+            }
+        }
+
         let loaded = if summary_style.is_none() {
             source_path.and_then(|path| load_pack(path).ok())
         } else {
             None
         };
         let style = summary_style.or_else(|| loaded.as_ref().and_then(ProceduralStyle::from_pack));
+        let cache_hash = avatar_cache_key(style.as_ref());
+        if let Some((cached_hash, tex)) = self.icon_textures.get(pack_id) {
+            if *cached_hash == cache_hash {
+                return Some(tex.id());
+            }
+        }
 
         let color_img = if let Some(style) = style {
             render_style_avatar_image(style, 128)?
@@ -454,7 +468,8 @@ impl SettingsApp {
             TextureOptions::LINEAR,
         );
         let id = handle.id();
-        self.icon_textures.insert(pack_id.to_string(), handle);
+        self.icon_textures
+            .insert(pack_id.to_string(), (cache_hash, handle));
         Some(id)
     }
 
@@ -1871,7 +1886,38 @@ impl SettingsApp {
                     let avatar_d = 62.0_f32;
 
                     ui.spacing_mut().item_spacing.y = gap;
-                    for row_pair in summaries.chunks(2) {
+                    let classic_group: Vec<PackSummary> = summaries
+                        .iter()
+                        .filter(|s| s.builtin && !is_builtin_v2_pack_id(&s.meta.id))
+                        .cloned()
+                        .collect();
+                    let v2_group: Vec<PackSummary> = summaries
+                        .iter()
+                        .filter(|s| s.builtin && is_builtin_v2_pack_id(&s.meta.id))
+                        .cloned()
+                        .collect();
+                    let custom_group: Vec<PackSummary> =
+                        summaries.iter().filter(|s| !s.builtin).cloned().collect();
+                    let groups = [
+                        (lang.t("经典猫狗", "Classic Cats & Dogs"), classic_group),
+                        (lang.t("萌宠与幻想", "Critters & Floaters"), v2_group),
+                        (lang.t("我的宠物包", "My PetPacks"), custom_group),
+                    ];
+                    let mut rendered_any_group = false;
+                    for (group_title, group_items) in groups {
+                        if group_items.is_empty() {
+                            continue;
+                        }
+                        if rendered_any_group {
+                            ui.add_space(6.0);
+                        }
+                        rendered_any_group = true;
+                        ui.label(
+                            RichText::new(group_title)
+                                .font(fonts::semibold_font(13.0))
+                                .color(palette::INK_MUTED),
+                        );
+                        for row_pair in group_items.chunks(2) {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for summary in row_pair {
@@ -2184,6 +2230,7 @@ impl SettingsApp {
                                 }
                             }
                         });
+                    }
                     }
 
                     let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
@@ -2621,6 +2668,30 @@ mod tests {
         assert!(!is_valid_hotkey_spec(""));
         assert!(!is_valid_hotkey_spec("Ctrl+Alt"));
         assert!(!is_valid_hotkey_spec("Ctrl+InvalidKey"));
+    }
+
+    #[test]
+    fn avatar_cache_key_tracks_all_v2_style_fields() {
+        use petxcursor_core::{RigArchetype, WalkStance};
+
+        let base = ProceduralStyle::from_coat(ProceduralCoat::Black);
+        let mut archetype = base.clone();
+        archetype.profile.archetype = RigArchetype::Critter;
+        let mut walk_stance = base.clone();
+        walk_stance.profile.walk_stance = WalkStance::Biped;
+        let mut cheek_puff = base.clone();
+        cheek_puff.profile.cheek_puff = 0.75;
+        let mut torso_pear = base.clone();
+        torso_pear.profile.torso_pear = 0.5;
+        let mut leg_scale = base.clone();
+        leg_scale.profile.leg_scale = 0.8;
+
+        let base_key = avatar_cache_key(Some(&base));
+        assert_ne!(base_key, 0);
+        assert_eq!(avatar_cache_key(None), 0);
+        for style in [archetype, walk_stance, cheek_puff, torso_pear, leg_scale] {
+            assert_ne!(avatar_cache_key(Some(&style)), base_key);
+        }
     }
 
     #[test]
