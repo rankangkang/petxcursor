@@ -1,4 +1,4 @@
-# Built-in PetPack v2: hovering snow ghost with wavy fused skirt tails and floating arms.
+# Built-in PetPack v2: hovering snow ghost with hollow ring eyes, a wavy hem, and floating arms.
 schema_version = 2
 
 [meta]
@@ -15,75 +15,129 @@ voice = "squeak"
 archetype = "floater"
 walk_stance = "float"
 pattern = "solid"
-fur = "#F7F6FF"
+fur = "#F5F4FF"
 rim = "#B9A5E8"
 eye = "#292338"
 lid = "#292338"
 pupil = "#FFFFFF"
-nose = "#B6A7D8"
 mouth = "#806FA8"
-secondary = "#EBE5FF"
-cheek_blush = "#F3A5C7"
+# Hide the fixed-position preset blush; a marking below places it beside the eyes.
+cheek_blush = "#F3A5C700"
 has_muzzle = false
-torso_pear = 0.70
-body_chub = 1.06
-skull_radii = [24.0, 20.5, 21.5]
-head_scale = 0.94
+torso_pear = 0.0
+body_chub = 0.75
+skull_radii = [22.0, 20.0, 20.5]
+head_scale = 1.0
+eye_r = 4.6
+eye_w = 2.0
 
 [rig.face]
-eye_az = 0.43
+eye_az = 0.42
 eye_el = 0.14
 nose_style = "none"
-mouth_el = -0.29
+mouth_el = -0.33
 whiskers = false
+eye_style = "default"
 
+# Sheet-like body hanging from the dome; fused to the head so eyes stay clear and shading is seamless.
 [[rig.parts]]
-bone = "pelvis"
+bone = "head"
 mode = "fused"
 shape = "capsule_chain"
-pos = [7.5, -3.0, 0.0]
-radii = [6.2, 6.2, 6.2]
-end = [11.0, -20.0, 1.0]
-end_scale = 0.25
-segments = 5
-melt = 5.0
+pos = [0.0, -5.0, -2.0]
+end = [0.0, -17.5, -3.5]
+radii = [21.5, 14.0, 20.5]
+end_scale = 1.1
+segments = 3
+melt = 6.0
+
+# Wavy hem: front and back center lobes.
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "capsule_chain"
+pos = [0.0, -19.5, 7.3]
+end = [0.0, -30.0, 10.3]
+radii = [7.8, 7.5, 7.8]
+end_scale = 0.5
+segments = 3
+melt = 3.0
+
+[rig.parts.motion]
+freq = 1.3
+phase_offset = 0.0
+sway = [0.4, 0.3, 0.4]
+flap = [1.6, 1.2, 1.6]
+speed_gain = 1.3
+
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "capsule_chain"
+pos = [0.0, -19.5, -14.3]
+end = [0.0, -30.0, -17.3]
+radii = [7.8, 7.5, 7.8]
+end_scale = 0.5
+segments = 3
+melt = 3.0
+
+[rig.parts.motion]
+freq = 1.3
+phase_offset = 2.0
+sway = [0.4, 0.3, 0.4]
+flap = [1.6, 1.2, 1.6]
+speed_gain = 1.3
+
+# Side lobes of the hem.
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "capsule_chain"
+pos = [12.76, -19.5, 2.8]
+end = [16.24, -30.0, 4.55]
+radii = [7.8, 7.5, 7.8]
+end_scale = 0.5
+segments = 3
+melt = 3.0
 mirror_x = true
 
 [rig.parts.motion]
 freq = 1.3
-phase_offset = -0.4
-sway = [1.5, 0.0, 0.6]
-flap = [2.0, 0.0, 2.5]
-speed_gain = 1.4
-anti_phase = false
+phase_offset = 1.6
+sway = [0.4, 0.3, 0.4]
+flap = [1.6, 1.2, 1.6]
+speed_gain = 1.3
+anti_phase = true
 
 [[rig.parts]]
-bone = "pelvis"
+bone = "head"
 mode = "fused"
 shape = "capsule_chain"
-pos = [0.0, -4.0, 2.0]
-radii = [5.8, 5.8, 5.8]
-end = [0.0, -19.0, 4.0]
-end_scale = 0.30
-segments = 4
-melt = 4.5
+pos = [12.76, -19.5, -9.8]
+end = [16.24, -30.0, -11.55]
+radii = [7.8, 7.5, 7.8]
+end_scale = 0.5
+segments = 3
+melt = 3.0
+mirror_x = true
 
 [rig.parts.motion]
-freq = 1.2
-phase_offset = 0.5
-sway = [0.0, 0.0, 1.0]
-flap = [0.0, 0.0, 2.0]
-speed_gain = 1.2
-anti_phase = false
+freq = 1.3
+phase_offset = 3.4
+sway = [0.4, 0.3, 0.4]
+flap = [1.6, 1.2, 1.6]
+speed_gain = 1.3
+anti_phase = true
 
+# Little arms that float beside the body.
 [[rig.parts]]
-bone = "chest"
+bone = "head"
 mode = "fused"
 shape = "capsule_chain"
-pos = [15.5, 3.0, 3.0]
-radii = [5.8, 5.2, 5.5]
-end = [28.0, 1.0, 6.0]
-end_scale = 0.50
+pos = [18.0, -11.0, 2.0]
+end = [30.5, -15.0, 5.0]
+radii = [6.3, 5.8, 5.8]
+end_scale = 0.68
 segments = 3
 melt = 3.0
 mirror_x = true
@@ -91,7 +145,44 @@ mirror_x = true
 [rig.parts.motion]
 freq = 1.6
 phase_offset = 1.0
-sway = [0.5, 1.2, 0.3]
-flap = [0.0, 3.5, 1.5]
-speed_gain = 1.3
-anti_phase = false
+sway = [0.3, 0.6, 0.2]
+flap = [0.5, 3.0, 1.2]
+speed_gain = 1.2
+
+# Lavender shade fading up from the hem.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.0, -2.5, -0.2]
+radii = [3.0, 1.25, 3.0]
+softness = 0.45
+color = "#AE9CEEE0"
+
+# Cheek blush.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.7, -0.15, 0.7]
+radii = [0.16, 0.11, 0.3]
+softness = 0.3
+color = "#F59CC4D0"
+mirror_x = true
+
+# Small round mouth.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.0, -0.19, 0.98]
+radii = [0.09, 0.1, 0.3]
+softness = 0.08
+color = "#292338"
+
+# Match the hidden torso to the shaded hem.
+[[rig.markings]]
+target = "body"
+shape = "band"
+axis = "z"
+min = -2.0
+max = 2.0
+softness = 0.1
+color = "#B9AAF0"

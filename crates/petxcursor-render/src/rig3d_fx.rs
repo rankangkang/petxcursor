@@ -169,6 +169,24 @@ fn stroke_decal(
     }
 }
 
+/// Extra outward azimuth used only while the lids are closed.
+///
+/// Close-set cartoon eyes can keep their open size and placement, then slide
+/// apart as the lids shut so the two closed strokes do not merge at the midline.
+fn closed_eye_az_spread(skull_rx: f64, eye_az: f64, eye_el: f64, eye_r: f64, eye_w: f64) -> f64 {
+    let rx = skull_rx.max(1.0);
+    let el_cos = eye_el.cos().abs().max(0.20);
+    let center_x = rx * eye_az.sin() * el_cos;
+    let closed_half = eye_r * 0.92 + eye_w * 0.58;
+    let gap = 2.0 * (center_x - closed_half);
+    const MIN_GAP: f64 = 3.4;
+    let need = (MIN_GAP - gap).max(0.0);
+    if need <= 0.0 {
+        return 0.0;
+    }
+    ((need * 0.5) / (rx * el_cos)).min(0.18)
+}
+
 /// Renders 3D skull eyes, open mouth (with tongue & fangs), and forehead loading spinner (`DV`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_face_decals<D>(
@@ -193,12 +211,22 @@ pub fn draw_face_decals<D>(
 
     let eye_r = palette.eye_r;
     let eye_w = palette.eye_w;
+    let lid_w = happy.max(1.0 - smoothstep_f64(0.3, 0.55, open));
+    let lid_t = smoothstep_f64(0.35, 0.65, lid_w);
+    let closed_spread = closed_eye_az_spread(
+        skel.profile.skull_radii[0],
+        face.eye_az,
+        face.eye_el,
+        eye_r,
+        eye_w,
+    );
+    let eye_az = (face.eye_az + lid_t * closed_spread).min(0.90);
 
     // Eyes (left + right)
     for side in [1.0, -1.0] {
         let proj = make_skull_decal(
             skel,
-            side * face.eye_az + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.09,
+            side * eye_az + clamp_f64(eyes.look_x, -1.0, 1.0) * 0.09,
             face.eye_el + clamp_f64(eyes.look_y, -1.0, 1.0) * 0.09,
             if has_muzzle { 4.2 } else { 0.3 },
             &depth_at,
@@ -207,7 +235,6 @@ pub fn draw_face_decals<D>(
         if alpha <= 0.0 {
             continue;
         }
-        let lid_w = happy.max(1.0 - smoothstep_f64(0.3, 0.55, open));
         let stroke_col = if dizzy > 0.5 || lid_w > 0.5 {
             palette.lid
         } else {
@@ -259,8 +286,8 @@ pub fn draw_face_decals<D>(
         top = mix_f64(top, 0.62, happy);
         bot = mix_f64(bot, 0.62, happy);
         let y_off = mix_f64(mix_f64(1.2, 0.0, p), -2.0, happy);
-        let x_scale = mix_f64(1.0, 1.04, happy.max(1.0 - p));
-        let lid_t = smoothstep_f64(0.35, 0.65, lid_w);
+        let closed_x = if closed_spread > 0.0 { 0.92 } else { 1.04 };
+        let x_scale = mix_f64(1.0, closed_x, happy.max(1.0 - p));
         let y_aspect = mix_f64(face.eye_aspect, mix_f64(1.0, face.eye_aspect, 0.35), lid_t);
 
         let mut pts = Vec::with_capacity(segs);
@@ -1631,7 +1658,18 @@ pub fn draw_skeleton_debug(pixmap: &mut Pixmap, debug: &SkeletonDebug, scale: f3
 
 #[cfg(test)]
 mod tests {
-    use super::letter_glyph;
+    use super::{closed_eye_az_spread, letter_glyph};
+
+    #[test]
+    fn close_set_penguin_eyes_spread_only_when_the_closed_gap_would_collapse() {
+        let penguin = closed_eye_az_spread(19.4, 0.25, 0.34, 4.2, 2.0);
+        let hamster = closed_eye_az_spread(27.0, 0.46, 0.20, 5.3, 1.9);
+        assert!(
+            penguin > 0.06,
+            "penguin closed eyes need a wider gap, got {penguin}"
+        );
+        assert_eq!(hamster, 0.0);
+    }
 
     #[test]
     fn squeak_bubble_glyphs_have_hand_drawn_strokes() {

@@ -51,24 +51,27 @@ fn base_float_low() -> CatPose {
     p
 }
 
+/// Hovering floaters doze low and slightly slumped while keeping their shape;
+/// only `Bounce` floaters melt flat.
 fn base_float_sleep() -> CatPose {
     let mut p = base_float();
-    p.root.y = 0.0;
-    p.root.squash = 1.0 - 0.18;
+    p.root.y = 3.0;
+    p.root.squash = 1.0 - 0.06;
+    p.root.roll = 5.0 * DEG;
     p.pelvis.x = 0.0;
-    p.pelvis.y = 8.5;
-    p.pelvis.z = -0.5;
+    p.pelvis.y = 13.0;
+    p.pelvis.z = -1.5;
     p.chest.x = 0.0;
-    p.chest.y = 11.2;
-    p.chest.z = 1.2;
-    p.head.x = 2.0;
-    p.head.y = 14.6;
-    p.head.z = 3.2;
-    p.head.yaw = 8.0 * DEG;
-    p.head.pitch = 3.0 * DEG;
-    p.head.roll = 8.0 * DEG;
+    p.chest.y = 21.0;
+    p.chest.z = 0.8;
+    p.head.x = 1.5;
+    p.head.y = 29.0;
+    p.head.z = 2.5;
+    p.head.yaw = 6.0 * DEG;
+    p.head.pitch = 6.0 * DEG;
+    p.head.roll = 6.0 * DEG;
     p.eyes.open = 0.0;
-    p.shadow.scale = 1.12;
+    p.shadow.scale = 1.04;
     p.fx.zzz = 1.0;
     p
 }
@@ -769,13 +772,22 @@ mod tests {
     }
 
     #[test]
-    fn floater_sleep_clips_melt_flat_with_closed_eyes_and_zzz() {
+    fn floater_sleep_clips_close_eyes_and_show_zzz() {
         for stance in [WalkStance::Float, WalkStance::Bounce] {
             let pose = pose_floater_sleep(stance, 0.25);
-            assert_eq!(pose.root.y, 0.0);
-            assert!(pose.root.squash < 0.9);
             assert_eq!(pose.eyes.open, 0.0);
             assert_eq!(pose.fx.zzz, 1.0);
         }
+
+        let melted = pose_floater_sleep(WalkStance::Bounce, 0.25);
+        assert_eq!(melted.root.y, 0.0);
+        assert!(melted.root.squash < 0.9);
+
+        let dozing = pose_floater_sleep(WalkStance::Float, 0.25);
+        assert!(dozing.root.y < FLOATER_FLOAT_IDLE_Y);
+        assert!(
+            dozing.root.squash > 0.9,
+            "hovering sleep should keep its shape"
+        );
     }
 }

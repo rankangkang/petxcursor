@@ -31,10 +31,10 @@ fn bundled_petpack_examples_load_validate_and_fit_rig_budgets() {
         (
             "golden-hamster-v2",
             RigBudget {
-                normal_ellipsoids: 63,
-                hi_detail_ellipsoids: 113,
-                normal_spans: 12,
-                hi_detail_spans: 12,
+                normal_ellipsoids: 52,
+                hi_detail_ellipsoids: 82,
+                normal_spans: 15,
+                hi_detail_spans: 15,
             },
         ),
         (
@@ -49,10 +49,10 @@ fn bundled_petpack_examples_load_validate_and_fit_rig_budgets() {
         (
             "mint-slime-v2",
             RigBudget {
-                normal_ellipsoids: 18,
-                hi_detail_ellipsoids: 28,
-                normal_spans: 4,
-                hi_detail_spans: 4,
+                normal_ellipsoids: 31,
+                hi_detail_ellipsoids: 41,
+                normal_spans: 14,
+                hi_detail_spans: 14,
             },
         ),
     ];

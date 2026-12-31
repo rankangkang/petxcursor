@@ -15,33 +15,160 @@ voice = "squeak"
 archetype = "critter"
 walk_stance = "scurry"
 pattern = "urajiro"
-
-skull_radii = [26.5, 21.5, 22.0]
-head_scale = 0.88
-body_chub = 1.18
-leg_plump = 1.1
-ear_shape = "round"
-ear_height = 8.8
+skull_radii = [27.0, 22.5, 23.0]
+head_scale = 0.95
+body_chub = 1.3
+leg_plump = 0.0
+ear_shape = "none"
 tail_shape = "pom"
-tail_len = 9.5
-tail_r0 = 4.2
-tail_r1 = 4.6
-cheek_puff = 0.9
-torso_pear = 0.55
+tail_len = 4.5
+tail_r0 = 4.0
+tail_r1 = 3.8
+cheek_puff = 1.0
+torso_pear = 0.5
 leg_scale = 0.58
-
-fur = "#D99242"
-rim = "#9A5B22"
-secondary = "#FAF1E2"
-inner_ear = "#F0C4BE"
-nose = "#E9969D"
+fur = "#E09A4A"
+rim = "#B06F30"
+secondary = "#FBF1E0"
+inner_ear = "#F2B3AE"
+nose = "#E98A93"
 mouth = "#9B3D49"
-cheek_blush = "#F2A6A0"
+# Hide the fixed-position preset blush; a marking below places it beside the eyes.
+cheek_blush = "#F2A6A000"
+eye = "#FFF8EE"
+lid = "#4A2A10"
+pupil = "#1B130D"
+eye_r = 5.3
+eye_w = 1.9
+hide_front_limbs = true
 
 [rig.face]
-eye_az = 0.485
-eye_el = 0.12
-nose_style = "default"
-nose_scale = 1.0
+eye_az = 0.46
+eye_el = 0.2
+nose_style = "button"
+nose_scale = 0.95
 mouth_el = -0.34
 whiskers = false
+eye_aspect = 1.05
+
+# Small round ears.
+[[rig.parts]]
+bone = "head"
+mode = "solid"
+shape = "ellipsoid"
+pos = [18.5, 17.5, -3.0]
+radii = [7.8, 7.8, 4.8]
+color = "#E09A4A"
+rim = "#C07C38"
+mirror_x = true
+
+# Pink inner ears.
+[[rig.parts]]
+bone = "head"
+mode = "solid"
+shape = "ellipsoid"
+pos = [18.8, 18.1, 0.6]
+radii = [4.6, 4.6, 1.6]
+color = "#F2B3AE"
+rim = "#E39C98"
+mirror_x = true
+
+# Fills the neck so head and body read as one plump shape.
+[[rig.parts]]
+bone = "chest"
+mode = "fused"
+shape = "ellipsoid"
+pos = [0.0, 5.0, -3.0]
+radii = [18.0, 13.0, 14.0]
+melt = 8.0
+
+# Slim front arms that follow the hidden front legs.
+[[rig.parts]]
+bone = "leg_fl"
+mode = "fused"
+shape = "capsule_chain"
+pos = [5.0, -1.0, -1.0]
+end = [2.6, -1.8, 9.5]
+radii = [5.6, 5.6, 5.6]
+end_scale = 0.72
+segments = 4
+melt = 2.0
+
+# Small front paws.
+[[rig.parts]]
+bone = "leg_fl"
+mode = "solid"
+shape = "ellipsoid"
+pos = [2.2, -2.0, 11.5]
+radii = [3.8, 3.8, 4.0]
+color = "#F8DCCB"
+rim = "#E2B39C"
+
+[[rig.parts]]
+bone = "leg_fr"
+mode = "fused"
+shape = "capsule_chain"
+pos = [-5.0, -1.0, -1.0]
+end = [-2.6, -1.8, 9.5]
+radii = [5.6, 5.6, 5.6]
+end_scale = 0.72
+segments = 4
+melt = 2.0
+
+[[rig.parts]]
+bone = "leg_fr"
+mode = "solid"
+shape = "ellipsoid"
+pos = [-2.2, -2.0, 11.5]
+radii = [3.8, 3.8, 4.0]
+color = "#F8DCCB"
+rim = "#E2B39C"
+
+# Cover the shiba-style face pattern so the cheeks can be redrawn.
+[[rig.markings]]
+target = "head"
+shape = "band"
+axis = "y"
+min = -2.0
+max = 2.0
+softness = 0.05
+color = "#E09A4A"
+
+# Rounded cream cheeks.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.36, -1.1, 1.0]
+radii = [0.66, 0.95, 0.68]
+softness = 0.05
+color = "#FBF1E0"
+mirror_x = true
+
+# Cream muzzle.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.0, -0.75, 0.95]
+radii = [0.4, 0.66, 0.6]
+softness = 0.05
+color = "#FBF1E0"
+
+# Cheek blush.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.64, -0.38, 0.9]
+radii = [0.16, 0.11, 0.4]
+softness = 0.3
+color = "#F59A9AD0"
+mirror_x = true
+
+# Soft pink tail.
+[[rig.markings]]
+target = "tail"
+shape = "band"
+axis = "z"
+min = -1.0
+max = 2.0
+softness = 0.05
+color = "#F6D6C8"

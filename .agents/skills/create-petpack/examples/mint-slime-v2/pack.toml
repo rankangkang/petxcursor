@@ -1,4 +1,4 @@
-# PetPack v2: bouncy legless floater with a glossy highlight and animated leaf sprout.
+# PetPack v2: bouncy legless floater with a fused spreading puddle, glossy markings, and an animated sprout.
 schema_version = 2
 
 [meta]
@@ -15,54 +15,265 @@ voice = "squeak"
 archetype = "floater"
 walk_stance = "bounce"
 pattern = "solid"
-fur = "#78E6CF"
-rim = "#2C9E8A"
-eye = "#173E3A"
-lid = "#173E3A"
-pupil = "#FFFFFF"
-nose = "#2C9E8A"
-mouth = "#1D655C"
-secondary = "#B8F6E8"
-tertiary = "#4BC6AE"
-cheek_blush = "#F5A0AA"
+fur = "#6EDDC0"
+rim = "#2B9C87"
+eye = "#123632"
+lid = "#123632"
+pupil = "#123632"
+mouth = "#8C3443"
+# Hide the fixed-position preset blush; a marking below places it beside the eyes.
+cheek_blush = "#F5A0AA00"
 has_muzzle = false
-torso_pear = 0.72
-body_chub = 1.10
-skull_radii = [24.0, 20.0, 21.5]
-head_scale = 0.96
+torso_pear = 0.0
+body_chub = 0.75
+skull_radii = [22.0, 18.0, 21.0]
+head_scale = 1.0
+eye_r = 4.3
+eye_w = 2.3
 
 [rig.face]
-eye_az = 0.44
-eye_el = 0.10
+eye_az = 0.42
+eye_el = 0.13
+eye_style = "cartoon"
+eye_aspect = 1.2
 nose_style = "none"
-mouth_el = -0.25
+mouth_el = -0.27
 whiskers = false
 
+# Sloped body that widens under the dome; everything is fused to the head so the face stays clear.
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "capsule_chain"
+pos = [0.0, -4.0, -1.5]
+end = [0.0, -14.5, -3.0]
+radii = [21.5, 6.5, 20.5]
+end_scale = 1.36
+segments = 4
+melt = 10.0
+
+# Wide, low puddle the slime spreads into.
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "capsule_chain"
+pos = [0.0, -16.5, -3.0]
+end = [0.0, -17.5, -3.0]
+radii = [24.0, 4.6, 22.5]
+end_scale = 1.42
+segments = 2
+melt = 9.0
+
+# Side lobes that slosh from side to side.
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "ellipsoid"
+pos = [18.0, -17.5, -2.0]
+radii = [17.0, 6.0, 17.0]
+melt = 8.0
+mirror_x = true
+
+[rig.parts.motion]
+freq = 1.5
+phase_offset = 0.6
+sway = [1.8, 0.3, 1.2]
+speed_gain = 1.2
+anti_phase = true
+
+# Uneven front lobes give the puddle an oozing outline.
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "ellipsoid"
+pos = [11.0, -18.0, 12.0]
+radii = [15.0, 5.5, 14.0]
+melt = 8.0
+
+[rig.parts.motion]
+freq = 1.5
+phase_offset = 2.2
+sway = [1.0, 0.2, 1.5]
+speed_gain = 1.2
+
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "ellipsoid"
+pos = [-13.0, -18.0, 9.5]
+radii = [14.0, 5.5, 13.0]
+melt = 8.0
+
+[rig.parts.motion]
+freq = 1.5
+phase_offset = 3.8
+sway = [1.2, 0.2, 1.4]
+speed_gain = 1.2
+
+# Trailing rear lobe.
+[[rig.parts]]
+bone = "head"
+mode = "fused"
+shape = "ellipsoid"
+pos = [0.0, -17.0, -17.0]
+radii = [20.0, 6.5, 17.0]
+melt = 8.0
+
+[rig.parts.motion]
+freq = 1.5
+phase_offset = 4.6
+sway = [1.4, 0.3, 1.8]
+speed_gain = 1.2
+
+# Short sprout stem; its tip motion matches the leaves' sway so they stay attached.
 [[rig.parts]]
 bone = "head"
 mode = "solid"
 shape = "capsule_chain"
-pos = [1.6, 18.5, 0.0]
-radii = [3.4, 5.4, 3.0]
-end = [10.0, 32.0, 1.0]
-end_scale = 0.25
-segments = 4
-color = "#43C86E"
-rim = "#247E47"
+pos = [0.0, 14.0, 0.0]
+end = [0.7, 25.0, 0.3]
+radii = [2.0, 2.0, 2.0]
+end_scale = 0.85
+segments = 2
+color = "#3AA65E"
+rim = "#2E8F52"
+
+[rig.parts.motion]
+freq = 1.6
+phase_offset = 0.3
+flap = [0.0, 0.45, 0.7]
+speed_gain = 1.0
+
+# Inner half of each rounded leaf.
+[[rig.parts]]
+bone = "head"
+mode = "solid"
+shape = "capsule_chain"
+pos = [8.4, 28.4, 1.1]
+end = [1.2, 25.0, 0.3]
+radii = [5.9, 4.5, 4.0]
+end_scale = 0.35
+segments = 2
+color = "#52C874"
+rim = "#3AAE62"
 mirror_x = true
 
 [rig.parts.motion]
-freq = 1.8
+freq = 1.6
 phase_offset = 0.3
-sway = [0.6, 1.0, 0.4]
-flap = [0.8, 1.8, 0.5]
-speed_gain = 1.2
-anti_phase = false
+sway = [0.0, 0.45, 0.7]
+flap = [0.0, 0.8, 0.0]
+speed_gain = 1.0
+
+# Outer half of each leaf, tapering to a soft tip.
+[[rig.parts]]
+bone = "head"
+mode = "solid"
+shape = "capsule_chain"
+pos = [8.4, 28.4, 1.1]
+end = [14.2, 31.3, 2.0]
+radii = [5.9, 4.5, 4.0]
+end_scale = 0.45
+segments = 2
+color = "#52C874"
+rim = "#3AAE62"
+mirror_x = true
+
+[rig.parts.motion]
+freq = 1.6
+phase_offset = 0.3
+sway = [0.0, 0.45, 0.7]
+flap = [0.0, 0.8, 0.0]
+speed_gain = 1.0
+
+# Deeper mint pooling into the puddle.
+[[rig.markings]]
+target = "head"
+shape = "band"
+axis = "y"
+min = -2.0
+max = -0.95
+softness = 0.55
+color = "#249F88C0"
+
+# Faint wet sheen along the puddle.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [-0.95, -0.72, 0.95]
+radii = [0.3, 0.08, 0.45]
+softness = 0.25
+color = "#E6FFF7A0"
+
+# Soft inner glow on the upper dome.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [-0.25, 0.76, 0.6]
+radii = [0.8, 0.42, 0.8]
+softness = 0.5
+color = "#D2FAEC90"
+
+# Main glossy highlight.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [-0.5, 0.66, 0.56]
+radii = [0.19, 0.12, 0.26]
+softness = 0.08
+color = "#FFFFFFEE"
+
+# Small secondary glint.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [-0.72, 0.46, 0.52]
+radii = [0.11, 0.08, 0.16]
+softness = 0.1
+color = "#FFFFFFDD"
+
+# Rear glint so the gloss also reads from behind.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.48, 0.58, -0.66]
+radii = [0.16, 0.11, 0.26]
+softness = 0.1
+color = "#FFFFFFC0"
+
+# Cheek blush.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.68, -0.1, 0.73]
+radii = [0.16, 0.12, 0.26]
+softness = 0.3
+color = "#FF8FA8C8"
+mirror_x = true
+
+# Resting smile: a dark oval, carved into a crescent by the next dome-colored oval.
+[[rig.markings]]
+target = "head"
+shape = "ellipsoid"
+pos = [0.0, -0.12, 0.99]
+radii = [0.14, 0.14, 0.35]
+softness = 0.06
+color = "#123632"
 
 [[rig.markings]]
 target = "head"
 shape = "ellipsoid"
-color = "#F4FFFBCF"
-pos = [-0.36, 0.42, 0.78]
-radii = [0.24, 0.16, 0.18]
-softness = 0.10
+pos = [0.0, -0.03, 1.0]
+radii = [0.19, 0.14, 0.45]
+softness = 0.06
+color = "#6EDDC0"
+
+# Tint any torso that peeks out mid-hop to match the shaded base.
+[[rig.markings]]
+target = "body"
+shape = "band"
+axis = "z"
+min = -2.0
+max = 2.0
+softness = 0.1
+color = "#4CC4A9"

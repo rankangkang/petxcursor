@@ -41,8 +41,9 @@ eye_az = 0.25
 eye_el = 0.34
 eye_style = "cartoon"
 eye_aspect = 1.48
-nose_style = "none"
-nose_scale = 1.0
+# A tiny beak decal hidden inside the 3D beak suppresses the generic open mouth.
+nose_style = "beak"
+nose_scale = 0.4
 mouth_el = -0.25
 whiskers = false
 
@@ -92,9 +93,9 @@ anti_phase = false
 bone = "chest"
 mode = "solid"
 shape = "capsule_chain"
-pos = [19.2, -3.4, 0.6]
-end = [26.8, -14.2, 0.2]
-radii = [3.1, 4.8, 3.6]
+pos = [19.6, -3.4, 0.6]
+end = [29.0, -14.0, 0.2]
+radii = [3.4, 5.0, 4.4]
 end_scale = 0.30
 segments = 5
 color = "#0D0E12"
